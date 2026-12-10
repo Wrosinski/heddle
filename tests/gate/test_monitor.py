@@ -2,7 +2,7 @@
 Tests for the single-thread process supervisor.
 
 Covers: AC-3 (all termination modes, no leaked processes).
-Uses real subprocess spawning with tiny shell commands as CLI mocks.
+Deadline cases use a scripted child and clock. Process-group cleanup uses real children.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 from subprocess import TimeoutExpired
+from types import SimpleNamespace
 from typing import IO, Any, cast
 
 import pytest
@@ -73,63 +74,85 @@ class TestNormalCompletion:
         assert raw_out.read_text().strip() == "present"
 
 
+def run_timeline(tmp_path, monkeypatch, events, *, hard=60, idle=60):
+    """One second per poll. Bytes are child output, None is silence, an int is exit."""
+    import heddle.io.process as monitor
+
+    now = 0.0
+    steps = iter(events)
+
+    class Child:
+        returncode = None
+        pid = 123
+
+        def __init__(self, _cmd, *, stdout, **kwargs):
+            self.output = stdout
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            nonlocal now
+            if self.returncode is not None:
+                return self.returncode
+            now += timeout
+            event = next(steps)
+            if isinstance(event, int):
+                self.returncode = event
+                return event
+            if event is not None:
+                self.output.write(event)
+            raise TimeoutExpired("scripted-child", timeout)
+
+    child = None
+
+    def spawn(*args, **kwargs):
+        nonlocal child
+        child = Child(*args, **kwargs)
+        return child
+
+    def signal_group(pid, sig):
+        assert child is not None and pid == child.pid and sig == signal.SIGTERM
+        child.returncode = -sig
+
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(monitor.subprocess, "Popen", spawn)
+    monkeypatch.setattr(monitor.os, "killpg", signal_group)
+    cfg = monitor.MonitorConfig(
+        hard_timeout_s=hard, inactivity_timeout_s=idle, poll_s=1
+    )
+    return monitor.run_monitored(["scripted-child"], tmp_path / "output", cfg)
+
+
 class TestHardTimeout:
-    """AC-3b: Command exceeds hard timeout."""
+    def test_kills_on_hard_timeout(self, tmp_path, monkeypatch):
+        from heddle.io.process import Termination
 
-    @REQUIRES_IMPL
-    def test_kills_on_hard_timeout(self, tmp_path: Path) -> None:
-        from heddle.io.process import MonitorConfig, Termination, run_monitored
-
-        cfg = MonitorConfig(hard_timeout_s=2, inactivity_timeout_s=60, poll_s=0.5)
-        raw_out = tmp_path / "raw.out"
-        # Write continuously so inactivity doesn't fire first
-        cmd = [
-            sys.executable,
-            "-c",
-            "import time\nwhile True:\n print('tick',flush=True)\n time.sleep(0.3)",
-        ]
-
-        result = run_monitored(cmd, raw_out, cfg)
-        assert result.termination is Termination.TIMEOUT
-        assert result.exit_code == 124
+        result = run_timeline(tmp_path, monkeypatch, [b"tick", b"tick"], hard=2)
+        assert result.termination is Termination.TIMEOUT and result.exit_code == 124
+        assert result.termination_time == 2
 
 
 class TestInactivityPostStream:
-    """AC-3c: Command produces output then stalls."""
+    def test_kills_on_post_stream_inactivity(self, tmp_path, monkeypatch):
+        from heddle.io.process import Termination
 
-    @REQUIRES_IMPL
-    def test_kills_on_post_stream_inactivity(self, tmp_path: Path) -> None:
-        from heddle.io.process import MonitorConfig, Termination, run_monitored
-
-        cfg = MonitorConfig(hard_timeout_s=60, inactivity_timeout_s=2, poll_s=0.5)
-        raw_out = tmp_path / "raw.out"
-        # Write once then stall
-        cmd = [
-            sys.executable,
-            "-c",
-            "import time; print('start',flush=True); time.sleep(30)",
-        ]
-
-        result = run_monitored(cmd, raw_out, cfg)
-        assert result.termination is Termination.INACTIVITY
-        assert result.saw_stream_activity is True
-        assert result.inactivity_seconds >= 2
+        result = run_timeline(
+            tmp_path, monkeypatch, [None, b"start", None, None], idle=2
+        )
+        assert result.termination is Termination.INACTIVITY and result.exit_code == 118
+        assert result.saw_stream_activity and result.inactivity_seconds == 2
+        assert result.termination_time == 4
 
 
 class TestInactivityPreStream:
-    """AC-3d: Command never produces output."""
+    def test_kills_on_pre_stream_inactivity(self, tmp_path, monkeypatch):
+        from heddle.io.process import Termination
 
-    @REQUIRES_IMPL
-    def test_kills_on_pre_stream_inactivity(self, tmp_path: Path) -> None:
-        from heddle.io.process import MonitorConfig, Termination, run_monitored
-
-        cfg = MonitorConfig(hard_timeout_s=60, inactivity_timeout_s=2, poll_s=0.5)
-        raw_out = tmp_path / "raw.out"
-        cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
-
-        result = run_monitored(cmd, raw_out, cfg)
-        assert result.termination is Termination.INACTIVITY
-        assert result.saw_stream_activity is False
+        result = run_timeline(tmp_path, monkeypatch, [None, None], idle=2)
+        assert result.termination is Termination.INACTIVITY and result.exit_code == 118
+        assert not result.saw_stream_activity and result.inactivity_seconds == 2
+        assert result.termination_time == 2
 
 
 class TestStdinSource:
@@ -226,27 +249,52 @@ def test_launch_io_failure_is_typed_before_spawning(tmp_path, monkeypatch, fault
 class TestNoLeakedProcesses:
     """AC-3: No leaked processes after any termination mode."""
 
-    @REQUIRES_IMPL
-    def test_process_group_cleaned_up_on_timeout(self, tmp_path: Path) -> None:
-        from heddle.io.process import MonitorConfig, run_monitored
+    def test_process_group_cleaned_up_on_timeout(self, tmp_path, monkeypatch):
+        import fcntl
 
-        cfg = MonitorConfig(hard_timeout_s=2, inactivity_timeout_s=60, poll_s=0.5)
-        raw_out = tmp_path / "raw.out"
-        # Spawn a child that spawns a grandchild
-        cmd = [
-            sys.executable,
-            "-c",
-            "import subprocess, time; "
-            "subprocess.Popen(['sleep', '300']); "
-            "time.sleep(0.5); "
-            "print('started', flush=True); "
-            "time.sleep(300)",
-        ]
+        import heddle.io.process as monitor
 
-        result = run_monitored(cmd, raw_out, cfg)
-        # After return, no descendant processes should be alive
-        # (the sleep 300 grandchild should have been killed via process group)
-        assert result.termination is not None  # terminated somehow
+        # Advance the hard deadline as soon as the grandchild holds its lock.
+        # Five real seconds also bound a child that fails before signalling readiness.
+        ready = tmp_path / "ready"
+        lock = tmp_path / "held.lock"
+        clock = time.monotonic
+        monkeypatch.setattr(
+            monitor,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock() + (5 if ready.exists() else 0)),
+        )
+        grandchild = (
+            "import fcntl, pathlib, sys, time\n"
+            "with open(sys.argv[1], 'w') as f:\n"
+            " fcntl.flock(f, fcntl.LOCK_EX)\n"
+            " pathlib.Path(sys.argv[2]).touch()\n"
+            " time.sleep(8)"
+        )
+        parent = (
+            "import subprocess, sys\n"
+            "subprocess.run([sys.executable, '-c', *sys.argv[1:]], check=True)"
+        )
+        output = tmp_path / "output"
+        cfg = monitor.MonitorConfig(
+            hard_timeout_s=5, inactivity_timeout_s=30, poll_s=0.01
+        )
+        result = monitor.run_monitored(
+            [sys.executable, "-c", parent, grandchild, str(lock), str(ready)],
+            output,
+            cfg,
+        )
+        assert ready.exists() and result.termination is monitor.Termination.TIMEOUT
+        # The parent can exit a scheduling tick before its descendant.
+        deadline = clock() + 1
+        with lock.open() as released:
+            while True:
+                try:
+                    fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    assert clock() < deadline, "the descendant still holds its lock"
+                    time.sleep(0.005)
 
     @REQUIRES_IMPL
     def test_kill_group_uses_bounded_wait_after_sigkill(
@@ -291,25 +339,15 @@ class TestNoLeakedProcesses:
 class TestCheckpoints:
     """AC-3 + AC-5: Checkpoint list populated during monitoring."""
 
-    @REQUIRES_IMPL
-    def test_checkpoints_recorded_on_activity(self, tmp_path: Path) -> None:
-        from heddle.io.process import MonitorConfig, Termination, run_monitored
+    def test_checkpoints_recorded_on_activity(self, tmp_path, monkeypatch):
+        from heddle.io.process import Termination
 
-        cfg = MonitorConfig(hard_timeout_s=30, inactivity_timeout_s=10, poll_s=0.5)
-        raw_out = tmp_path / "raw.out"
-        cmd = [
-            sys.executable,
-            "-c",
-            "import time\n"
-            "for i in range(5):\n"
-            " print(f'line {i}',flush=True)\n"
-            " time.sleep(0.3)",
-        ]
-
-        result = run_monitored(cmd, raw_out, cfg)
+        result = run_timeline(tmp_path, monkeypatch, [b"one", None, b"two", 0])
         assert result.termination is Termination.COMPLETED
-        assert len(result.checkpoints) > 0
-        assert all(cp.offset_bytes > 0 for cp in result.checkpoints)
+        assert [(cp.offset_bytes, cp.monotonic_s) for cp in result.checkpoints] == [
+            (3, 1),
+            (6, 3),
+        ]
 
 
 class TestInstallMonitoredOutput:
