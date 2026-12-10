@@ -1,10 +1,11 @@
 ---
-status: draft
+status: ratified
+ratified: 2026-12-10
 ---
 
 # Writing tests
 
-_Status: draft. The owner approved its content on 2026-12-10; ratification is pending the owner's review of this version._
+_Status: ratified._
 
 This document says how to design, write and review one test. The [testing strategy](testing-strategy.md) governs it: the strategy says which kinds of checks exist, how fast they must be and who judges them, and this document says how to write one well. The examples come from Heddle, but the rules are meant for any repository.
 
