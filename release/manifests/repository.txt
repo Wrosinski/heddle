@@ -473,6 +473,7 @@ tests/fixtures/workspaces/tiny/plans/sample-feature/plan.md
 tests/fixtures/workspaces/tiny/plans/sample-feature/state.yaml
 tests/gate/conftest.py
 tests/gate/test_antigravity_audit.py
+tests/gate/test_antigravity_classification.py
 tests/gate/test_antigravity_preparation.py
 tests/gate/test_antigravity_runner.py
 tests/gate/test_archive_trajectory.py
@@ -567,7 +568,6 @@ tests/runtime/test_acceptance.py
 tests/runtime/test_action_contracts.py
 tests/runtime/test_action_routing_acceptance.py
 tests/runtime/test_action_routing_e2e.py
-tests/runtime/test_antigravity_lane_installed.py
 tests/runtime/test_antigravity_live_admission.py
 tests/runtime/test_assessment_inputs.py
 tests/runtime/test_auto_resolution_decisions.py

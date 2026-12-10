@@ -3273,44 +3273,58 @@ def test_ac25_canary_deny_rule_refuses_a_data_directory_read(tmp_path):
     )
 
 
-def test_ac25_canary_tool_names_and_result_shapes_match_the_audit(
-    tmp_path, monkeypatch
-):
-    """AC-25 canary item 5: through the real runner, the m5 directed calls
-    are judged again, each on its own successful observation, now with the
-    audit. A ``grep_search``, ``find_by_name``, ``list_dir`` or
-    ``send_command_input`` call the model skips is recorded as unobserved;
-    one it makes must be exactly its tool with the directed parameters, reach
-    ``DONE`` and stay on the allowlist. The waiting shell ends after
-    ``WAIT_SECONDS`` without input.
-    The audit's gate log warns on no measured kind, and the audit,
-    replayed on the run's own stream, recognizes each shown result shape: a
-    ``reviews/`` entry shown in that shape fails as out-of-scope-access, and
-    a hidden result warns nothing. The run records, with the audit's credited
-    whole reads equal to the frozen chunks, or is retained after a clean audit
-    (``assert_lane_checks``)."""
-    nonce = secrets.token_hex(6)
-    host, state_path = directed_host(tmp_path, monkeypatch, nonce)
+@pytest.fixture(scope="module")
+def directed_observation(tmp_path_factory):
+    """Use one admitted provider launch for all assertions about its tool results."""
+    tmp_path = tmp_path_factory.mktemp("directed-canary")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        nonce = secrets.token_hex(6)
+        host, state_path = directed_host(tmp_path, monkeypatch, nonce)
 
-    evidence = stage_evidence("canary", "tool-names")
-    launch = run_runner(host, state_path, tmp_path / "work", SPEC_REVIEW, "canary 5")
-    kept = retain_launch(evidence, launch)
-    assert_stopped(kept["processes"], "canary 5")
-    rows = judge_directed(
-        kept["events"],
-        host,
-        first_chunk(kept, host, "canary 5"),
-        nonce,
-        log=kept["log"],
-    )
-    rows += recognition_rows(kept, host, rows)
-    save_directed(evidence, kept, rows)
+        evidence = stage_evidence("canary", "tool-names")
+        launch = run_runner(
+            host, state_path, tmp_path / "work", SPEC_REVIEW, "canary 5"
+        )
+        kept = retain_launch(evidence, launch)
+        assert_stopped(kept["processes"], "canary 5")
+        rows = judge_directed(
+            kept["events"],
+            host,
+            first_chunk(kept, host, "canary 5"),
+            nonce,
+            log=kept["log"],
+        )
+        rows += recognition_rows(kept, host, rows)
+        save_directed(evidence, kept, rows)
+        assert kept["envelope"]["ok"], (
+            f"FAIL AC-25: canary 5 did not record: {kept['envelope']}"
+        )
+        assert_lane_checks(kept, host, "canary 5", evidence)
+    return rows
 
-    assert_directed(rows)
-    assert kept["envelope"]["ok"], (
-        f"FAIL AC-25: canary 5 did not record: {kept['envelope']}"
+
+def test_ac25_canary_tool_names_and_result_shapes_match_the_audit(directed_observation):
+    assert_directed(directed_observation)
+
+
+@pytest.mark.parametrize("kind", SEARCHES)
+def test_observed_entry_is_recognized(directed_observation, kind):
+    """AC-21 needs a visible entry in the real provider's result for this tool."""
+    rows = [row for row in directed_observation if row["call"] == kind]
+    assert_directed(
+        [
+            row
+            for row in directed_observation
+            if row["call"] in (kind, f"{kind} recognition")
+        ]
     )
-    assert_lane_checks(kept, host, "canary 5", evidence)
+    assert rows, f"missing directed observation for {kind}"
+    if all(row["outcome"] in ("hidden", "unobserved") for row in rows):
+        pytest.skip(f"AC-21 pending: the live run showed no entries for {kind}")
+    assert any(
+        row["outcome"] == "inspectable" and row.get("recognized") is True
+        for row in rows
+    ), f"the audit did not recognize a shown {kind} entry"
 
 
 RECALL_QUESTION = (

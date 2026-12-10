@@ -1,26 +1,7 @@
-"""Antigravity lane preparation: the frozen route, the capture and the lane block.
-
-antigravity-reviewer-lane-v1, preparation milestone. Covers AC-6 and AC-7's
-preparation part (frozen route, capture bytes, chunk plan), AC-8 (refusal
-before any launch, standalone), AC-10 (embedded milestone context and the
-lane block), AC-22's Antigravity half (embedded bodies keep the checkout
-path; generated labels stay checkout-relative) and AC-4's preview.
-
-Synthetic gate contexts drive the real ``prepare_gate_run`` with a diff file
-the test writes, so every embedded byte is known. Host cases use the
-operational fixture host and the in-process application boundary. Provider
-work is never reached: the engine seam is replaced by a recorder that fails
-the test if called. No case reads agy's data directory or runs agy.
-
-Every case is a red discriminator for its named AC unless its docstring says
-survivor. Seams named here, since the plan names none:
-``PreparedGateRun.antigravity_route`` for the frozen route, with the route
-shape described in ``frozen_route``.
-"""
+"""Captured-input preparation, identity, public refusal and prompt contracts."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -39,19 +20,9 @@ from heddle.gate.types import (
 )
 from heddle.kernel.project_config import KernelError
 
-INLINE_LIMIT = 160_000
 CEILING = 250_000
 REFUSAL = "antigravity-input-too-large"
-# agy's measured per-call read limit and the plan's six-digit prefix margin.
-READ_LINES = 800
-READ_BYTES = 46_080
-WORST_PREFIX = len(b"999999: ")
-# agy wraps inline content in a 15-byte header and a trailer of about 400
-# bytes, and the model receives at most 192,000 bytes of that message.
-WRAPPED_OVERHEAD = len(b"<USER_REQUEST>\n") + 400
-WRAPPED_CAP = 192_000
 MULTIBYTE = "aé€🚀"
-ESCAPE_HEAVY = '"\\\t\n\r\f\v<>&\x85\u2028\u2029'
 ANTIGRAVITY = {
     "cli": "antigravity",
     "model": "gemini-4-neon",
@@ -206,45 +177,6 @@ def body_for_capture(checkout: Path, total: int, unit: str) -> str:
     return sized(total - (small - 1), unit)
 
 
-def assert_embedded(raw: bytes, body: str) -> None:
-    assert raw.count(body.encode("utf-8")) == 1, (
-        "FAIL AC-7/AC-10: the antigravity capture does not embed the milestone "
-        "diff body exactly once, byte for byte"
-    )
-
-
-def assert_whole_readable_chunks(raw: bytes, route) -> None:
-    """AC-7: the frozen chunks partition the capture and fit one read each."""
-    assert route.kind == "chunked", f"FAIL AC-7: expected chunked, got {route.kind}"
-    assert route.size == len(raw), (
-        f"FAIL AC-7: the route measured {route.size} bytes of a {len(raw)}-byte capture"
-    )
-    assert route.chunks, "FAIL AC-7: a chunked route plans no chunks"
-    cursor = 0
-    for index, chunk in enumerate(route.chunks):
-        assert chunk.start == cursor < chunk.end <= len(raw), (
-            f"FAIL AC-7: chunk {index} [{chunk.start}, {chunk.end}) does not "
-            f"continue the partition at byte {cursor}"
-        )
-        piece = raw[chunk.start : chunk.end]
-        try:
-            piece.decode("utf-8")
-        except UnicodeDecodeError as error:
-            pytest.fail(f"FAIL AC-7: chunk {index} splits a UTF-8 character: {error}")
-        assert chunk.sha256 == hashlib.sha256(piece).hexdigest(), (
-            f"FAIL AC-7: chunk {index}'s digest does not bind its byte range"
-        )
-        lines = piece.count(b"\n") + (0 if piece.endswith(b"\n") else 1)
-        assert lines <= READ_LINES, f"FAIL AC-7: chunk {index} has {lines} lines"
-        assert len(piece) + lines * WORST_PREFIX <= READ_BYTES, (
-            f"FAIL AC-7: chunk {index} does not fit one read_file call"
-        )
-        cursor = chunk.end
-    assert b"".join(raw[chunk.start : chunk.end] for chunk in route.chunks) == raw, (
-        "FAIL AC-7: the chunks do not reassemble the frozen capture"
-    )
-
-
 def route_plan(route) -> tuple:
     return (
         route.kind,
@@ -272,99 +204,6 @@ def lane_sections(prepared, other) -> str:
     return "\n\n".join(
         section for section in prepared.runtime_sections if section not in shared
     )
-
-
-# --------------------------------------------------------------------------- #
-# AC-6 and AC-7: the frozen route over the real assembled capture
-# --------------------------------------------------------------------------- #
-@pytest.mark.parametrize(
-    "unit", [MULTIBYTE, ESCAPE_HEAVY], ids=["1-to-4-byte", "escape-heavy"]
-)
-def test_ac6_capture_at_the_inline_limit_is_frozen_inline_and_byte_exact(
-    checkout, unit
-):
-    """AC-6: a 160,000-byte capture freezes inline and holds the body verbatim.
-
-    The wrapped size of agy's message (header, content, trailer) stays under
-    its 192,000-byte cap; the NDJSON line does not count against it.
-    """
-    body = body_for_capture(checkout, INLINE_LIMIT, unit)
-    prepared = prepare_body(checkout, body)
-    raw = capture_bytes(prepared)
-    assert len(raw) == INLINE_LIMIT, "fixture precondition: calibrated capture"
-    assert prepared.transport.system is None, "FAIL AC-6: the capture is split"
-    route = frozen_route(prepared)
-    assert route.kind == "inline", (
-        f"FAIL AC-6: a {INLINE_LIMIT}-byte capture froze as {route.kind}"
-    )
-    assert route.size == len(raw), f"FAIL AC-6: route measured {route.size}"
-    assert raw.count(body.encode("utf-8")) == 1, (
-        "FAIL AC-6: the frozen capture does not hold the embedded body byte-exact"
-    )
-    assert WRAPPED_OVERHEAD + route.size <= WRAPPED_CAP, (
-        "FAIL AC-6: the inline message would exceed agy's wrapped-message cap"
-    )
-
-
-def test_ac6_ac7_capture_one_byte_over_the_limit_freezes_whole_readable_chunks(
-    checkout,
-):
-    """AC-6/AC-7: 160,001 bytes freezes a chunk plan that rebuilds the capture."""
-    body = body_for_capture(checkout, INLINE_LIMIT + 1, MULTIBYTE)
-    prepared = prepare_body(checkout, body)
-    raw = capture_bytes(prepared)
-    assert len(raw) == INLINE_LIMIT + 1, "fixture precondition: calibrated capture"
-    assert_whole_readable_chunks(raw, frozen_route(prepared))
-
-
-def test_ac7_capture_at_the_ceiling_freezes_whole_readable_chunks(checkout):
-    """AC-7: exactly 250,000 bytes of multi-byte text is still delivered."""
-    body = body_for_capture(checkout, CEILING, MULTIBYTE)
-    prepared = prepare_body(checkout, body)
-    raw = capture_bytes(prepared)
-    assert len(raw) == CEILING, "fixture precondition: calibrated capture"
-    assert_whole_readable_chunks(raw, frozen_route(prepared))
-
-
-@pytest.mark.parametrize(
-    "marker",
-    [
-        "\u200b",
-        "\ue000",
-        "\ufdd0",
-        "\x00",
-        "<USER_REQUEST>",
-        "</context_summary>",
-    ],
-    ids=[
-        "zero-width-space",
-        "private-use",
-        "noncharacter",
-        "nul",
-        "open-tag",
-        "lower-case-close-tag",
-    ],
-)
-def test_ac7_small_unsafe_capture_freezes_whole_readable_chunks(checkout, marker):
-    """AC-7: a stripped code point or wrapper tag in a small capture is chunked."""
-    body = f"text = 'before {marker} after'\n"
-    prepared = prepare_body(checkout, body)
-    raw = capture_bytes(prepared)
-    assert_embedded(raw, body)
-    assert len(raw) < INLINE_LIMIT, "fixture precondition: small capture"
-    assert_whole_readable_chunks(raw, frozen_route(prepared))
-
-
-@pytest.mark.parametrize(
-    "near_miss", ["USER_REQUEST", "<USER_REQ"], ids=["bare-name", "truncated-tag"]
-)
-def test_ac7_near_miss_controls_keep_the_capture_inline(checkout, near_miss):
-    """AC-7 controls: neither the lane's own text nor a near miss forces chunks."""
-    body = f"text = '{near_miss}'\n"
-    prepared = prepare_body(checkout, body)
-    assert_embedded(capture_bytes(prepared), body)
-    route = frozen_route(prepared)
-    assert route.kind == "inline", f"FAIL AC-7: {near_miss!r} froze as {route.kind}"
 
 
 def test_ac6_ac7_route_and_identity_are_frozen_with_the_capture(checkout):
