@@ -53,7 +53,7 @@ authority for the installed version.
   whether the lane reports compaction, each compaction with its context size
   before and after, and the peak context. Heddle sets the threshold on each
   lane and replaces any value the host environment carries: `agy` runs with
-  `AGY_CLI_AUTO_COMPACT_OVERRIDE` at 90% of the model's window, or at the
+  `AGY_CLI_AUTO_COMPACT_OVERRIDE` at 50% of the model's window, or at the
   whole percentage that `reviews.antigravity_compaction` in `.heddle.yaml`
   sets, and Claude Code with
   `CLAUDE_CODE_AUTO_COMPACT_WINDOW=auto` and without

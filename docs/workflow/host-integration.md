@@ -333,10 +333,10 @@ A reviewer's CLI compacts its conversation when the context reaches a
 threshold. Heddle sets that threshold on each lane and replaces any value the
 host environment carries, so the setting in effect is the recorded one:
 
-- Antigravity: `AGY_CLI_AUTO_COMPACT_OVERRIDE`, by default `90%` of the
+- Antigravity: `AGY_CLI_AUTO_COMPACT_OVERRIDE`, by default `50%` of the
   model's context window. Set `reviews.antigravity_compaction` in
   `.heddle.yaml` to another whole percentage from `1%` to `100%`, such as
-  `50%`, to change it for every Antigravity review on the host.
+  `90%`, to change it for every Antigravity review on the host.
 - Claude Code: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=auto`, the window Claude Code
   tunes for the model. The launch removes `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
   and `DISABLE_AUTO_COMPACT`.

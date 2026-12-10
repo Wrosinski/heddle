@@ -1317,7 +1317,7 @@ def test_compacted_review_is_credited_and_each_compaction_recorded(
     context."""
     require_runner("compaction")
     _host, state_path = spec_host(tmp_path, monkeypatch)
-    monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "50%")
+    monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "80%")
 
     def response(input_tokens: int, cached: int) -> dict:
         usage = {"input_tokens": input_tokens, "cache_read_tokens": cached}
@@ -1341,8 +1341,8 @@ def test_compacted_review_is_credited_and_each_compaction_recorded(
     assert_recorded(state_path, "compaction")
     (launch,) = agy.launches()
     assert launch["env"].get("AGY_CLI_AUTO_COMPACT_OVERRIDE") == (
-        hashlib.sha256(b"90%").hexdigest()
-    ), "the launch does not compact at 90% of the window"
+        hashlib.sha256(b"50%").hexdigest()
+    ), "the launch does not compact at 50% of the window"
     summary = summary_for(state_path)
     stream = Path(summary["artifacts"]["raw_out"]).read_text().splitlines()
     (checkpoint,) = [
@@ -1353,7 +1353,7 @@ def test_compacted_review_is_credited_and_each_compaction_recorded(
         if update.get("step_type") == "checkpoint"
     ]
     assert summary["context"] == {
-        "compaction_setting": "AGY_CLI_AUTO_COMPACT_OVERRIDE=90%",
+        "compaction_setting": "AGY_CLI_AUTO_COMPACT_OVERRIDE=50%",
         "observable": True,
         "compactions": [
             {
@@ -1367,7 +1367,7 @@ def test_compacted_review_is_credited_and_each_compaction_recorded(
     }
     log = gate_log(state_path)
     assert (
-        "ContextWindow: setting AGY_CLI_AUTO_COMPACT_OVERRIDE=90%; compactions 1; "
+        "ContextWindow: setting AGY_CLI_AUTO_COMPACT_OVERRIDE=50%; compactions 1; "
         "peak context 40000 tokens"
     ) in log
     assert (
@@ -1383,7 +1383,7 @@ def test_host_config_sets_the_compaction_threshold(tmp_path, monkeypatch, agy):
     host, state_path = spec_host(tmp_path, monkeypatch)
     config_path = host / ".heddle.yaml"
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    config["reviews"] = {"antigravity_compaction": "50%"}
+    config["reviews"] = {"antigravity_compaction": "75%"}
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
     result = run_gate()
@@ -1391,10 +1391,10 @@ def test_host_config_sets_the_compaction_threshold(tmp_path, monkeypatch, agy):
     assert result.ok, f"the review failed: {result.to_envelope()}"
     (launch,) = agy.launches()
     assert launch["env"].get("AGY_CLI_AUTO_COMPACT_OVERRIDE") == (
-        hashlib.sha256(b"50%").hexdigest()
-    ), "the launch does not compact at the host's 50%"
+        hashlib.sha256(b"75%").hexdigest()
+    ), "the launch does not compact at the host's 75%"
     context = summary_for(state_path)["context"]
-    assert context["compaction_setting"] == "AGY_CLI_AUTO_COMPACT_OVERRIDE=50%"
+    assert context["compaction_setting"] == "AGY_CLI_AUTO_COMPACT_OVERRIDE=75%"
 
 
 def test_ac4_run_gate_naming_only_the_cli_launches_and_records_neon_high(

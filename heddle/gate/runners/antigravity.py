@@ -85,10 +85,10 @@ _QUOTA = re.compile(r"quota|exhaust", re.IGNORECASE)
 _KEPT_DIAGNOSTIC_CHARS = 4096
 # agy compacts at a server-set threshold unless this variable sets one. An
 # Antigravity reviewer compacts at the share of its model's window that
-# `reviews.antigravity_compaction` sets, by default 90%, the share Codex uses
-# by default; the setting replaces any value the host environment carries.
+# `reviews.antigravity_compaction` sets, by default 50%; the setting replaces
+# any value the host environment carries.
 AGY_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
-AGY_AUTO_COMPACT_DEFAULT = "90%"
+AGY_AUTO_COMPACT_DEFAULT = "50%"
 # The usage fields whose sum is one request's prompt, cached tokens included.
 _AGY_PROMPT_FIELDS = ("input_tokens", "cache_read_tokens")
 _SKIP_BYTES = 1 << 20
