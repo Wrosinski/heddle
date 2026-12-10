@@ -168,7 +168,10 @@ Use the packaged scaffold and this document structure:
   only when it is itself a consumer promise.
 - One canonical Acceptance Criteria list: stable `AC-<n>:` headings,
   `Priority: MUST|SHOULD|MAY`, observable precondition/action/expected clauses,
-  and `Verified-by:` routes when executable witnesses exist. Mark missing
+  and `Verified-by:` routes when executable witnesses exist. Give each
+  criterion a concrete example with its exact expected result where the
+  behavior allows one: scaffold copies the spec's examples and does not invent
+  expected values. Mark missing
   verification pending; scaffolding owns concrete test design and route binding.
 - Assessment Targets, when a promised outcome needs subjective or expert
   judgment to evaluate: analytical quality, depth or usefulness of an output,
@@ -212,10 +215,17 @@ Populate `plans/<feature>/plan.md` with:
 - Implementation Strategy: dependency-ordered, independently verifiable
   milestones with Scope, Work, Decisions, and Discoveries.
 - Verification and Environment: references to native commands, non-obvious
-  setup and recovery notes, and `### Integrated Witness Proposal`. After both
+  setup and recovery notes, and `### Integrated Witness Proposal`. Name the
+  kinds of risk in the change and the verification method each calls for under
+  the host's testing strategy; a change gets the methods its risks need and no
+  others. After both
   documents are drafted, propose the complete flow through the real application
-  boundary, an e2e lane doubling only external systems, and live whenever the
-  feature calls a real provider/service and a run is feasible. Name ACs per lane
+  boundary and an e2e lane doubling only external systems. Propose live in two
+  cases, each only when a run is feasible: the feature changes what is sent to
+  a real provider or service or what is expected back, or its end behavior
+  depends on several systems or architecture elements working together and has
+  to be seen for real. A feature that only consumes a provider result is proved
+  against the double. Name ACs per lane
   and concrete fallback witnesses for exclusions, deterministic pass conditions,
   real/doubled systems, alignment criteria (observable contract conditions,
   not quality judgments) and retained artifacts. An alignment check's result
@@ -312,7 +322,8 @@ e2e shape, execution stages, bounded reruns and execution grant. Recommend e2e
 iteration during implementation and milestones, both lanes at implement exit,
 and a post-review rerun the owner may decline per lane; record that choice so a
 later lead can apply it as a standing grant through a witness waiver. When live
-is proposed, or declined for a real-provider feature, also record one class-5
+is proposed, or declined for a feature in either live case, also record one
+class-5
 `question` titled `Live witness: <slug>`. Bundle the posture and reason, all
 user-required prerequisites, allowed effects and cleanup or recovery,
 time/turn/retry and per-attempt/aggregate cost caps sized for both runs, and the

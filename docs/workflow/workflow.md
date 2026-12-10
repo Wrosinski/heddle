@@ -315,7 +315,8 @@ evidence and exceptions first. A small feature gets a few sentences.
 
 The lead records one class-8 question, `Specification checkpoint: <slug>`, with
 the overview as its body. It carries scope per part, concept deltas and the e2e
-shape, stages and grant; live, or declining live for a real-provider feature,
+shape, stages and grant; live, or declining live for a feature in either live
+case,
 adds the class-5 `Live witness: <slug>` question. Both are cited in the spec's
 Approved MVP and the plan. Both are approvals of prepared work, a question type
 the shared decision policy defines: a single option, and revisions happen in an

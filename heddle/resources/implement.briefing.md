@@ -121,7 +121,9 @@ formal gate artifacts retain their required structure and non-narration rules.
    is missing, drop what falls outside scope. When a ruling changes an open
    task's work, correct its text with `heddle task edit`, so the list keeps
    describing the remaining work.
-2. Implement in dependency order, writing tests alongside behavior. Independent
+2. Implement in dependency order. A test you write alongside the behavior is
+   an author test: it steers your work and proves no criterion, and when a
+   refactor that keeps behavior breaks it, delete it. Independent
    work packages may proceed in supervised parallel under the Collaboration
    topology below; the lead-owned current-task marker remains the integration
    frontier, not a worker scheduler. Before a package's first edit, read the
@@ -143,8 +145,16 @@ formal gate artifacts retain their required structure and non-narration rules.
    applicable results; rerun failed or affected checks after relevant changes,
    not after every edit or workflow boundary. Diagnose the first causal failure;
    fix defects in the requested implementation and report unrelated broken tests
-   for on-demand maintenance. Do not weaken a scaffolded contract to obtain
-   green. Scope `test_command` to changed behavior and affected survivor pins;
+   for on-demand maintenance. The scaffolded tests are the feature's contract
+   checks, written before the code by a session that did not implement it.
+   Changing one (editing an expected result, deleting, skipping, reclassifying
+   or waiving it) changes what judges the feature. Change one only when it is
+   wrong against the spec, never to obtain green, and record the test, the
+   change and the reason as a Discovery in that milestone. Record the same way
+   each contract check you add for a criterion case scaffold missed, because
+   its author is not independent. Completing a planned activation seam needs
+   no record. Close lists these records for the owner. Scope `test_command`
+   to changed behavior and affected survivor pins;
    future-red tests remain in their milestone, acceptance, or live scopes.
    Progressive command output and session prose are feedback; native proof is
    recorded only through a verification action authorized for this stage.
@@ -171,7 +181,10 @@ formal gate artifacts retain their required structure and non-narration rules.
    recording a run's `@coverage`, state in it how each MUST AC or decision such
    an item names is satisfied, or what supported gap remains. Apply supported
    Critical/Important IMPLEMENT fixes, rerun affected milestone/consumer proof,
-   and commit the remediation. After any material change since the latest round
+   and commit the remediation. A correctness fix starts from the finding's
+   counterexample: add it as a test at the public boundary, see it fail, then
+   fix; the test stays afterwards as a contract check. After any material
+   change since the latest round
    to the milestone's reviewed code or proof (production code, tests, fixtures
    or its verification command), judge by **Review rounds** whether it needs a
    verification round before advance, whichever finding prompted it;
@@ -515,7 +528,9 @@ output; judgment is never a verification fact or a way to turn red proof green.
 Required facts must match the current declared relevant content, commands and
 source inputs. A commit that leaves that content unchanged does not itself
 require another run. If proof fails, diagnose, fix, rerun affected milestone/
-consumer tests and the witness lanes, and commit the fix. After the
+consumer tests and the witness lanes, and commit the fix. When a witness or
+live run exposes a defect that a cheaper test could have shown, add that fast
+case together with the fix. After the
 last relevant milestone-review fix, refresh affected-consumer selection before the
 witness run. Record a final session handoff naming the evidence, the passing
 witness lanes, remaining decisions, and readiness for peer review. Write it for

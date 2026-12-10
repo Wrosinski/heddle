@@ -81,6 +81,8 @@ Assess each of these eight native dimension IDs exactly once:
   evidence, and that completion uses the required current proof. Planned tests
   are not executed tests; a command string, Git identity, mock assertion, or
   disabled reviewer cannot substitute for the property the contract names.
+  Check that the plan names the kinds of risk in the change with a method for
+  each, and proposes no method without a risk.
   Check that selection starts from the host's chosen budget and covers core
   behavior, uncertain or risky interactions and consequential failures at the
   cheapest adequate layer. Require independently selectable fast feedback and
@@ -96,7 +98,11 @@ Assess each of these eight native dimension IDs exactly once:
   real application boundary, internal composition is real, and doubles replace
   only external systems. Verify lane-specific AC coverage and concrete fallback
   witnesses, justified live posture, discriminating conditions, safe effects and
-  feasible prerequisites. Check headroom within host time limits and approved
+  feasible prerequisites. Live is justified when the feature changes what it
+  sends to a real provider or service or what it expects back, or when the end
+  behavior depends on several systems or architecture elements working
+  together; a feature that only consumes a provider result needs none.
+  Check headroom within host time limits and approved
   per-attempt/aggregate cost and retry bounds. Follow referenced decision IDs in
   workspace state to check shape and explicit grants for both proposed lanes;
   lead questions are not automatically embedded as prior review decisions.

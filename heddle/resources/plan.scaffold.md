@@ -36,7 +36,9 @@ internals open where several implementations meet the same contract.)_
 ## Verification and Environment
 
 _(Record non-obvious setup and recovery notes where a step can destroy or
-overwrite data. Start from the host's chosen test budget. Select core behavior,
+overwrite data. Name the kinds of risk in the change and the verification
+method each calls for under the host's testing strategy. Start from the host's
+chosen test budget. Select core behavior,
 uncertain or risky interactions, consequential failures, fast feedback and a
 fast public-boundary acceptance route at the cheapest adequate layers. Keep
 packaging, local e2e and live proof separate. For a shared fixture, inspect its
@@ -46,9 +48,12 @@ of defaulting to the full suite. A plan is not execution authority.)_
 ### Integrated Witness Proposal
 
 _(After drafting spec and plan, propose the complete user-visible flow through
-the real application boundary. The e2e lane doubles only external systems;
-propose live too whenever real providers/services, representative input,
-obtainable credentials, bounded cost and safe effects make it feasible. Name
+the real application boundary. The e2e lane doubles only external systems.
+Propose live too in two cases: the feature changes what is sent to a real
+provider or service or what is expected back, or its end behavior depends on
+several systems or architecture elements working together and has to be seen
+for real. In both, representative input, obtainable credentials, bounded cost
+and safe effects must make a run feasible. Name
 ACs per lane and concrete fallback witnesses for exclusions, deterministic pass
 conditions, real/doubled systems, alignment criteria (observable contract
 conditions, not quality judgments) and retained artifacts.
@@ -70,7 +75,8 @@ checkpoint before any review, including when reviewers are Off. When that
 checkpoint is off, cite the e2e grant by the research reference that records
 it, with its owner, date and bounds. The scope
 ruling includes explicit e2e execution authority for every posture; live or
-declining live for a real-provider feature has a bundled class-5 question.
+declining live for a feature in either live case has a bundled class-5
+question.
 Reference exact native decision IDs and grants here. Unresolved owner choices
 block progression; scheduled auto-resolvable setup may remain a task. Scaffold
 binds exact commands within the grant and routes material changes as class-2

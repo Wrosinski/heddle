@@ -233,6 +233,14 @@ final checkpoint. Moving a judged criterion out of the accepted ACs is a
 contract change that needs an explicit owner ruling, never a silent demotion
 at close.
 
+List in Outcomes every contract check that changed after scaffold review (an
+edited expected result, a deletion, a skip, a reclassification or a waiver) and
+every contract check the implement session wrote for a criterion case scaffold
+missed, each with its test and reason, or state that there were none. Build the
+list from the milestones' Discoveries and the Git history of the tests the
+`Verified-by:` routes name, not from memory. The owner reads it to see where
+the judge of the feature moved.
+
 Write the two close artifacts the runtime audits at final acceptance:
 
 - the friction retrospective at `plans/<slug>.friction-retrospective.md`,

@@ -26,6 +26,8 @@ Follow the finding emission rules in `prompt-authoring-standards.md#review-findi
 
 [partial-test-execution-scope]
 
+[partial-counterexample-finding]
+
 ---
 
 ## Document Read Instructions
@@ -223,6 +225,8 @@ unowned rubric or a demand for abstraction without a demonstrated consumer.
 
 - Do tests verify observable behavior (traceable to AC IDs) or just internal structure?
 - Tautological tests: tests that cannot fail regardless of implementation correctness.
+- Tests that copy a literal from the code, restate the rule under test, or name no defect a caller would see: they cost upkeep and prove nothing, so recommend removal.
+- Changed contract checks: where a scaffolded test had its expected result edited, or was deleted, skipped or reclassified, does the spec support the change and do the plan's Discoveries record it? A change that only makes the test pass is a finding.
 - Critical path coverage: are the main use cases from the Feature Spec tested?
 - Edge case coverage: are edge cases identified in Conceptual Design tested?
 - False confidence: could tests pass while the feature is broken? (Tests that verify mocks or stubs instead of behavior.)

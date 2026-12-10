@@ -17,7 +17,10 @@ evidence.
   behavior-preserving simplification against repository principles.
 - material-test-changes: check that changed tests exercise the public boundary,
   fail on the named counterexample, and do not substitute mock returns or recorded
-  outcomes for the property under test.
+  outcomes for the property under test. Where the milestone edits an expected
+  result in a scaffolded test, or deletes, skips or reclassifies one, check
+  that the spec supports the change and that the plan's Discoveries record it;
+  a change that only makes the test pass is a finding.
 
 Use MR finding IDs. The descriptive assessment reflects the actual milestone
 evidence; it neither advances the milestone nor accepts the feature.
@@ -27,6 +30,8 @@ evidence; it neither advances the milestone nor accepts the feature.
 [partial-review-evidence-depth]
 
 [partial-test-execution-scope]
+
+[partial-counterexample-finding]
 
 ## Inputs and authority
 

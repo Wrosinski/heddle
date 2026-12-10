@@ -42,6 +42,8 @@ turning a clean source inspection into feature acceptance.
 
 [partial-test-execution-scope]
 
+[partial-counterexample-finding]
+
 ## Inputs and authority
 
 Use the Gate Runtime Manifest for resolved paths, assigned scope and permitted

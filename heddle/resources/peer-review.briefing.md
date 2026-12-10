@@ -61,7 +61,9 @@ Use `prompt-authoring-standards.md#finding-structure` for classification.
 
 Route accepted findings by what they change:
 
-- An implementation defect changes code/tests and targeted verification.
+- An implementation defect changes code/tests and targeted verification. Turn
+  the reviewer's counterexample into a test at the public boundary and watch
+  it fail before you fix the code; keep it afterwards as a contract check.
 - Documentary drift under an unchanged approved contract reconciles the
   Feature Spec and plan, then runs `heddle validate`.
 - A change to an AC, labeled assumption, or prior user decision remains REPORT.

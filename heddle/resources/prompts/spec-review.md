@@ -66,7 +66,10 @@ Assess each of these seven native dimension IDs exactly once:
 - **acceptance-criteria-quality:** There is one canonical AC list with unique
   IDs, consistent `Priority: MUST|SHOULD|MAY` (omission defaults to MUST), and
   observable inputs/preconditions, action, outcomes, and consequential failure
-  classes. Preserve `Verified-by:` routes where witnesses exist; explicit
+  classes. Each criterion states a result concrete enough for a test to assert
+  exactly, such as an example with its expected value; report a criterion that
+  would leave scaffolding to invent the expected value.
+  Preserve `Verified-by:` routes where witnesses exist; explicit
   pending verification before scaffolding is not a false execution claim.
   Gherkin is an optional representation: `Scenario Outline`, Given/When/Then,
   and populated Examples can express the same observable contract. An AC whose

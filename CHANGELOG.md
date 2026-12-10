@@ -136,8 +136,15 @@ authority for the installed version.
   to the kind of risk in a change. A new guide, `docs/workflow/writing-tests.md`,
   says how to design, write and review one test, and the
   `contract-value-citation-lock` pattern now asks for a literal value-lock
-  test only on a public surface that is hard to undo. The packaged briefings
-  and reviewer instructions have not been updated for this yet.
+  test only on a public surface that is hard to undo. The packaged stage
+  briefings and review instructions now carry this. Scaffold is told how to
+  write few tests that can each fail for a real defect. The implement session
+  records every change it makes to a scaffolded test, and close lists them for
+  the owner. Milestone, behavior and peer review report a correctness finding
+  as a failing test. A live lane is proposed only when a feature changes what
+  it sends to a provider or expects back, or when its end behavior depends on
+  several systems working together. Nothing in the runtime enforces these
+  instructions yet.
 - Every repository that uses Heddle now creates and ratifies its own testing
   strategy during integration, by using Heddle's as a baseline, adjusting it
   or writing a new one. The host-integration guide describes the three routes

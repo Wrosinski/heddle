@@ -9,6 +9,11 @@ confirmation. Preserve useful pre-existing behavior with survivor pins; new or
 changed behavior must have a discriminator that is red for the intended
 reason.
 
+The tests written here are the feature's contract checks. They count as
+evidence because they are written before the code, from the contract, by a
+session that does not implement it. Tests the implement session adds later
+steer that session and prove no criterion on their own.
+
 ## Authority and sources
 
 This session may edit tests, the Feature Spec's `Verified-by:` routes, the
@@ -63,6 +68,36 @@ Scaffolding review applies the `boundary-and-proof.md` prompt partial. Cover the
 states that cross each boundary an AC depends on, and make every test able to
 fail for the real defect rather than pass on a value or authority it supplies
 itself.
+
+Write few tests and make each one count: a test that cannot fail for a real
+defect proves nothing and still has to be run, read and repaired. Before
+writing a case, answer three questions.
+
+1. Which defect does it detect? Name what a user or caller would see go wrong:
+   a wrong result or exit code, lost or changed state, a refusal that does not
+   happen. When you cannot name one, leave the case out.
+2. Where does the expected value come from? Take it from the contract: the
+   criterion's example, an invariant, or a value worked out by hand. Use the
+   spec's examples exactly. A value copied from what the code returns, computed
+   in the test by the rule under test, or read back from a mock or fixture is
+   not an expectation. When a criterion gives no concrete expected result,
+   raise it instead of inventing one.
+3. Which wrong implementation would still pass? Try one that does nothing,
+   returns a constant, accepts everything, refuses everything, or ignores the
+   input the criterion names. If one passes, add the nearest case whose outcome
+   must differ.
+
+For each criterion, cover its main example through the public boundary with
+exact results, the nearest case with the opposite outcome for each decision it
+makes, and each failure the contract names, asserting the specific error and
+that nothing was written. Then stop. A further case needs a reason: the
+contract names it, two stated rules meet there, it reproduces a real defect,
+or getting it wrong is silent or hard to undo. A test per helper, every
+combination of parameters, or a pin of an internal constant does not earn a
+place. An input the contract does not name is a spec gap to raise, because a
+test that settles it extends the contract without the owner. Further values
+and combinations belong in a table against pure logic, where a row costs
+milliseconds.
 
 All execution below follows explicit scope authority. Broad suites and both
 local full-workflow e2e and external tests require a request covering the exact
@@ -247,7 +282,9 @@ Classify each scaffolded test:
 - **Red discriminator** — covers behavior introduced or changed by this
   feature. Before implementation it must FAIL or ERROR because the named
   behavior is absent, not because imports, fixtures, or infrastructure are
-  accidentally broken.
+  accidentally broken. Where the command or function under test already
+  exists, the test fails at its assertion; an import or usage error is the
+  intended red only for an entry point the feature adds.
 - **Survivor pin** — proves behavior that already works and must remain stable.
   It must pass before implementation and be visibly labelled.
 
@@ -259,6 +296,9 @@ discriminator passes — trace what it actually depends on:
   to depend on the missing behavior.
 - It asserts on mock wiring, a hardcoded value, or a constant: the test is
   tautological — rewrite it against behavior that requires implementation.
+- It asserts only a refusal, an absence or no change, which code that does
+  nothing also satisfies: show the accepted case first in the same test, so
+  the test stays red until the behavior exists.
 - It proves pre-existing behavior the planned change puts at risk:
   reclassify it as a labelled survivor pin. If the behavior is not at risk,
   it does not belong in this feature's scaffold.

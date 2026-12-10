@@ -177,6 +177,21 @@ Identify tests that cannot meaningfully fail even before implementation exists:
   contract promises top-level routing or composed behavior, test that boundary
   rather than a helper that bypasses it. Every assertion must be able to fail
   for the actual contract defect.
+- Expected values that do not come from the contract: copied from what the
+  code returns, computed in the test by the rule under test, or a literal copy
+  of an internal constant. Such a test fails only when someone edits the code,
+  and that edit changes both copies. A literal pin is sound only for a public
+  surface that is hard to undo, such as a wire vocabulary, an exit-code set or
+  a stored format.
+- A refusal, absence or no-change assertion standing alone. Code that does
+  nothing satisfies it, so it counts only when the same test first shows the
+  accepted case.
+- Tests that name no defect a caller would see: one per helper, one per
+  parameter combination without a distinct contract failure, or a repeat of a
+  property a cheaper test already proves. More tests are not more proof, and
+  each one has to be kept; recommend removal. A test that settles an input the
+  contract does not name extends the contract: report the input as a spec gap
+  for the owner.
 
 For each tautological test, explain why it provides no feedback signal and what it should assert instead.
 
@@ -198,7 +213,9 @@ Evaluate whether the scaffolded tests will fail when run before implementation:
   be removed.
 - Every changed-behavior AC must have at least one non-skipped red discriminator
   that imports or asserts behavior requiring implementation and therefore fails
-  or errors.
+  or errors. When the entry point it exercises already exists, expect a
+  failure at the assertion; an import or usage error is the intended red only
+  for an entry point the feature adds.
 - Compare the supplied public-contract and fixture-precondition evidence with
   the tests and their imported test helpers. Confirm the fixture can reach the
   intended assertion and the reported failure cause is the missing behavior,
@@ -247,8 +264,12 @@ Evaluate the live end-to-end test design against the acceptance test:
 - Is the test isolated behind a marker (e.g., `@pytest.mark.live`) and excluded from CI/default test runs?
 - Are effects idempotent or safely reversible under the approved cleanup and
   recovery plan, including bounded reruns?
-- For a real-provider feature without live, is the owner's reason and fallback
-  recorded? A substitute alone cannot authorize declining a feasible live lane.
+- Live applies when the feature changes what is sent to a real provider or
+  service or what is expected back, or when its end behavior depends on several
+  systems or architecture elements working together. For such a feature
+  without live, is the owner's reason and fallback recorded? A substitute alone
+  cannot authorize declining a feasible live lane. A feature that only consumes
+  a provider result needs no live lane.
 - Do time, turn, retry and per-attempt/aggregate cost caps leave expected healthy
   runs headroom within the host's limits and explicit grant?
 - Does a declared alignment check retain its artifacts and specify observable
@@ -416,11 +437,13 @@ pipelines retain their version-bound rule in the shared standards.
 Classification (IMPLEMENT / REPORT / IGNORE) and severity (Critical / Important / Minor) use the shared taxonomy in `prompt-authoring-standards.md#finding-structure` and `#severity-taxonomy`. Finding IDs use the `TS-` prefix.
 
 - **IMPLEMENT** examples: missing test for a specified AC behavior; an assertion
-  that cannot fail for its claimed defect; missing AC linkage required by the
-  repository. Name the location and the behavior a covering test must verify.
+  that cannot fail for its claimed defect; a test to remove because it names no
+  defect a caller would see; missing AC linkage required by the repository.
+  Name the location and the behavior a covering test must verify.
 - **REPORT** examples: an unresolved acceptance-scope choice or live-test
-  prerequisite decision. Preserve the native decision fields above; do not
-  reopen an already settled scope choice.
+  prerequisite decision; an input the contract does not name that a test would
+  settle. Preserve the native decision fields above; do not reopen an already
+  settled scope choice.
 - **IGNORE** examples: minor test-code style observations; framework-idiom variations that do not affect coverage quality or red-phase readiness.
   </classification_guide>
 
