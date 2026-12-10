@@ -558,6 +558,7 @@ tests/pytest_policy.py
 tests/readiness_helpers.py
 tests/runtime/adoption_helpers.py
 tests/runtime/authoring_helpers.py
+tests/runtime/command_surface_fixture.py
 tests/runtime/conftest.py
 tests/runtime/git_helpers.py
 tests/runtime/policy_helpers.py
