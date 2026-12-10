@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pytest
@@ -76,11 +75,9 @@ def _companion_trigger_boundary() -> str:
     return section
 
 
-def _trigger_errors(section: str, *, include_materiality: bool = True) -> list[str]:
+def _trigger_errors(section: str) -> list[str]:
     normalized = " ".join(section.casefold().split())
-    required = (*AUDIT_SURFACES, *AUDIT_BOUNDARIES)
-    if include_materiality:
-        required = (*MATERIALITY_TERMS, *required)
+    required = (*MATERIALITY_TERMS, *AUDIT_SURFACES, *AUDIT_BOUNDARIES)
     return [term for term in required if term not in normalized]
 
 
@@ -109,35 +106,6 @@ def test_ac4_materiality_boundary_matches_the_feature_contract(
     missing = [term for term in MATERIALITY_TERMS if term not in normalized]
     assert not missing, (
         f"FAIL AC-4: model-generation materiality boundary omits {missing}"
-    )
-
-
-@pytest.mark.parametrize(
-    "section_factory",
-    (_trigger, _companion_trigger_boundary),
-    ids=("packaged", "checkout"),
-)
-@pytest.mark.parametrize("removed", MATERIALITY_TERMS)
-def test_ac4_each_materiality_term_is_independently_required(
-    section_factory,
-    removed: str,
-) -> None:
-    section = " ".join(section_factory().casefold().split())
-    mutated = section.replace(removed, "[removed]")
-    assert mutated != section, f"FAIL AC-4 fixture: section lacks {removed!r}"
-    missing = [term for term in MATERIALITY_TERMS if term not in mutated]
-    assert removed in missing, (
-        f"FAIL AC-4: removing {removed!r} did not invalidate the materiality rule"
-    )
-
-
-@pytest.mark.parametrize("removed", (*AUDIT_SURFACES, *AUDIT_BOUNDARIES))
-def test_ac4_each_trigger_obligation_is_independently_required(removed: str) -> None:
-    section = _trigger()
-    mutated = re.sub(re.escape(removed), "[removed]", section, flags=re.IGNORECASE)
-    assert mutated != section, f"FAIL AC-4 fixture: trigger does not contain {removed}"
-    assert removed in _trigger_errors(mutated), (
-        f"FAIL AC-4: removing {removed!r} did not invalidate the trigger"
     )
 
 

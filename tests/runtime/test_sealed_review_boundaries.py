@@ -73,6 +73,27 @@ def _closed_review(
     return host, path, calls, origin
 
 
+@pytest.mark.parametrize(
+    ("stage", "role", "open_scopes"),
+    [
+        ("implement", "milestone-review", ["m1", "m2"]),
+        ("scaffold", "review-test-scaffolding", ["feature"]),
+    ],
+    ids=["milestone", "feature"],
+)
+def test_orient_reports_unconverged_reviews_at_the_declared_scope(
+    tmp_path, monkeypatch, stage, role, open_scopes
+):
+    current_host(tmp_path, monkeypatch, stage=stage, overrides=_policy_for(role))
+    result = execute(ops.Orient(feature=V7_FEATURE))
+    assert result.ok, result.to_envelope()
+    assert [
+        row["scope"]
+        for row in result.data["review_closure"]["assignments"]
+        if row["role"] == role and not row["closed"]
+    ] == open_scopes
+
+
 def test_ac1_scaffold_transition_seals_review_before_shared_path_changes(
     tmp_path, monkeypatch, run_cli
 ):

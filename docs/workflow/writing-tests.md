@@ -19,13 +19,13 @@ Answer these before writing a test and again after. A reviewer should be able to
 2. **Where does the expected value come from?** From the contract: an example in the acceptance criterion, an invariant, or a value worked out by hand and written as a literal. Not from running the code, from the same rule written again in the test, or from a value the test supplied itself, such as a mock's return value or a fixture field read back.
 3. **Which wrong implementation still passes?** Try the one that does nothing, returns a constant, accepts everything, refuses everything, or ignores the input the criterion says matters. If any of them passes, add the nearest case where the outcome must differ.
 
-A weak test, `tests/kernel/test_transcriptions.py::test_per_milestone_scope_marks_exactly_implement`:
+An earlier test copied the stage constant directly.
 
 ```python
 assert PER_MILESTONE_GATE_STAGES == frozenset({"implement"})
 ```
 
-The production line holds the same literal, so the test fails only when someone edits the constant, and that person edits both copies. The stronger test asserts what the constant decides: at `implement`, an unconverged review is reported for the milestone; at any other stage, it is reported for the feature. A literal copy is right only as a structural check of a public surface that is hard to undo, such as a wire vocabulary, an exit-code set or a stored format.
+The production line holds the same literal, so the test fails only when someone edits the constant, and that person edits both copies. The stronger test asserts what the constant decides: at `implement`, an unconverged review is reported for the milestone; at any other stage, it is reported for the feature. The [orient scope test](../../tests/runtime/test_sealed_review_boundaries.py) now checks those results. A literal copy is right only as a structural check of a public surface that is hard to undo, such as a wire vocabulary, an exit-code set or a stored format.
 
 A strong test, `tests/kernel/test_sealed_review_boundaries.py::test_ac5_receipt_record_digest_is_canonical_and_content_sensitive`, asserts that a reordered record keeps its digest and a changed record does not. A constant digest fails one assertion and an order-dependent digest fails the other. The test computes no hash.
 

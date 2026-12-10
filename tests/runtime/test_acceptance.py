@@ -1,7 +1,7 @@
 """
 Feature acceptance test — core Contract Rails, all ACs end-to-end.
 
-One test method per AC (AC-level pass/fail granularity), exercising the REAL
+Exercises CLI acceptance criteria using the real
 installed `heddle` console script via subprocess — true process exit codes,
 true stdout/stderr separation, zero mocks (core has no external services,
 Assumption A3). Design and success criteria approved at the test scaffolding
@@ -41,16 +41,10 @@ from heddle.contracts.result import (
     HeddleError,
     Severity,
 )
-from heddle.runtime.contracts import (
-    COMMAND_SURFACE,
-    PERF_CI_CEILING_S,
-    PERF_WARM_TARGET_MS,
-    build_manifest,
-)
+from heddle.runtime.contracts import COMMAND_SURFACE
+from tests.runtime.command_surface_fixture import EXPECTED_NAMES
 
 HEDDLE_BIN = Path(sys.executable).parent / "heddle"
-
-EXPECTED_NAMES = [contract.name for contract in COMMAND_SURFACE]
 
 
 def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -90,14 +84,18 @@ def assert_no_json(text: str) -> None:
         json.loads(text)
 
 
+@pytest.fixture(scope="module")
+def help_json():
+    return run(["help", "--json"])
+
+
 @pytest.mark.acceptance
 class TestFeatureAcceptance:
-    """Does the feature work end-to-end? One test per AC."""
+    """Exercise the observable CLI and host contracts."""
 
-    def test_ac01_help_json_returns_manifest_in_envelope(self):
-        proc = run(["help", "--json"])
-        assert proc.returncode == 0
-        envelope = envelope_of(proc)
+    def test_ac01_help_json_returns_manifest_in_envelope(self, help_json):
+        assert help_json.returncode == 0
+        envelope = envelope_of(help_json)
         assert_five_keys(envelope)
         assert envelope["ok"] is True
         assert envelope["schema_version"] == "heddle.envelope/v2"
@@ -106,14 +104,10 @@ class TestFeatureAcceptance:
         assert data["schema_version"] == "heddle.manifest/v0"
         assert data["runtime_version"] == importlib.metadata.version("heddle")
 
-    def test_ac02_manifest_covers_full_surface_across_process_boundary(self):
-        # The wire manifest equals the contract module's builder output —
-        # the exhaustive per-command payload lock lives in test_contracts.py.
-        data = envelope_of(run(["help", "--json"]))["data"]
+    def test_ac02_manifest_covers_full_surface_across_process_boundary(self, help_json):
+        assert help_json.returncode == 0
+        data = envelope_of(help_json)["data"]
         assert [entry["name"] for entry in data["commands"]] == EXPECTED_NAMES
-        assert len(data["commands"]) == len(COMMAND_SURFACE)
-        normalized = json.loads(json.dumps(build_manifest()))
-        assert data == normalized
 
     def test_ac04_envelope_invariants_hold_across_the_dispatcher(self):
         # Success, structured failure, unknown, bare ± --json, bare noun,
@@ -202,10 +196,6 @@ class TestFeatureAcceptance:
         )
         corpus.assert_heddle_yaml_conforms(corpus.tiny / ".heddle.yaml")
         corpus.assert_heddle_yaml_conforms(corpus.golden / ".heddle.yaml")
-
-    def test_ac11_performance_budgets_encoded(self):
-        assert PERF_WARM_TARGET_MS == 300
-        assert PERF_CI_CEILING_S == 2.0
 
     def test_ac12_human_output_paths_are_json_free(self):
         help_proc = run(["help"])

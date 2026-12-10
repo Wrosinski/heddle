@@ -31,10 +31,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from heddle.runtime.contracts import (
-    PERF_CI_CEILING_S,
-    PERF_WARM_TARGET_MS,
-)
+from heddle.runtime.contracts import PERF_WARM_TARGET_MS
 from tests.runtime.search_helpers import snapshot_tree
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -80,11 +77,8 @@ class TestAC15PerformanceAndHotPath:
             code, _out, _err = run_cli(argv)
             elapsed = time.perf_counter() - start
             assert code == 0
-            assert elapsed < PERF_CI_CEILING_S, (
-                f"FAIL: `heddle {' '.join(argv)}` took {elapsed:.3f}s — the "
-                f"{PERF_CI_CEILING_S}s ceiling is the algorithmic-regression "
-                "tripwire (PERF_CI_CEILING_S, identity)"
-            )
+            # The architecture publishes a 2s ceiling independently of the CLI.
+            assert elapsed < 2.0, f"heddle {' '.join(argv)} took {elapsed:.3f}s"
             # The 300 ms design target is reported, never asserted (AC-15).
             print(
                 f"note: heddle {' '.join(argv)} warm elapsed "
