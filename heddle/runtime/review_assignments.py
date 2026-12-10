@@ -15,7 +15,7 @@ from typing import Any, cast
 
 from heddle.contracts import operations as ops
 from heddle.contracts.decisions import Disposition
-from heddle.contracts.feature_policy import ReviewClosure, ReviewResolution
+from heddle.contracts.feature_policy import OriginalRef, ReviewClosure, ReviewResolution
 from heddle.contracts.gate_execution import model_selection_refusal
 from heddle.contracts.result import (
     Conflict,
@@ -79,9 +79,11 @@ from heddle.kernel.readiness import (
     implementation_pending_text,
 )
 from heddle.kernel.review_closure import (
+    OpenRemedy,
     assess_review_closure,
     no_decrease,
     required_obligation,
+    review_route,
     settles_decision_route,
 )
 from heddle.kernel.review_equivalence import equivalence_identity, rule_id_for
@@ -900,11 +902,6 @@ class _EvidenceQualification:
         return self.predicate is None
 
 
-# What closes an open reference at a kernel stop; see
-# _Qualification.open_remedies.
-OPEN_RE_RECORD = "re-record"
-OPEN_COVERAGE = "coverage"
-OPEN_ROUND_OR_OWNER = "round-or-owner"
 # The stops the kernel derives; each records a pending owner decision.
 _KERNEL_STOPS = frozenset({"round-limit", "no-progress", "no-decrease"})
 
@@ -1645,8 +1642,8 @@ class _Qualification:
     def open_remedies(
         self,
         assignment: ReviewAssignment,
-        open_refs: tuple[tuple[str, str], ...],
-    ) -> tuple[str, ...]:
+        open_refs: tuple[OriginalRef, ...],
+    ) -> dict[OriginalRef, OpenRemedy]:
         """Classify each open reference by the work that can close it.
 
         ``re-record``: the lead re-records the row's evidence, after a rerun or
@@ -1668,14 +1665,15 @@ class _Qualification:
         latest = self._latest_dispositions(assignment)
         basis = self.basis(assignment)
         reference: ManifestReference | None = None
-        remedies = []
-        for run_id, finding_id in open_refs:
-            disposition = latest.get((run_id, finding_id))
+        remedies = {}
+        for ref in open_refs:
+            run_id, finding_id = ref
+            disposition = latest.get(ref)
             if disposition is None:
-                remedies.append(
-                    OPEN_COVERAGE
+                remedies[ref] = (
+                    OpenRemedy.COVERAGE
                     if finding_id == "@coverage" and run_id in latest_round
-                    else OPEN_ROUND_OR_OWNER
+                    else OpenRemedy.ROUND_OR_OWNER
                 )
                 continue
             if disposition.status not in {"addressed", "settled"} or (
@@ -1685,14 +1683,14 @@ class _Qualification:
             ):
                 # Qualifying evidence the kernel still holds open owes a duty
                 # re-recording cannot discharge.
-                remedies.append(OPEN_ROUND_OR_OWNER)
+                remedies[ref] = OpenRemedy.ROUND_OR_OWNER
                 continue
             if reference is None:
                 reference = self.basis_reference(assignment, stamped=False)
-            remedies.append(
-                self._resolution_remedy(assignment, disposition, basis, reference)
+            remedies[ref] = self._resolution_remedy(
+                assignment, disposition, basis, reference
             )
-        return tuple(remedies)
+        return remedies
 
     def _resolution_remedy(
         self,
@@ -1700,7 +1698,7 @@ class _Qualification:
         disposition: AssignmentDisposition,
         basis: str | None,
         reference: ManifestReference,
-    ) -> str:
+    ) -> OpenRemedy:
         """Whether re-recording closes one stale affirmative row."""
         route = _decision_route(
             self.snapshot.state,
@@ -1709,28 +1707,30 @@ class _Qualification:
             disposition.decision_id,
         )
         if not route.qualifies:
-            return OPEN_ROUND_OR_OWNER
+            return OpenRemedy.ROUND_OR_OWNER
         candidate = _reaffirm_candidate(disposition, basis, reference)
         result = _qualify_resolution(self, candidate, basis, assignment=assignment)
         if result.qualifies:
-            return OPEN_RE_RECORD
+            return OpenRemedy.RE_RECORD
         # Refreshing review evidence or an inspection duty needs a new round.
         if (
             not result.stale
             or disposition.requires_inspection
             or disposition.evidence_kind == "review"
         ):
-            return OPEN_ROUND_OR_OWNER
+            return OpenRemedy.ROUND_OR_OWNER
         if result.predicate != "reference-changed":
-            return OPEN_RE_RECORD
+            return OpenRemedy.RE_RECORD
         # Citations are judged first, so a changed one hides what the rest of
         # the evidence now shows; judge the row as the lead would re-cite it.
         recited = self._recited(candidate)
         if recited is None:
-            return OPEN_ROUND_OR_OWNER
+            return OpenRemedy.ROUND_OR_OWNER
         result = _qualify_resolution(self, recited, basis, assignment=assignment)
         return (
-            OPEN_RE_RECORD if result.qualifies or result.stale else OPEN_ROUND_OR_OWNER
+            OpenRemedy.RE_RECORD
+            if result.qualifies or result.stale
+            else OpenRemedy.ROUND_OR_OWNER
         )
 
     def _recited(
@@ -2027,22 +2027,6 @@ def build_boundary_acceptance(
     return ops.decoded_payload(receipt)
 
 
-def _stop_needs_only_rerecording(
-    frame: _Qualification, assignment: ReviewAssignment, closed: ReviewClosure
-) -> bool:
-    """A kernel stop whose open work closes by re-recording evidence alone.
-
-    At a round limit the latest round's undisposed coverage counts too; every
-    other open reference keeps the stop for its round or owner decision.
-    """
-    if closed.next_step != "decision" or not closed.open_refs:
-        return False
-    allowed = {OPEN_RE_RECORD}
-    if closed.stop_reason == "round-limit":
-        allowed.add(OPEN_COVERAGE)
-    return set(frame.open_remedies(assignment, closed.open_refs)) <= allowed
-
-
 def projection(
     config: ProjectConfig,
     snapshot: FeatureSnapshot,
@@ -2166,12 +2150,33 @@ def projection(
             ):
                 owner = stop_decision.id
                 owners = [owner]
+            pending = core.pending_retained(snapshot.state, assignment.id)
+            route = review_route(
+                closed,
+                retained_response=bool(pending),
+                pending_owner=owner is not None,
+                resolved_by_disposition=(
+                    stop_decision is not None
+                    and stop_decision.status == "resolved"
+                    and isinstance(stop_decision.resolution, Disposition)
+                ),
+                continuation_authorized=core.continuation_authorized(
+                    snapshot.state, assignment
+                ),
+                sealed=receipt is not None,
+            )
+            remedies = (
+                frame.open_remedies(assignment, route.refs_to_qualify)
+                if basis_applies and route.refs_to_qualify
+                else {}
+            )
             row = {
                 "assignment_id": assignment.id,
                 "role": assignment.role,
                 "scope": assignment.scope,
                 "policy_revision": assignment.policy_revision,
                 **ops.decoded_payload(closed),
+                "next_step": route.next_step(remedies),
                 "decision_id": owner,
                 "decision_ids": owners,
                 "evidence_state": evidence_state,
@@ -2200,7 +2205,8 @@ def projection(
                 )
                 if recorded_stop in _KERNEL_STOPS:
                     row["stop_reason"] = recorded_stop
-            pending = core.pending_retained(snapshot.state, assignment.id)
+            if route.authorized_round:
+                row["authorized_round"] = True
             row["retained_responses"] = [ops.decoded_payload(r) for r in pending]
             # Judging a report current needs the subject, which an unavailable
             # baseline or a sealed receipt leaves without a current basis.
@@ -2215,59 +2221,24 @@ def projection(
                 else []
             )
             row["calls_completed"] += len(pending)
-            if pending:
-                row["next_step"] = "interpret"
-            elif owner and not closed.missing_slots:
-                row["next_step"] = "decision"
-            elif (
-                stop_decision is not None
-                and stop_decision.status == "resolved"
-                and isinstance(stop_decision.resolution, Disposition)
-                and not closed.closed
-                and not closed.missing_slots
-            ):
-                row["next_step"] = "disposition"
-            elif (
-                receipt is None
-                and basis_applies
-                and _stop_needs_only_rerecording(frame, assignment, closed)
-            ):
-                row["next_step"] = "disposition"
-            elif closed.stop_reason == "round-limit" and core.continuation_authorized(
-                snapshot.state, assignment
-            ):
-                row["next_step"] = "policy"
-            elif (
-                closed.closed
-                and receipt is None
-                and closed.rounds_remaining != 0
-                and core.continuation_authorized(snapshot.state, assignment)
-            ):
-                # The owner's continue-review ruling on a closed assignment's
-                # stop still buys its round, which runs before the stage moves
-                # on. At a reached cap the round needs the owner's allowance
-                # first, so a closed assignment exits as before until then.
-                row["authorized_round"] = True
-                row["next_step"] = "run"
             explained: tuple[tuple[EvidenceExplanation, bool], ...] = ()
             if receipt is None and basis_applies and closed.open_refs:
-                remedy = next_action(snapshot, row).action
                 if (
-                    isinstance(remedy, ops.AuthoringAction)
-                    and remedy.work == "review-disposition"
+                    row["next_step"] == "disposition"
+                    and _inspection_round_reason(snapshot, row) is None
                 ):
                     if reaffirm is None:
                         reaffirm = _reaffirm_work(frame)
                     if assignment.id in reaffirm.routed:
                         # A writable stale row routes the one boundary-level
                         # reaffirm work, which every such assignment shares.
-                        row["next_step"] = "reaffirm"
+                        row["next_step"] = route.next_step(remedies, reaffirmable=True)
                         row["reaffirm"] = reaffirm.work
                         if _unresolved_kernel_stop(snapshot, row):
                             reaffirm.work["stops"].append(
                                 f"{row['role']} {row['scope']} ({row['stop_reason']})"
                             )
-                        remedy = next_action(snapshot, row).action
+                remedy = next_action(snapshot, row).action
                 explained = frame.explain_open(assignment, closed.open_refs, remedy)
             row["evidence_explanations"] = []
             for explanation, _stale in explained:

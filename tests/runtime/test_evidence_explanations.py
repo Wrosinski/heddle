@@ -327,9 +327,8 @@ def test_ac7_public_review_explanations_keep_manual_and_command_remedies(
     assert remedy["operation"]["name"] == "review round-open"
 
 
-@pytest.mark.parametrize("genuinely_open", [False, True])
 def test_changed_citation_at_round_limit_routes_to_resubmission_not_stop(
-    tmp_path, monkeypatch, run_cli, genuinely_open
+    tmp_path, monkeypatch, run_cli
 ):
     from tests.tiering_helpers import entry
     from tests.tiering_review_helpers import (
@@ -345,36 +344,35 @@ def test_changed_citation_at_round_limit_routes_to_resubmission_not_stop(
         overrides={"spec-review": entry("spec-review", limit=1)},
     )
     findings = [finding("SP-I1", classification="implement")]
-    if genuinely_open:
-        findings.append(finding("SP-I2", classification="implement"))
     calls = provider_transport(monkeypatch, review_content(findings=findings))
     code, result = gate_command(run_cli, "run-gate", "spec-review")
     assert code == 4 and result["ok"], result
     origin = runs(path)[0]["run_id"]
     rows = [disposition(origin), disposition(origin, "@coverage", status="settled")]
-    if genuinely_open:
-        rows.append(disposition(origin, "SP-I2", status="retained"))
     assert dispose(path, rows).ok
     source = host / "src/example.py"
     source.write_text(source.read_text() + "\n# citation changed\n")
 
-    row = review_status(path)
+    before = path.read_bytes()
+    status = application.execute(ops.Status(feature=V7_FEATURE))
+    assert status.ok, status.to_envelope()
+    row = next(
+        r
+        for r in status.data["review_closure"]["assignments"]
+        if r["role"] == "spec-review"
+    )
     assert row["stop_reason"] == "round-limit" and not row["closed"]
-    action = application.execute(ops.Status(feature=V7_FEATURE)).next_actions[0].action
-    if genuinely_open:
-        assert row["next_step"] == "decision"
-        assert isinstance(action, ops.CommandAction)
-        assert isinstance(action.operation, ops.ReviewRoundOpen)
-        return
+    action = status.next_actions[0].action
     assert row["next_step"] == "disposition" and row["evidence_state"] == "stale"
     assert isinstance(action, ops.AuthoringAction)
     assert action.work == "review-disposition"
-    reason = application.execute(ops.Status(feature=V7_FEATURE)).next_actions[0].reason
+    reason = status.next_actions[0].reason
     assert "The round-limit stop is reached" in reason
     assert "needs another verification round is still the lead's judgement" in (
         reason
     ), "every review stage leaves another round to the lead"
     assert set(action.references) == {f"{origin}#SP-I1", f"{origin}#@coverage"}
+    assert path.read_bytes() == before
     assert dispose(path, rows).ok
     assert review_status(path)["closed"] and len(calls) == 1
 
@@ -521,37 +519,6 @@ def test_verification_behind_a_basis_change_routes_by_its_own_status(
         return
     assert row["next_step"] in {"disposition", "reaffirm"}, (
         "a stale verification still routes the mandatory round-limit stop"
-    )
-
-
-def test_changed_citation_at_milestone_round_limit_leaves_the_round_to_the_lead(
-    tmp_path, monkeypatch, run_cli
-):
-    """Re-citing past the stop closes rows; another round stays the lead's call."""
-    from tests.tiering_review_helpers import disposition
-
-    def rows(origin):
-        return [
-            disposition(origin, "MI-I1", references=["tests/check.py"]),
-            disposition(
-                origin, "@coverage", status="settled", references=["tests/check.py"]
-            ),
-        ]
-
-    host, _path, _origin, _calls = _milestone_review_at_round_limit(
-        tmp_path, monkeypatch, run_cli, rows
-    )
-    cited = host / "tests/check.py"
-    cited.write_text(cited.read_text() + "\n# citation changed\n")
-
-    row = assignment_row("milestone-review", "m1")
-    assert row["stop_reason"] == "round-limit" and row["next_step"] == "disposition"
-    action = _review_action(ops.AuthoringAction)
-    assert action.action.work == "review-disposition"
-    assert "The round-limit stop is reached" in action.reason
-    assert (
-        "needs another verification round is still the lead's judgement"
-        in action.reason
     )
 
 
@@ -847,58 +814,6 @@ def test_inspection_duty_without_review_evidence_keeps_the_round_limit_stop(
     assert row["stop_reason"] == "round-limit" and not row["closed"]
     assert row["next_step"] == "decision", (
         "an inspection duty routed past the round-limit stop"
-    )
-
-
-def test_pending_stop_decision_routes_before_rerecordable_rows(
-    tmp_path, monkeypatch, run_cli
-):
-    """A recorded stop's owner decision is never skipped for re-recording."""
-    from tests.operational_model_helpers import read
-    from tests.tiering_helpers import entry
-    from tests.tiering_review_helpers import (
-        dispose,
-        disposition,
-        recorded_stop,
-        review_status,
-        runs,
-    )
-
-    host, path = current_host(
-        tmp_path,
-        monkeypatch,
-        overrides={"spec-review": entry("spec-review", limit=1)},
-    )
-    provider_transport(
-        monkeypatch,
-        review_content(findings=[finding("SP-I1", classification="implement")]),
-    )
-    code, result = gate_command(run_cli, "run-gate", "spec-review")
-    assert code == 4 and result["ok"], result
-    origin = runs(path)[0]["run_id"]
-    cited = {"references": ["tests/check.py"]}
-    assert dispose(
-        path,
-        [
-            disposition(origin, status="retained", **cited),
-            disposition(origin, "@coverage", status="settled", **cited),
-        ],
-    ).ok
-    stop = _review_action(ops.CommandAction).action.operation
-    assert recorded_stop(application.execute(stop))
-    [decision] = read(path)["decisions"]
-    assert dispose(path, [disposition(origin, **cited)]).ok
-    (host / "tests/check.py").write_text(
-        (host / "tests/check.py").read_text() + "# reworded\n"
-    )
-
-    row = review_status(path)
-    assert row["next_step"] == "decision" and row["decision_id"] == decision["id"], (
-        "re-recordable rows skipped the pending stop decision"
-    )
-    assert isinstance(
-        application.execute(ops.Status(feature=V7_FEATURE)).next_actions[0].action,
-        ops.DecisionAction,
     )
 
 

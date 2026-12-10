@@ -34,11 +34,12 @@ where registered; this is not a promise that every command works without a proje
 applying **One owner per authority**. Pure
 kernel transforms describe changes. Ordinary mutations take a short workspace
 lock, validate the latest state, check revision, transform and validate again,
-then atomically publish. Gate-event append mode uses the same lock and can keep
-the revision unchanged. Long provider/suite execution happens outside that lock.
-Completion additionally compares readiness-relevant facts under lock; a revision
-alone cannot detect every event append. All ordinary writers reject accepted
-history before applying even a no-op transform. Git commits remain operator-owned.
+then atomically publish. Gate events merge into the latest state under the same
+lock. A changed append increments the revision once. An identical replay
+preserves it. Long provider and suite execution happens outside that lock.
+Completion requalifies current evidence after the suite and checks
+readiness-relevant facts under lock. All ordinary writers reject accepted history
+before applying even a no-op transform. Git commits remain operator-owned.
 
 `runtime/feature_context.py` applies **One owner per authority** to shared
 feature/snapshot resolution and write

@@ -2690,7 +2690,7 @@ def test_ac4_provider_error_budget_stays_separate_from_confirmed_quality_allowan
 
 
 @pytest.mark.parametrize("operation", ["disposition", "policy"])
-def test_ac7_locked_transform_preserves_same_revision_native_secondary_append(
+def test_ac2_snapshot_conflicts_after_revisioned_native_secondary_append(
     tmp_path, monkeypatch, run_cli, operation
 ):
     from heddle.runtime import feature_policy, review_assignments
@@ -2754,16 +2754,6 @@ def test_ac7_locked_transform_preserves_same_revision_native_secondary_append(
     assert [primary["run_id"], "@coverage"] in status["open_refs"]
     assert after["feature_policy"]["revision"] == 1
     assert len(calls) == 2
-
-
-@pytest.mark.parametrize("operation", ["disposition", "policy"])
-def test_ac2_snapshot_conflicts_after_revisioned_native_secondary_append(
-    tmp_path, monkeypatch, run_cli, operation
-):
-    """Current name for the historical interleaving after the revision cutover."""
-    test_ac7_locked_transform_preserves_same_revision_native_secondary_append(
-        tmp_path, monkeypatch, run_cli, operation
-    )
 
 
 @pytest.mark.parametrize(

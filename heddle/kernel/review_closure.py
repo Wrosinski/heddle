@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from heddle.contracts.feature_policy import (
     ITERATIVE_DOCUMENT_ROLES,
+    OriginalRef,
     ReviewClosure,
     ReviewClosureFacts,
     ReviewDecision,
@@ -15,6 +18,75 @@ from heddle.contracts.feature_policy import (
 )
 from heddle.contracts.review_assignments import ReviewAttempt
 from heddle.kernel.feature_policy import validate_gate_policy
+
+
+class OpenRemedy(Enum):
+    """What the current evidence requires for one open original reference."""
+
+    RE_RECORD = "re-record"
+    COVERAGE = "coverage"
+    ROUND_OR_OWNER = "round-or-owner"
+
+
+@dataclass(frozen=True)
+class ReviewRoute:
+    """The recorded route and the observations that can change it."""
+
+    recorded_step: str
+    refs_to_qualify: tuple[OriginalRef, ...] = ()
+    allow_coverage: bool = False
+    authorized_round: bool = False
+
+    def next_step(
+        self, remedies: Mapping[OriginalRef, OpenRemedy], *, reaffirmable: bool = False
+    ) -> str:
+        step = self.recorded_step
+        allowed = (
+            (OpenRemedy.RE_RECORD, OpenRemedy.COVERAGE)
+            if self.allow_coverage
+            else (OpenRemedy.RE_RECORD,)
+        )
+        if self.refs_to_qualify and all(
+            remedies.get(ref) in allowed for ref in self.refs_to_qualify
+        ):
+            step = "disposition"
+        if step == "disposition" and reaffirmable:
+            return "reaffirm"
+        return step
+
+
+def review_route(
+    closure: ReviewClosure,
+    *,
+    retained_response: bool,
+    pending_owner: bool,
+    resolved_by_disposition: bool,
+    continuation_authorized: bool,
+    sealed: bool,
+) -> ReviewRoute:
+    """Resolve recorded precedence before the runtime qualifies any open remedies."""
+    if retained_response:
+        return ReviewRoute("interpret")
+    if pending_owner and not closure.missing_slots:
+        return ReviewRoute("decision")
+    if resolved_by_disposition and not closure.closed and not closure.missing_slots:
+        return ReviewRoute("disposition")
+    if (
+        continuation_authorized
+        and closure.closed
+        and not sealed
+        and closure.rounds_remaining != 0
+    ):
+        return ReviewRoute("run", authorized_round=True)
+
+    step = closure.next_step
+    if continuation_authorized and closure.stop_reason == "round-limit":
+        step = "policy"
+    if not sealed and closure.next_step == "decision" and closure.open_refs:
+        return ReviewRoute(
+            step, closure.open_refs, allow_coverage=closure.stop_reason == "round-limit"
+        )
+    return ReviewRoute(step)
 
 
 @dataclass(frozen=True)

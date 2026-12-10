@@ -9,6 +9,7 @@ from dataclasses import replace
 
 import pytest
 
+from heddle.kernel.review_closure import OpenRemedy, review_route
 from tests.tiering_helpers import ASTRA, FABLE, api, entry, policy
 
 BASIS = "a" * 64
@@ -70,6 +71,57 @@ def assess(
         current_basis=BASIS,
     )
     return api("heddle.kernel.review_closure").assess_review_closure(facts)
+
+
+@pytest.mark.parametrize(
+    "second_remedy,owner,continuation,reaffirmable,expected",
+    [
+        ("re-record", False, False, False, "disposition"),
+        ("round-or-owner", False, False, False, "decision"),
+        ("re-record", True, False, True, "decision"),
+        ("coverage", False, False, True, "reaffirm"),
+        ("re-record", False, True, False, "disposition"),
+        ("round-or-owner", False, True, False, "policy"),
+        (None, False, False, False, "decision"),
+    ],
+    ids=[
+        "changed-citations",
+        "retained-finding",
+        "pending-owner",
+        "writable-row-and-coverage",
+        "rerecord-before-allowance",
+        "continuation-at-cap",
+        "unobserved-original",
+    ],
+)
+def test_review_route_from_observed_facts(
+    second_remedy, owner, continuation, reaffirmable, expected
+):
+    """One used round at a cap of one, with two originating references still open."""
+    second = (REF[0], "@coverage" if second_remedy == "coverage" else "SP-I2")
+    closure = assess(
+        selection=entry("spec-review", limit=1),
+        obligations=(obligation(REF), obligation(second)),
+    )
+    route = review_route(
+        closure,
+        retained_response=False,
+        pending_owner=owner,
+        resolved_by_disposition=False,
+        continuation_authorized=continuation,
+        sealed=False,
+    )
+    observed = {REF: OpenRemedy.RE_RECORD}
+    if second_remedy is not None:
+        observed[second] = OpenRemedy(second_remedy)
+    else:
+        observed[SECONDARY] = (
+            OpenRemedy.RE_RECORD
+        )  # Same number of observations, wrong original.
+    assert closure.open_refs == (REF, second) and closure.stop_reason == "round-limit"
+    assert route.next_step(observed, reaffirmable=reaffirmable) == expected
+    if owner:
+        assert not route.refs_to_qualify
 
 
 def test_confirmed_override_to_originating_disposition_closes_without_extra_call():
