@@ -7,7 +7,7 @@ ratified: 2026-12-10
 
 _Status: ratified. This is the active testing policy of this repository. The formal runner, execution bands, authority checks and root configuration apply now._
 
-This document says how we design, select and run tests in this repository. It starts with one philosophy, then lists the principles and hard rules that follow from it. The [reference sections](#applying-the-strategy) after them hold the budgets, procedures and runner mechanics that carry the principles out.
+This document says how we design, select and run tests in this repository. It starts with one philosophy, then lists the principles and hard rules that follow from it. The [methodology](#methodology) turns them into budgets, methods and rules for writing tests, and the [reference sections](#reference) hold the procedures and runner mechanics.
 
 It applies the [engineering principles](engineering-principles.md) to testing and does not amend them. When a testing question has more than one reasonable answer, an agent uses the philosophy and principles here to decide, and cites the one principle by name, with the evidence. The reference sections follow from the principles. If one of them appears to contradict a principle, raise the conflict instead of quietly picking a side.
 
@@ -17,23 +17,26 @@ Every repository that Heddle is integrated into has its own ratified testing str
 
 ## Philosophy
 
-We test to learn, as early and as cheaply as we can, whether a feature does what its contract says. Fast checks tell us within seconds whether a change broke a part. One full run of the whole feature tells us whether the parts work together. How much we spend on each follows how much the feature can go wrong.
+We test to learn, as early and as cheaply as we can, whether a feature does what its contract says. A check teaches us that only if it could have failed.
 
-- *Fast feedback* means the checks for the thing you just changed finish in seconds, so they run after every coherent change. They are deterministic, they need nothing outside the checkout, and a failure points at the defect.
-- *Full verification* means the whole approved flow runs from start to finish through the real application boundary, and against the real provider where the feature depends on one. It answers the question fast checks cannot: does the feature as a whole behave as expected?
-- *Proportionate* means the testing effort is sized to the feature: its scope, its complexity, and what a defect would cost. A small simple change gets a few fast tests. A complex feature gets a designed end-to-end witness and, where it depends on a real provider, a live run. Speed is not proportionate: every test that is not live is fast, whatever the feature.
+So we ask three things of our checks. They answer fast. Something independent of the implementer decides what "right" means. The whole feature runs before we call it done. How much of this a feature gets follows what can go wrong in it.
 
-Fast feedback and full verification answer different questions at different times, and neither replaces the other. Fast checks find a defect early and say where it is. Full verification shows that the feature works. Proportion decides how much of each a feature gets. Tests beyond that are a cost, and we pay it only when a named defect calls for it.
+- *Fast feedback* means the checks an agent waits on finish in seconds, and the complete suite in under a minute. They are deterministic, they need nothing outside the checkout, and a failure points at the defect.
+- *Independent evidence* means the expected result comes from somewhere other than the code being judged and the agent that wrote it: an example or invariant the owner ratified, a check written before the implementation by another session, or the real system.
+- *Full verification* means the whole approved flow runs from start to finish through the real application boundary, and in the real world where only that shows the end behaviour: against the real provider, or with the real systems working together.
+- *Proportionate* means the method and the effort follow the risks in the change. Speed does not: every check an agent waits on is fast, whatever the feature.
 
-Three beliefs are behind this.
+Four beliefs are behind this.
 
-**Feedback loses value as it gets slower.** Agents write most of the code here, and they iterate against tests. A check that answers in seconds runs after every change, so a defect is found while its cause is still the last edit. A check that takes minutes runs only at boundaries. A check that takes longer gets batched or skipped, and then one failure has many possible causes. The same holds for the whole suite: when all of it runs in under a minute, nobody has to choose between confidence and speed. A suite is not fast by accident. It is fast because the code and the tests were designed for it.
+**Feedback loses value as it gets slower.** A check that answers in seconds runs after every change, so a defect is found while its cause is still the last edit. A slower check gets batched or skipped, and then one failure has many possible causes. When the whole suite runs in under a minute, nobody has to decide which tests to run.
 
-**Parts that pass do not prove that the whole works.** A fast test checks one part against what we believe about its neighbors. In a simple feature those beliefs are easy to get right. In a complex feature the defects live between the parts: in the wiring, in state carried across steps, and in what an installed build or a real provider actually does. Only a run of the whole flow tests those beliefs. So the more complex the feature, the more of its proof has to come from full verification.
+**A check is evidence only if it could have failed.** Agents write the code and the tests here, and they stop when the checks are green. A test written by the implementer shares the implementer's misunderstanding. A check the implementer can edit can be made to pass by editing it. The checks are the agent's target, and by default the agent sets its own target. Independence has to be arranged. It is cheap to arrange, because writing is cheap.
 
-**Every test is a cost for as long as it exists.** A test has to be written, run, kept working, and read by whoever needs to trust it. People check the acceptance criteria and the witness; they do not read every test. A test earns its place by catching a defect that matters and that nothing cheaper catches. More tests are not more confidence.
+**Parts that pass do not prove that the whole works.** A fast test checks one part against what we believe about its neighbours. Defects in a complex feature live between the parts, and what a model believes about an external system is where shared mistakes concentrate. Examples and cases test what we thought of. Only running the whole flow, and the real systems, tests what is actually there.
 
-The Inviolables are hard limits. An option that breaks one is out, whatever else is good about it. The principles are not ranked. Each one says which side it takes in the trade-off it covers. If two principles pull in different directions, go back to the philosophy: pick the option that finds the defects that matter soonest, for the least time and attention. When the principles are silent or tie, prefer fewer and cheaper tests.
+**Every check is a cost for as long as it exists.** A test has to be run, kept working and trusted, and so does the tooling around it. The owner reads concepts: examples, invariants, and the list of what changed. More tests are not more confidence, and verification machinery is software that follows the same rule as the product: the simplest thing that is complete and correct.
+
+The Inviolables are hard limits. An option that breaks one is out, whatever else is good about it. The principles are not ranked. Each one says which side it takes in the trade-off it covers. If two principles pull in different directions, go back to the philosophy: pick the option that finds the defects that matter soonest, with evidence the implementer did not write, for the least time and attention. When the principles are silent or tie, prefer fewer and cheaper checks.
 
 ## Principles
 
@@ -41,85 +44,149 @@ The principles are not ranked, and the order within a group means nothing.
 
 ### Fast feedback
 
-- **The loop sets the budget.** Choose the feedback budget and the defect signals that matter before designing the tests, then design to them. The ordinary edit-test loop finishes in seconds, and so does an end-to-end journey; [Budgets](#budgets) gives the ceilings. Count the whole invocation: startup, collection, fixtures, child processes and teardown. A cheap test body can hide costly setup. When a test is too slow for its class, redesign it. Moving it to a slower lane does not make it cheaper and does not discharge its proof, so that is a recorded exception, not a fix.
-- **The whole suite is fast, not only the selection.** Everything that is not live counts: the complete suite of a repository, end-to-end tests included, runs in under 60 seconds. This holds for essentially every repository we write tests for. Get there by design first: pure logic, cheap setup, and expensive immutable preparation done once and shared. Then use test classes so a subset can be selected for the change at hand, and parallel workers where isolation is proved. Moving a slow test out of the suite, or calling it live, does not meet the target. When the suite is this fast, a selection mistake is cheap to catch.
-- **Test logic in the pure core; double only the outside world.** Put the representative values, boundaries and failures where they are cheapest: against pure logic working on plain data. Prove wiring, persistence and translation at the real internal boundary with a small set of cases. Replace only true external systems with doubles. A mock of the internal composition under test proves nothing about it, and a double accepts only what the real system would accept. When logic is hard to test without effects, the code is at fault (Pure core, effects at the edges); fix the design before writing a slower test.
-- **Acceptance gets a fast route.** Each acceptance criterion has a fast test of the user-observable behavior, run through the real internal boundary with deterministic fixtures and controlled external dependencies. Do not leave an AC to be proved only by the end-to-end lane when a fast test can show it. Installation, the full lifecycle and real providers stay in their own lanes, and those lanes do not repeat the fast behavior matrix.
-- **Depth follows risk, not coverage.** Test the core behavior first. Then spend depth on what is uncertain, complex, or costly to get wrong: representative success, boundaries, and consequential failures. Do not write a test per helper or a full Cartesian product because they are cheap to generate. Each extra parameter dimension needs its own defect rationale. No case count or coverage percentage shows that the tests are adequate.
-- **Every test names its defect.** Before writing a case, say which observable defect it detects. Assert expected behavior that is independent of the code under test, not the same value or algorithm the setup used. Prove each property once, at the cheapest layer that can show it, instead of repeating the combinations at every layer. A test that cannot fail for a real defect, or that fails only for the same defect as another test, is removed.
-- **Run the smallest selection that answers the question.** After a coherent change, run the tests for the changed behavior and its direct consumers. Reuse results that still apply, and rerun what failed or was affected. An edit or a workflow boundary is not by itself a reason to run tests again, and a change that alters no behavior may need only static checks. A broad suite is not the default answer to uncertainty: inspect, then select. Report unrelated broken tests for maintenance on demand, and fix the defects that belong to the requested work.
+- **Budget first: the loop in seconds, the suite in a minute.** Choose the budget before designing the tests and design to it. Everything an agent waits on, end-to-end tests included, runs in under 60 seconds in essentially every repository we test. Reach that by design first, then test classes, then parallel workers. Inside the edit loop run the tests for what changed; at a boundary run all of it. A test that is too slow is redesigned. Moving it to a slower lane is a recorded exception.
+- **Test logic in the pure core; fake only the outside world.** Put the values, boundaries and failures against pure logic on plain data, where they are cheapest. Fake at the process and I/O boundary, and let a fake accept only what the real system would accept. A patch inside the unit under test proves nothing about it. When logic is hard to test without effects, fix the design (Pure core, effects at the edges) before writing a slower test.
+- **Every test names its defect; depth follows risk.** Before writing a case, say which observable defect it detects. Prove each property once, at the cheapest layer that can show it. Spend depth on what is uncertain or costly to get wrong. Do not write a test per helper or a full product of parameters because they are cheap to generate. No count or coverage figure shows that tests are adequate.
+
+### Independent evidence
+
+- **Contract checks are evidence; author tests are scaffolding.** A contract check is tied to an acceptance criterion or a ratified invariant, runs at a public boundary, and is written before the implementation by a session that does not implement it. It is seen to fail first. An author test is what the implementer writes to steer itself. It is useful and it does not prove a criterion. When a refactor that keeps behaviour breaks one, delete it.
+- **The owner ratifies concepts, not tests.** The owner's judgment is the one fully independent check we have, so spend it where one sentence judges many cases: acceptance examples, invariants, named failures and non-goals. Keep the set small enough to be read. A list that nobody reads anchors nothing.
+- **The judge is not changed quietly.** An edit, deletion, skip, reclassification or waiver of a contract check is a contract change. It is allowed, and it is listed for the owner at close. Additions pass freely.
+- **A review finding is a failing test.** A reviewer works from the spec and the diff, without the author's account of them. A correctness finding arrives as a failing test at a public boundary, and after the fix it stays as a contract check. A clean review means no counterexample was found; it does not prove correctness. Design and scope findings remain judgment and are labelled as such.
 
 ### Full verification
 
-- **Prove the whole by running the whole.** A feature's integrated witness drives the complete approved flow through the real application boundary, such as the installed CLI or the real hook entry point, and doubles only external systems. It is a small set of journeys, not a second copy of the fast tests. It checks what only the whole can show: that the parts are wired together, that state survives the steps, and that the user-visible result is the promised one.
-- **Complexity decides where the proof comes from.** When a feature's complexity is high, full verification is its primary proof, so it comes first. Design the witness with the spec, before the fast tests. Make it runnable at the first milestone that can exercise the flow. Give it the larger part of the testing effort. When complexity is low, the fast acceptance tests carry most of the proof and the witness stays one short journey. A simple change does not get a heavy witness, and a complex feature does not close on fast tests alone.
-- **Live tests what a double assumes.** A double encodes our belief about a provider. Where the contract depends on a real provider or service, a live lane tests that belief with real calls, when representative input, obtainable credentials, bounded cost and safe effects make it feasible. Live adds to the end-to-end lane and does not replace it. A live run takes as long as the thing it tests; it has no fixed time budget, only declared caps that stop runaway work and bound the spend. Declining live for such a feature is the owner's decision, recorded with its reason and fallback.
-- **Working before review.** Each declared lane passes at implement exit, before any review starts, and runs again by default after review changes. Reviewer and owner attention is the scarce resource, so it is spent on a feature the witness has already shown to work. A review of a feature that does not run finds the wrong problems.
-- **A witness failure becomes a fast test.** The witness says that something is broken; a fast test says where. When a full run exposes a defect that a cheaper layer can show, add the fast case at that layer together with the fix, so the next occurrence is caught in seconds. This holds for failures in paid and live runs too; [Designing tests](#designing-tests) gives the rule for model-driven runs. A defect that only the whole flow can show stays covered by the witness.
+- **Prove the whole by running the whole, before review.** The witness drives the complete approved flow through the real entry point and fakes only external systems. It is a small set of journeys, one for each user-visible flow, and each takes a couple of seconds. It passes before any review starts and runs again after review changes. It shows that the parts are wired and that state survives the steps. Combinations are tested at the core, where they are cheap.
+- **Live shows what examples cannot.** A fake encodes our belief about a provider, and a chosen example encodes our belief about how the parts behave together. Run live in two cases: when the feature changes what is sent to a provider or expected from one, and when a complex feature has several systems or architecture elements working together and the end behaviour has to be seen in the real world to be trusted. A feature that only consumes a provider result is proved against the fake. A live run takes as long as the thing it tests, so it has no fixed time budget, only declared caps. One live run shows that the path works. It does not show that a behaviour which varies between runs is reliable. Declining live in either case is the owner's decision.
+- **A defect found late becomes a cheap check.** When the witness, a live run or real use exposes a defect that a cheaper layer can show, add the fast case at that layer with the fix. For a defect from real use, also ask which layer should have caught it. That question is the only direct measure of whether this strategy works.
 
 ### Proportion and upkeep
 
-- **The feature sets the effort.** Size the number of tests, the number of journeys in the witness, and whether and how much to run live to the feature's scope and complexity and to what a defect would cost. State that size when the witness is proposed. If the tests grow past it, cut the cases with the weakest defect rationale first. Do not lower what the contract requires. The speed ceilings do not grow with the feature; a larger feature gets more fast tests, not slower ones.
-- **Proof is deterministic; judgment is recorded apart.** Completion rests on checks that a machine can decide. Restate a vague criterion in observable terms where its intent allows. What still needs subjective or expert judgment is an assessment target with its own owner, and it does not gate completion. This keeps "done" meaning the same thing for every feature.
-- **Tests are removed like code.** When a contract goes, its tests go in the same change. When tests move, split or shrink, their proof obligations move with them. No test is kept to match an old count, and no obligation disappears because its test was deleted. A smaller suite that proves the same contracts is an improvement.
-- **Instability is a defect with an owner.** A flaky or slow test is a finding about the test or the code. Keep the original failure, name an owner and a review date, and redesign. Retrying until a pass, or quarantining without substitute proof, hides the defect and leaves the suite less trustworthy than before.
+- **Match the method and the effort to the risk.** Complexity is not one scale. At specify, name the kinds of risk in the change, and use the method that answers each one; [Method by risk](#method-by-risk) lists them. A complex feature does not close on author tests alone, and a simple change does not get heavy machinery. A larger feature gets more fast checks, not slower ones.
+- **Verification is built core first.** Add a verification method when a named risk or an escaped defect calls for it, not because the method exists. A documented manual step, such as a list read at close, is a valid first version. If the verification apparatus grows faster than the product, cut it back.
+- **Tests are removed like code.** When a contract goes, its tests go in the same change. Organise tests by contract, not by the feature that introduced them. No test is kept to match an old count. A flaky test is a defect with an owner, and it is not retried until it passes.
+- **Proof is deterministic; judgment is recorded apart.** Completion rests on checks a machine can decide. Restate a vague criterion in observable terms. What still needs judgment is an assessment target with its own owner, and it does not gate completion. Behaviour that varies between runs is measured over many runs against a threshold.
 
 ## Inviolables
 
 These are hard rules. They hold no matter what a principle, a ceiling or a deadline suggests.
 
-- **Only what ran and passed is proof.** A skip, an xfail, a timeout, a collection error, zero selected tests, a partial pass or an unrun lane is never a pass. Required proof that has not run stays pending and is reported as pending. Never weaken, deselect or relabel a check to make a result green.
-- **Costly execution needs the owner's grant.** Broad suites, local full-workflow e2e and live tests run only under explicit authority for that exact scope. A prerequisite, a credential, a marker, an environment variable, a populated command, a phase exit, a time allowance or an instruction to finish is never that grant. A failed run never grants further paid retries.
+- **Only what ran and passed is proof.** A skip, an xfail, a timeout, a collection error, zero selected tests, a partial pass, an unrun lane or an agent's statement that something passed is never a pass. Required proof that has not run stays pending and is reported as pending. Never weaken, deselect or relabel a check to make a result green.
+- **Costly execution needs the owner's grant.** Live runs, and any suite or end-to-end run that exceeds its ceiling, happen only under explicit authority for that exact scope. A prerequisite, a credential, a marker, an environment variable, a populated command, a phase exit, a time allowance or an instruction to finish is never that grant. A failed run never grants further paid retries.
 - **Every required AC keeps its proof.** Excluding an AC from one lane never waives it; it names its fallback witness. Selecting fewer tests or editing this document never removes an obligation. Changing one takes an explicit contract decision.
 - **Tests never read real run evidence.** Test inputs are synthetic: written in fixtures or created in disposable hosts. Never use this repository's feature workspaces, provider responses, run logs or completion archives as regression input, and never share a real user home or provider authentication. A case replayed from a real failure keeps only identifiers and digests.
 
-## Applying the strategy
+## Methodology
 
-The sections below are reference. They state the budgets, procedures and mechanics that carry out the principles above.
+### Three clocks
 
-### Budgets
+Each check belongs to one clock. The first two are what an agent waits on, and their ceilings do not grow with the feature. The owner set these targets on 2026-12-10.
 
-These are design ceilings for a documented development reference environment. They are requirements on test design, not measured performance claims, pytest options or enforced timeouts. They classify what a test executes, not Python classes or pytest bands. The owner set the suite, end-to-end and live targets on 2026-12-10.
+| Clock | Budget | What runs | When |
+| --- | ---: | --- | --- |
+| Loop | Seconds; 30 s at most | Static checks and the tests for what changed | After each coherent change |
+| Suite | Under 60 s | Every test that is not live, end-to-end and toolchain tests included | Milestone, before review, before close |
+| Boundary | No fixed time | Live runs under declared caps; later, slow checks of the tests themselves | Under the owner's grant |
 
-**Every test that is not live is fast.** The ceilings do not grow with the feature, because feedback speed is worth the same in a small change and a large one.
+Per-case ceilings, counting the whole lifecycle of the case:
 
-| Test class | Per-case lifecycle ceiling | Complete focused selection ceiling | Intended cadence |
-| --- | ---: | ---: | --- |
-| Pure core behavior | 100 ms | 5 s | Relevant edit or fix |
-| Component or boundary integration | 1 s | 10 s | Relevant edit or fix |
-| Fast feature acceptance | 1 s | 15 s | Feature behavior change; completion of the affected slice |
-| End-to-end journey with doubled external systems | A couple of seconds | Seconds; a lane is a small set of journeys | Implement exit and after review changes, within its grant |
-| Necessary slower hermetic or toolchain proof | 10 s | Within the suite ceiling | When its distinct contract changes; an exception that carries a reason |
+| Test class | Ceiling |
+| --- | ---: |
+| Pure core behavior | 100 ms |
+| Component or boundary integration | 1 s |
+| Fast feature acceptance | 1 s |
+| End-to-end journey with faked external systems | A couple of seconds |
+| Necessary slower hermetic or toolchain proof | 10 s, as an exception that carries a reason |
 
-**The complete suite runs in under 60 seconds.** That is wall-clock time for every test that is not live, end-to-end and toolchain tests included, with the worker count the repository has qualified. The target applies to essentially every repository we write tests for, not only this one. The combined ordinary edit-test loop stays within **30 seconds**, and the local test, lint and hook path targets **60 seconds**. The rows are not an instruction to run every class after every edit.
+The suite ceiling is wall-clock time with the worker count the repository has qualified. Reach the ceilings in this order: design (pure logic, cheap setup, an expensive immutable artifact such as a wheel built once and shared), then test classes so a subset can be selected in the loop, then parallel workers once isolation is proved. Until a repository's suite meets the ceiling, agents select by class and the overrun is backlog. Marking a slow test live does not meet a ceiling: live means real external dependencies and nothing else.
 
-Reach the ceilings in this order:
+These are design requirements, not measured performance claims, pytest options or enforced timeouts. Measure a per-case ceiling with one worker, and state cold or warm conditions and the environment. A timeout is failed or incomplete proof. An unavoidable overrun needs an exact target, the required property, the observed cost, a finite alternative ceiling, an owner and a review point in the existing plan or map. A new test meets its ceiling or carries that exception. Automated deadline enforcement is deferred and must not use stopwatch assertions in correctness tests.
 
-1. **Design.** Keep logic pure, keep setup cheap, and do expensive immutable preparation, such as building a wheel, once and share the result. An end-to-end journey is fast when it reuses a prepared artifact and a disposable host instead of building its own.
-2. **Classes.** Classify tests by what they execute, so a subset can be selected for the change at hand. [Structure and classification](#structure-and-classification) and the [runner contract](#runner-contract) define the classes here.
-3. **Parallel workers.** Run in parallel once isolation is proved, with a bounded worker count; [Long-term maintenance](#long-term-maintenance) gives the conditions.
+### Two kinds of test
 
-**Live runs have no fixed time budget.** A live run takes as long as the provider and the flow under test take, and that varies with what is tested. The proposal states the expected healthy duration and cost, and declares timeout, turn, retry and cost caps with headroom. The caps stop runaway work and bound the spend; they are not a speed target. A slow test does not become acceptable by being marked live: live means real external dependencies, nothing else.
+| | Contract check | Author test |
+| --- | --- | --- |
+| Purpose | Evidence that a criterion or invariant holds | Steering for the implementer |
+| Written by | A session that does not implement the feature | The implementer |
+| Written when | Before the implementation, and seen to fail | During it |
+| Runs against | A public boundary: command, result, exit code, state effect | Anything useful |
+| Changing it | Listed for the owner at close | Free; delete it when a refactor breaks it |
+| Counts as proof | Yes | No |
 
-Include all lifecycle and selected-command costs, including children and shared preparation. Measure a per-case ceiling with one worker, state cold or warm conditions and the environment, and reuse observations from authorized work. A timeout is failed or incomplete proof. An unavoidable overrun needs an exact target, the required property, the observed cost, a finite alternative ceiling, an owner and a review point in the existing plan or map. Existing overruns, including installed journeys that build their own artifacts, are migration backlog; a new test meets its ceiling or carries that exception. Qualification begins with review and bounded timing evidence. Automated deadline enforcement is deferred and must not use stopwatch assertions in correctness tests.
+### Method by risk
 
-### Designing tests
+Name the risks at specify. A change gets the rows that apply to it and nothing else. The status says when a method is taken up; [Adoption](#adoption) gives the triggers.
 
-The principles say what to test and how deep to go. These rules cover the construction of a test.
+| Risk in the change | Method | Judge | Status |
+| --- | --- | --- | --- |
+| Mechanical change: rename, move, format | The suite passes unchanged and the commit edits no expected result | Machine | Now |
+| Local behaviour | Acceptance examples as contract checks at the public boundary | Machine; the owner ratifies the examples | Now |
+| Several components working together | End-to-end witness with a fake provider, then a review that searches for counterexamples | Machine; independent agent | Now |
+| Several systems or architecture elements whose end behaviour must be seen for real | Live run of the whole flow, under the owner's grant and caps | The real system | Now |
+| Provider boundary: what we send or expect has changed | Live run under the owner's grant and caps | The real system | Now |
+| Hard to undo: stored formats, public contracts, deletion | The owner reads the surface diff (commands, schema, error codes); a migration check on synthetic fixtures of the old format | Owner; machine | Now |
+| State that depends on the order of operations | Ratified invariants checked on generated command sequences | Machine; the owner ratifies the invariants | Next |
+| A fake that may disagree with the provider | One conformance suite run against both | The real system | When earned |
+| Tests that may be unable to fail | Mutation of changed lines, run in the background | Machine lists survivors; an agent disposes of them | When earned |
+| Behaviour that depends on a model: prompts, review gates | Repeated runs against a labelled set with planted defects | A threshold over many runs | When earned |
 
-1. Use structural assertions for structural contracts. Keep the real CLI and hook entry points where an AC promises their behavior.
-2. Map every AC to evidence. Keep interacting combinations when a named contract needs them.
-3. Keep optional imports and expensive fixtures local to their consumers. Shared immutable preparation is useful; mutable state needs an isolated lifetime and explicit restoration. Avoid suite-wide expensive autouse fixtures.
-4. Put shared helpers in support modules. Do not import private helpers from other test modules or depend on another test running first.
-5. Use events, barriers and event-anchored clocks for controlled timing. Keep real scheduling, locking, cancellation, process-group cleanup and recovery tests when those effects are the property being proved.
-6. A test cleans up its processes, file descriptors, temporary workspaces and environment changes on success and on failure. Tests are self-contained across fresh workspaces and do not share mutable repository fixtures. Installation and host adoption start from the adopter's own state.
-7. Keep ordinary behavior tests from launching broad pytest or all-file tooling. Required repository proof stays explicit and source-bound; deleting its wrapper requires moving the actual coverage obligation.
-8. Separate product-performance contracts from suite-performance measurement. Existing contractual timing ceilings remain until their owning contract changes. New fragile host-speed assertions are not a suite management tool.
-9. When a model-driven run fails because the model supplied a wrong value, the runtime's answer is the testable defect. A check on model-supplied input returns a recoverable rejection that names the field, the value received, and the required value or admissible set. Integrity checks over runtime-owned state stay terminal, and a value the runtime can derive is never requested from the model. Replay each such failure from a paid or live run as a committed hermetic case at the seam where the model met it, proving the recoverable rejection and that the corrected call is accepted. Scripted model doubles send only calls a strict provider could send.
+### Through the workflow
 
-When moving, splitting, reducing or renaming tests, update `Verified-by:`, exact plan commands, mappings, required node identities and structural guards in the same coherent migration. Preserve historical verification artifacts. Keep mechanical moves separate from behavior changes in Git commits.
+| Stage | What happens | Who judges |
+| --- | --- | --- |
+| Specify | Acceptance examples, invariants, non-goals and the named risks are written, with the methods those risks call for | The owner ratifies them |
+| Scaffold | Contract checks are written by a session that will not implement, and are recorded failing because the feature is absent | Machine |
+| Implement | The loop clock while editing, author tests as needed, the whole suite at each milestone, the witness before review | Machine |
+| Review | The reviewer gets the spec and the diff. Correctness findings come back as failing tests, and the harness confirms that they fail | Independent agent; machine |
+| Close | One page: each criterion with its evidence, every change to a contract check, the witness result, live status, and anything pending | The owner |
+| Real use | A defect becomes a regression check, plus the answer to which layer should have caught it | The real system |
+
+### Writing a test
+
+1. Assert expected behavior that is independent of the code under test: not the same value or algorithm the setup used.
+2. Go through the public boundary: the command, its result, its exit code and its effect on state. Keep the real CLI and hook entry points where an AC promises their behavior. Use structural assertions for structural contracts.
+3. Map every AC to evidence. Keep interacting combinations when a named contract needs them.
+4. Keep optional imports and expensive fixtures local to their consumers. Build an expensive immutable input once and share it; mutable state needs an isolated lifetime and explicit restoration. Avoid suite-wide expensive autouse fixtures.
+5. Put shared helpers in support modules. Do not import private helpers from other test modules or depend on another test running first.
+6. Control time with events, barriers and event-anchored clocks, and do not sleep. Keep real scheduling, locking, cancellation, process-group cleanup and recovery tests when those effects are the property being proved.
+7. A test cleans up its processes, file descriptors, temporary workspaces and environment changes on success and on failure. Tests are self-contained across fresh workspaces and do not share mutable repository fixtures. Installation and host adoption start from the adopter's own state.
+8. Classify a test by what it executes, so the loop can select a subset. Keep ordinary behavior tests from launching broad pytest or all-file tooling.
+9. Separate product-performance contracts from suite-performance measurement. Existing contractual timing ceilings remain until their owning contract changes. New fragile host-speed assertions are not a suite management tool.
+10. When a model-driven run fails because the model supplied a wrong value, the runtime's answer is the testable defect. A check on model-supplied input returns a recoverable rejection that names the field, the value received, and the required value or admissible set. Integrity checks over runtime-owned state stay terminal, and a value the runtime can derive is never requested from the model. Replay each such failure from a paid or live run as a committed hermetic case at the seam where the model met it, proving the recoverable rejection and that the corrected call is accepted. Scripted model doubles send only calls a strict provider could send.
+
+When moving, splitting, reducing or renaming tests, update `Verified-by:`, exact plan commands, mappings, required node identities and structural guards in the same coherent migration. Preserve historical verification artifacts. Keep mechanical moves separate from behavior changes in Git commits; a mechanical commit edits no expected result.
+
+### What we do not do
+
+- **Coverage, test-count or mutation-score targets.** Each measures activity, and an agent can reach each without checking anything.
+- **Assertions on prose.** A test that a document contains a phrase detects edits, not defects. Structural facts, such as links that resolve and commands that exist, are lints. Whether a prompt works is behaviour. Existing tests of this kind are removal backlog.
+- **Snapshots the implementer can regenerate.** That overwrites the judge without anyone seeing it.
+- **A model's opinion as proof.** "Looks correct" is not a pass, and a review in the author's own context is not independent.
+- **Hand-maintained selection maps,** once the suite meets its ceiling and runs whole.
+- **Formal proof and second implementations, in general.** Their cost is far above the risk in most of our changes.
+
+### Adoption
+
+The status says when a step is taken up, not that it is done; [Current capabilities](#current-capabilities) says what exists. The first three steps change prompts, documents and tests. Nothing after them is built until its trigger occurs.
+
+| Step | What it costs | What it buys | Status |
+| --- | --- | --- | --- |
+| 1. Two kinds of test, and the change list at close | Scaffold and close guidance. The commit guard already covers deleted and renamed tests; the rest of the list is assembled by hand at first | Weakening a check becomes visible. Every later step depends on this one | Now |
+| 2. Review produces counterexamples | Review prompts, and how a finding is recorded | A finding becomes something a machine can confirm | Now |
+| 3. The 60-second suite, run whole | The largest item: redesign slow tests, share one built artifact, add parallel workers | Selection stops being a judgment, and a full run stops being expensive | Now |
+| 4. Invariants on generated sequences | One generator over the pure kernel and one development dependency | One ratified sentence judges thousands of sequences nobody chose | Next: with the next feature that changes state transitions |
+| 5. Conformance suite for the fake | One suite, run against the fake always and the provider under a live grant | The fake cannot drift from the provider | When a defect is caused by the fake disagreeing with the provider |
+| 6. Mutation of changed lines | Tooling, compute, and triage of survivors | A mechanical answer to whether the tests can fail | When a defect escapes code that had passing contract checks, or when pruning the suite needs data |
+| 7. Repeated runs for model behaviour | A labelled set with planted defects, and paid runs | The first measurement of whether a review gate catches anything | When a review prompt or model changes and we need to say whether it got better |
+
+## Reference
+
+The sections below state the procedures and mechanics that carry out the principles and methodology above.
 
 ### Selecting tests
+
+Selection applies in the edit loop, and at boundaries for as long as a repository's suite is over its ceiling.
 
 1. Identify the changed behavior, acceptance criteria, public contracts and directly affected consumers. Consult their `Verified-by:` references and the [selection map](../testing/test-selection-map.md).
 2. Start with shallow inspection of the actual assertions, directly used helpers, ancestor and autouse fixtures, and configuration. Check for wheel builds, provider calls, real workflows, sleeps and nested verification. Go deeper when uncertainty changes selection, confidence or execution safety; an ordinary edit does not need a transitive dependency graph.
@@ -130,6 +197,8 @@ When moving, splitting, reducing or renaming tests, update `Verified-by:`, exact
 The selection map is a starting point, not an exhaustive dependency oracle. A missing or stale mapping calls for inspection. Do not infer that no tests apply, and do not substitute a repository-wide run.
 
 ### Execution authority and cadence
+
+A complete suite and end-to-end journeys that meet their ceilings run without a grant. This repository's suite and installed journeys have not been qualified against the ceilings, so here the rules below still apply to broad and e2e runs, and the runner still requires its permission flags.
 
 Narrow relevant hermetic tests, configured lint and applicable pre-commit checks are normal authorized implementation work. A related slow test may run when it is necessary to verify the changed contract. Explain the selection briefly.
 
@@ -159,7 +228,7 @@ If a required scope cannot yet run, keep its proof claim pending and continue in
 
 Every formal feature proposes its integrated witness after the spec and plan are drafted. The plan's `### Integrated Witness Proposal` owns the design, and the spec's conceptual end-to-end outline states the lane posture. The [workflow guide](workflow.md) and the stage briefings own the step-by-step procedure, and the [host integration guide](host-integration.md) covers features that were specified before this guidance. This section states the rules they carry out.
 
-- **Lanes.** The e2e lane drives the whole approved flow through the real application boundary and doubles only true external systems. Bind it as `acceptance_test`. Propose a live lane, bound as `live_e2e_test`, whenever the contract calls a real provider or service and representative input, obtainable credentials, bounded cost and safe effects make it feasible. Live repeats the applicable flow with real dependencies. Its effects must be idempotent or reversible under an approved cleanup and recovery plan. Declining live for such a feature requires an owner-confirmed reason and fallback. A feature without a real provider or service proposes e2e only. Fast milestone and public-boundary checks stay independently selectable.
+- **Lanes.** The e2e lane drives the whole approved flow through the real application boundary and doubles only true external systems. Bind it as `acceptance_test`. Propose a live lane, bound as `live_e2e_test`, when the feature changes what is sent to a real provider or service or expected from one, or when it is a complex feature whose end behavior depends on several systems or architecture elements working together, and representative input, obtainable credentials, bounded cost and safe effects make it feasible. Live repeats the applicable flow with real dependencies. Its effects must be idempotent or reversible under an approved cleanup and recovery plan. Declining live for such a feature requires an owner-confirmed reason and fallback. A feature without a real provider or service proposes e2e only. Fast milestone and public-boundary checks stay independently selectable.
 - **Proposal.** Record the flow, the ACs per lane, discriminating deterministic conditions, real versus doubled systems, any alignment criteria and retained artifacts, prerequisites, execution stages, caps and the finishing criterion. Every required AC needs proof; an AC excluded from one lane names its concrete fallback witness. Classify prerequisites as auto-resolvable setup or user-required decisions, including targets, credentials by reference, data freshness, network, quotas and cost, effects and evidence destination.
 - **Rulings.** Draft at specify and record the questions at specify's specification checkpoint, before any review and including when spec review is Off. The unresolved questions hold the feature until the owner rules. The scope ruling explicitly confirms the e2e shape, its execution stages and bounded reruns for every posture; no separate e2e decision is needed. Recommend e2e authority during implementation and milestones. A live lane, or declining live, has one class-5 question bundling posture, user-required prerequisites, allowed effects, per-attempt and aggregate cost caps, execution stages and bounded retries. Neither scope approval alone nor prerequisites imply execution grants.
 - **Runs.** Every declared lane runs twice: at implement exit, before any review, and again by default after review changes. Caps cover both runs. The owner may opt out of a lane's post-review rerun at the checkpoint; the lead later applies that ruling as a standing grant through a witness waiver.
@@ -304,7 +373,9 @@ Review mapping misses, quarantine age, duplicate proof launches, setup cost and 
 | Focused test selection | Maintained strategy and bounded, manually maintained selection map. |
 | Execution bands and strict proof | Active at the repository root through `tests/pytest_policy.py` and `tests/proof_runner.py`. |
 | Packaged testing guidance | Briefings and review prompts carry selection, budget and execution-authority rules; local content checks do not prove provider behavior quality. |
-| Feedback and suite budgets | The [Budgets](#budgets) apply as design requirements; existing tests and the complete suite are not all qualified against them, and nothing enforces them automatically. |
+| Feedback and suite budgets | The [three clocks](#three-clocks) apply as design requirements; existing tests and the complete suite are not qualified against them, parallel workers are not set up, and nothing enforces the ceilings automatically. |
+| Contract checks, change list at close, counterexample review | Adopted as policy. The scaffold stage writes tests before implementation and the commit guard covers deleted and renamed tests. The packaged briefings and review prompts do not yet carry the separate author, the change list or the failing-test finding. |
+| Invariants on generated sequences, fake conformance, mutation, repeated runs | Not built; see [Adoption](#adoption) for the triggers. |
 | Host testing strategy | Required for every host, and created and ratified by hand during integration. `heddle init` does not project this document or the map, and no command checks that a host's strategy exists or is ratified. |
 | Shared-helper hardening and parallel workers | No suite-wide isolation or qualified parallel-worker guarantee. Inspect the selected helpers. |
 
@@ -316,6 +387,6 @@ The philosophy, principles, Inviolables and budget ceilings are the owner's pref
 
 When you write or change a principle, follow the authoring rules in the [engineering principles](engineering-principles.md#editing): keep it short and general, give the condition and the reason, state it once, and keep "never" and "always" for the Inviolables. A principle earns its place only if it could realistically lose.
 
-This strategy applies these engineering principles: "Pure core, effects at the edges", "One owner per authority", "Structural beats policed", "Delete before adding", "Core first; scope is earned", and "Never misrepresent".
+This strategy applies these engineering principles: "Pure core, effects at the edges", "One owner per authority", "Structural beats policed", "Delete before adding", "Core first; scope is earned", and "Never misrepresent". It also draws on an independent first-principles design review of verification for agent-written software.
 
 Implementation references: [pytest marker/options support](https://docs.pytest.org/en/stable/example/markers.html), [pytest invocation and durations](https://docs.pytest.org/en/stable/how-to/usage.html), [pytest-socket](https://github.com/miketheman/pytest-socket), and [xdist fixture/process behavior](https://pytest-xdist.readthedocs.io/en/stable/how-to.html). Recheck tool compatibility against installed versions when the owning wave starts.

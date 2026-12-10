@@ -160,8 +160,9 @@ repository requires:
 - **Write a new one.** A new strategy still answers the same questions: how
   fast a test of each class and the complete suite must be; when a feature
   needs full verification through end-to-end or live tests, and how the amount
-  follows the feature; what counts as proof; which runs need the owner's
-  explicit grant; and how tests are classified, selected and run.
+  follows the feature; what counts as proof, and who writes the checks that
+  count; which runs need the owner's explicit grant; and how tests are
+  classified, selected and run.
 
 An agent may draft the strategy. Only the owner ratifies it, after reviewing
 it, by setting the frontmatter:

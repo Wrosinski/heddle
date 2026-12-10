@@ -129,7 +129,12 @@ authority for the installed version.
   now reference it. Every test that is not live is fast: an end-to-end journey
   takes a couple of seconds and the complete suite runs in under 60 seconds.
   Live runs have no fixed time budget, only declared caps; the 60-minute
-  ceilings for end-to-end and live lanes are gone.
+  ceilings for end-to-end and live lanes are gone. The strategy also separates
+  contract checks, written before the implementation by a session that does
+  not implement it, from the implementer's own tests, asks reviews for
+  correctness findings as failing tests, and matches the verification method
+  to the kind of risk in a change. The packaged briefings and reviewer
+  instructions have not been updated for this yet.
 - Every repository that uses Heddle now creates and ratifies its own testing
   strategy during integration, by using Heddle's as a baseline, adjusting it
   or writing a new one. The host-integration guide describes the three routes
