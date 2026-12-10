@@ -11,7 +11,6 @@ import pytest
 from tests.content_identity_helpers import git
 from tests.operational_model_helpers import SPEC, read
 from tests.runtime.wheel_harness import (
-    build_installed_wheel,
     parse_envelope,
     write_claude_shim,
 )
@@ -22,9 +21,9 @@ from tests.tiering_review_helpers import V7_FEATURE, current_host, review_conten
 @pytest.mark.acceptance
 @pytest.mark.e2e
 @pytest.mark.toolchain
-def test_installed_scaffold_binding_admission(tmp_path: Path) -> None:
+def test_installed_scaffold_binding_admission(install_wheel, tmp_path: Path) -> None:
     """AC-2/3/5/8: installed native boundaries enforce the same binding contract."""
-    installed = build_installed_wheel(tmp_path / "installed")
+    installed = install_wheel(tmp_path / "installed")
     with pytest.MonkeyPatch.context() as patch:
         host, state_path = current_host(
             tmp_path,

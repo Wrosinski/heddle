@@ -30,6 +30,28 @@ ENVELOPE_KEYS_SUCCESS = {"ok", "schema_version", "data", "diagnostics", "next_ac
 ENVELOPE_KEYS_FAILURE = {"ok", "schema_version", "error", "diagnostics", "next_actions"}
 
 
+@pytest.fixture(scope="session")
+def install_wheel(tmp_path_factory):
+    import sys
+    import venv
+    from functools import partial
+    from importlib.util import find_spec
+
+    from tests.runtime.wheel_harness import (
+        build_candidate_wheel,
+        install_candidate_wheel,
+    )
+
+    root = tmp_path_factory.mktemp("candidate-wheel")
+    wheel = build_candidate_wheel(root / "dist")
+    pip_python = Path(sys.executable)
+    if find_spec("pip") is None:
+        installer = root / "installer"
+        venv.EnvBuilder(with_pip=True).create(installer)
+        pip_python = installer / "bin" / "python"
+    return partial(install_candidate_wheel, wheel=wheel, pip_python=pip_python)
+
+
 def assert_envelope_shape(envelope: dict) -> None:
     """Assert the data-xor-error five-key invariant (AC-4; REQ-1/REQ-2).
 

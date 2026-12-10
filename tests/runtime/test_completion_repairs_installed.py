@@ -8,14 +8,14 @@ import pytest
 
 from tests.content_identity_helpers import git
 from tests.runtime.test_completion_installed import FEATURE, SPEC, native_pending_host
-from tests.runtime.wheel_harness import build_installed_wheel, snapshot_tree
+from tests.runtime.wheel_harness import snapshot_tree
 
 pytestmark = [pytest.mark.acceptance, pytest.mark.toolchain, pytest.mark.e2e]
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("f3-installed"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("f3-installed"))
 
 
 def _repair_pairs(envelope) -> list[tuple[str, str]]:

@@ -10,7 +10,7 @@ from heddle.contracts import operations as ops
 from heddle.kernel.project_config import KernelError
 from heddle.runtime import init_host
 from heddle.runtime.application import execute
-from tests.runtime.wheel_harness import build_installed_wheel, snapshot_tree
+from tests.runtime.wheel_harness import snapshot_tree
 
 
 def existing_host(tmp_path: Path) -> Path:
@@ -343,8 +343,10 @@ def test_lock_may_omit_only_the_session_entry(tmp_path: Path) -> None:
 
 
 @pytest.mark.toolchain
-def test_installed_adoption_preserves_host_and_clears_doctor(tmp_path: Path) -> None:
-    installed = build_installed_wheel(tmp_path / "wheel")
+def test_installed_adoption_preserves_host_and_clears_doctor(
+    install_wheel, tmp_path: Path
+) -> None:
+    installed = install_wheel(tmp_path / "wheel")
     root = existing_host(tmp_path)
     before = snapshot_tree(root)
     preview = installed.run("init", "--adopt-existing", "--dry-run", "--json", cwd=root)

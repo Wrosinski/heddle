@@ -43,7 +43,6 @@ from tests.runtime.test_completion_installed import (
 )
 from tests.runtime.wheel_harness import (
     REPO_ROOT,
-    build_installed_wheel,
     snapshot_tree,
     write_claude_shim,
     write_scripted_claude_shim,
@@ -57,8 +56,8 @@ pytestmark = [pytest.mark.acceptance, pytest.mark.e2e, pytest.mark.toolchain]
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("proof-continuity-wheel"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("proof-continuity-wheel"))
 
 
 def _closure(journey):
@@ -443,7 +442,7 @@ def test_installed_proof_continuity_journey(installed, tmp_path):
         and "review reaffirm" in package.stdout
     )
     assert not installed.forbidden_log.exists() and not installed.network_log.exists()
-    wheel = next((installed.root / "dist").glob("*.whl"))
+    wheel = installed.wheel
     _publish_evidence(
         journey,
         wheel,

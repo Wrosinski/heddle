@@ -6,15 +6,13 @@ import json
 
 import pytest
 
-from tests.runtime.wheel_harness import build_installed_wheel
-
 pytestmark = pytest.mark.toolchain
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
+def installed(install_wheel, tmp_path_factory):
     """Build one isolated candidate wheel shared by independent contract probes."""
-    return build_installed_wheel(tmp_path_factory.mktemp("workflow-usability-wheel"))
+    return install_wheel(tmp_path_factory.mktemp("workflow-usability-wheel"))
 
 
 def _manifest(installed, cwd) -> dict[str, dict]:

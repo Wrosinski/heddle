@@ -11,7 +11,6 @@ from tests.content_identity_helpers import git, require_current_state
 from tests.operational_model_helpers import FEATURE, SPEC, read, write
 from tests.runtime.verification_provenance_helpers import convert_current_fixture_to_v8
 from tests.runtime.wheel_harness import (
-    build_installed_wheel,
     parse_envelope,
     write_claude_shim,
 )
@@ -22,9 +21,11 @@ from tests.tiering_review_helpers import disposition, review_content
 
 @pytest.mark.toolchain
 @pytest.mark.e2e
-def test_ac14_installed_review_drift_restore_completion_and_terminal_retry(tmp_path):
+def test_ac14_installed_review_drift_restore_completion_and_terminal_retry(
+    install_wheel, tmp_path
+):
     require_current_state()
-    installed = build_installed_wheel(tmp_path / "installed")
+    installed = install_wheel(tmp_path / "installed")
     with pytest.MonkeyPatch.context() as patch:
         fixture = final_host(
             tmp_path,

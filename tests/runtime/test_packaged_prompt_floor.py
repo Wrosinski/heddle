@@ -49,9 +49,6 @@ from tests.runtime.test_document_altitude import (
     REVIEW_RECORD_GUIDANCE,
 )
 from tests.runtime.wheel_harness import (
-    build_installed_wheel,
-)
-from tests.runtime.wheel_harness import (
     run as _run,
 )
 from tests.tiering_helpers import snapshot, wire_policy
@@ -318,6 +315,7 @@ def test_shipped_assets_require_no_document_the_host_lacks() -> None:
 
 @pytest.mark.toolchain
 def test_built_wheel_renders_every_gate_prompt_outside_the_checkout(
+    install_wheel,
     tmp_path: Path,
 ) -> None:
     """Build the wheel, install it into a clean venv, and render from a cwd
@@ -326,7 +324,7 @@ def test_built_wheel_renders_every_gate_prompt_outside_the_checkout(
     Structural reachability is not the same claim as "the build ships it":
     this is the half that would catch a packaging exclusion.
     """
-    installed = build_installed_wheel(tmp_path)
+    installed = install_wheel(tmp_path)
     venv_python = installed.python
     target_site = installed.site_packages
 
@@ -437,10 +435,11 @@ def test_built_wheel_renders_every_gate_prompt_outside_the_checkout(
 
 @pytest.mark.toolchain
 def test_built_wheel_delivers_review_assessment_location_guidance(
+    install_wheel,
     tmp_path: Path,
 ) -> None:
     """AC-7/AC-8: installed public Kickoff ships both review contracts."""
-    installed = build_installed_wheel(tmp_path)
+    installed = install_wheel(tmp_path)
     host = _prepare_show_prompt_host(tmp_path)
     state_path = host / "plans/nl-screening/state.yaml"
 

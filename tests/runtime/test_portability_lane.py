@@ -52,7 +52,6 @@ from tests.runtime.wheel_harness import (
     REPO_ROOT,
     InstalledWheel,
     admit_installed_feature,
-    build_installed_wheel,
     file_hashes,
     make_git_host,
     parse_envelope,
@@ -82,8 +81,10 @@ CONVERGED_ACTIONS = ("skip", "skip", "skip", "accept")
 
 
 @pytest.fixture(scope="module")
-def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
-    return build_installed_wheel(tmp_path_factory.mktemp("m8a-wheel"))
+def installed_wheel(
+    install_wheel, tmp_path_factory: pytest.TempPathFactory
+) -> InstalledWheel:
+    return install_wheel(tmp_path_factory.mktemp("m8a-wheel"))
 
 
 def _run_json(

@@ -76,6 +76,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -107,15 +108,16 @@ from tests.runtime.wheel_harness import (
     AGY_WRAPPED_CAP,
     AGY_WRAPPED_HEADER,
     AGY_WRAPPED_TRAILER,
-    build_installed_wheel,
     write_agy_shim,
     write_lane_shims,
 )
 from tests.tiering_helpers import ASTRA, FABLE, entry, prepare_input, wire_policy
 from tests.tiering_installed_helpers import (
     FEATURE,
+    InstalledJourney,
     all_off,
     author_value,
+    isolated_env,
     journey,
 )
 from tests.tiering_review_helpers import review_content
@@ -171,8 +173,8 @@ TOKEN_DIGESTS: dict[str, str] = {}
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("antigravity-lane"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("antigravity-lane"))
 
 
 # --------------------------------------------------------------------------- #
@@ -290,8 +292,8 @@ class LaneHost:
                     pass
 
 
-def lane_host(installed, tmp_path, *, primary, secondary=None) -> LaneHost:
-    """A real installed feature at spec-review whose slots name these reviewers."""
+def prepare_checkout(installed, tmp_path, primary, secondary) -> Path:
+    """Admit a synthetic feature through the installed CLI before any reviewer runs."""
     case = journey(installed, tmp_path)
     (case.root / ".heddle.yaml").write_text(HOST_CONFIG)
     chosen = all_off()
@@ -315,6 +317,46 @@ def lane_host(installed, tmp_path, *, primary, secondary=None) -> LaneHost:
     author_value(case)
     case.run("phase-exit", "--through", "complete")
     assert yaml.safe_load(case.state.read_text())["stage"] == SPEC_REVIEW
+    return case.root
+
+
+@pytest.fixture(scope="module")
+def prepared_checkout(installed, tmp_path_factory):
+    @cache
+    def prepare(primary: str, secondary: str | None):
+        return prepare_checkout(
+            installed,
+            tmp_path_factory.mktemp("admitted"),
+            LANES[primary],
+            LANES[secondary] if secondary else None,
+        )
+
+    return prepare
+
+
+@pytest.fixture
+def lane_host(installed, tmp_path, prepared_checkout):
+    made = []
+
+    def make(primary: str, secondary: str | None = None):
+        root = tmp_path / "installed-host"
+        shutil.copytree(prepared_checkout(primary, secondary), root, symlinks=True)
+        case = InstalledJourney(
+            installed,
+            root,
+            tmp_path / "journey.json",
+            isolated_env(installed, tmp_path),
+        )
+        host = equip_host(case, tmp_path)
+        made.append(host)
+        return host
+
+    yield make
+    for host in made:
+        host.cleanup()
+
+
+def equip_host(case, tmp_path) -> LaneHost:
     home, bin_dir = tmp_path / "doubles", tmp_path / "doubles-bin"
     write_agy_shim(bin_dir, home, baseline=sorted(case.env))
     write_lane_shims(bin_dir, home)
@@ -329,14 +371,6 @@ def lane_host(installed, tmp_path, *, primary, secondary=None) -> LaneHost:
     for cli in ("claude", "codex"):
         host.lane(cli)
     return host
-
-
-@pytest.fixture
-def hosts():
-    made: list[LaneHost] = []
-    yield made
-    for host in made:
-        host.cleanup()
 
 
 def write_prompt(root: Path, text: str) -> None:
@@ -759,7 +793,7 @@ INLINE_FIXTURES = {
 
 @pytest.mark.parametrize("fixture", list(INLINE_FIXTURES))
 def test_healthy_inline_review_records_neon_through_the_installed_cli(
-    installed, tmp_path, monkeypatch, hosts, fixture
+    lane_host, monkeypatch, fixture
 ):
     """Scenario 1 (AC-4, AC-6, AC-9, AC-13): ``run-gate`` through the slot
     records ``antigravity`` / ``gemini-4-neon`` / ``high`` in the ledger row
@@ -767,8 +801,7 @@ def test_healthy_inline_review_records_neon_through_the_installed_cli(
     receives the capture inline and the canonical schema inlined, and the
     version is recorded. The 160,000-byte fixtures arrive whole, under the
     wrapped cap."""
-    host = lane_host(installed, tmp_path, primary=NEON)
-    hosts.append(host)
+    host = lane_host("antigravity")
     unit = INLINE_FIXTURES[fixture]
     if unit is not None:
         size_capture(host, monkeypatch, INLINE_LIMIT, unit)
@@ -815,7 +848,7 @@ def interval_map(observation: dict) -> list[tuple[str, int, int]]:
     return rows
 
 
-def test_healthy_chunked_review_reads_every_chunk_whole(installed, tmp_path, hosts):
+def test_healthy_chunked_review_reads_every_chunk_whole(lane_host):
     """Scenario 2 (AC-7, AC-17): a capture above 160,000 bytes with a wrapper
     tag is delivered as chunks behind a pointer message. The chunks
     reassemble the recorded capture; the test's interval map tiles it; the
@@ -823,8 +856,7 @@ def test_healthy_chunked_review_reads_every_chunk_whole(installed, tmp_path, hos
     ``read_file`` call. The run records, and its persisted audit credits
     exactly the interval map's paths and byte ranges, with nothing uncovered,
     no violation and the transport intact."""
-    host = lane_host(installed, tmp_path, primary=NEON)
-    hosts.append(host)
+    host = lane_host("antigravity")
     write_prompt(host.root, filler_prompt(175_000, tag=True))
 
     envelope = host.run("run-gate", SPEC_REVIEW)
@@ -883,18 +915,13 @@ def test_healthy_chunked_review_reads_every_chunk_whole(installed, tmp_path, hos
 # Scenario 3: the ceiling refusal
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("route", ["run-gate", "run-gates"])
-def test_capture_above_the_ceiling_is_refused_before_any_launch(
-    installed, tmp_path, hosts, route
-):
+def test_capture_above_the_ceiling_is_refused_before_any_launch(lane_host, route):
     """Scenario 3 (AC-8): above 250,000 bytes the refusal has code
     ``antigravity-input-too-large``, names the size and the ceiling, and its
     remedy amends the policy. In the batch it names the member and the slots
     left out. No lane launches; no run is recorded."""
     batch = route == "run-gates"
-    host = lane_host(
-        installed, tmp_path, primary=NEON, secondary=FABLE if batch else None
-    )
-    hosts.append(host)
+    host = lane_host("antigravity", "claude" if batch else None)
     write_prompt(host.root, filler_prompt(300_000))
     before = host.state.read_bytes()
 
@@ -962,7 +989,7 @@ def failure_stream(reason: str) -> tuple[list, bool]:
 @pytest.mark.parametrize("route", ["run-gate", "run-gates"])
 @pytest.mark.parametrize("reason", list(HARD_FAILURES))
 def test_each_hard_failure_reaches_standalone_and_batch_output(
-    installed, tmp_path, hosts, reason, route
+    lane_host, reason, route
 ):
     """Scenario 4 (AC-11, AC-14, AC-15, AC-19): each hard-failure
     reason is recorded on the run and reaches its consumer: the standalone
@@ -973,10 +1000,7 @@ def test_each_hard_failure_reaches_standalone_and_batch_output(
     installed guide's remedy text, and names no other entry. The run launches
     once and leaves no retained capture."""
     batch = route == "run-gates"
-    host = lane_host(
-        installed, tmp_path, primary=NEON, secondary=FABLE if batch else None
-    )
-    hosts.append(host)
+    host = lane_host("antigravity", "claude" if batch else None)
     stream, chunked = failure_stream(reason)
     if chunked:
         write_prompt(host.root, filler_prompt(80_000, tag=True))
@@ -1009,7 +1033,7 @@ def test_each_hard_failure_reaches_standalone_and_batch_output(
 # Scenario 5: recovery before recording
 # --------------------------------------------------------------------------- #
 def test_killed_coordinator_recovers_published_capture_and_relaunches_the_first(
-    installed, tmp_path, hosts
+    lane_host,
 ):
     """Scenario 5 (AC-12): the first member's ``agy`` holds; the second
     publishes its capture with no ledger row. Killing the coordinator's
@@ -1019,8 +1043,7 @@ def test_killed_coordinator_recovers_published_capture_and_relaunches_the_first(
     three physical launches in all. The held ``agy`` and its tokened child are
     shown running, with the launch's token, before the kill, and are gone
     after the restart."""
-    host = lane_host(installed, tmp_path, primary=NEON, secondary=FABLE)
-    hosts.append(host)
+    host = lane_host("antigravity", "claude")
     host.scenario([init_event(), {"$children": ["daemon"]}, {"$hold": "release"}])
 
     coordinator = worker = None
@@ -1085,16 +1108,13 @@ def test_killed_coordinator_recovers_published_capture_and_relaunches_the_first(
 # Scenario 6: a marked heddle mutation from the reviewer child
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("lane", list(LANES))
-def test_marked_mutation_from_the_reviewer_child_is_refused(
-    installed, tmp_path, hosts, lane
-):
+def test_marked_mutation_from_the_reviewer_child_is_refused(lane_host, tmp_path, lane):
     """Scenario 6 (AC-1, AC-2): the reviewer child carries the marker, and its
     mutating ``heddle`` call on a disposable copy of the host exits 3 with
     ``gate-session-refused`` and changes nothing. Claude and Codex still
     record; the Antigravity run fails as ``out-of-scope-access`` with no
     credit."""
-    host = lane_host(installed, tmp_path, primary=LANES[lane])
-    hosts.append(host)
+    host = lane_host(lane)
     copy = tmp_path / "mutation-copy"
     shutil.copytree(host.root, copy, symlinks=True)
     before = tree(copy)
@@ -1144,12 +1164,11 @@ def test_marked_mutation_from_the_reviewer_child_is_refused(
 # Scenario 7: a sibling reviews/ read
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("lane", list(LANES))
-def test_sibling_review_read_fails_on_every_lane(installed, tmp_path, hosts, lane):
+def test_sibling_review_read_fails_on_every_lane(lane_host, lane):
     """Scenario 7 (AC-21): a reviewer that reads a sibling review under the
     feature's ``reviews/`` and returns a valid object fails as
     ``out-of-scope-access``, keeps no capture and earns no credit."""
-    host = lane_host(installed, tmp_path, primary=LANES[lane])
-    hosts.append(host)
+    host = lane_host(lane)
     host.reviews.mkdir(exist_ok=True)
     sibling = host.reviews / "peer-review.md"
     sibling.write_text("# Sibling review\n", encoding="utf-8")
@@ -1176,7 +1195,7 @@ def test_sibling_review_read_fails_on_every_lane(installed, tmp_path, hosts, lan
 # --------------------------------------------------------------------------- #
 # Scenario 8: coordinator reaping
 # --------------------------------------------------------------------------- #
-def test_coordinator_reaps_a_killed_members_tokens(installed, tmp_path, hosts):
+def test_coordinator_reaps_a_killed_members_tokens(lane_host):
     """Scenario 8 (AC-12): the secondary member's ``agy`` spawns a daemonised
     tokened child and holds, while the Claude primary holds too; the child is
     shown running with the launch's token, and an unrelated process running,
@@ -1188,8 +1207,7 @@ def test_coordinator_reaps_a_killed_members_tokens(installed, tmp_path, hosts):
     member is the later one: an earlier member without a result would hold
     back its sibling's recording until a restart recovers it (scenario 5).
     Every process the test starts is stopped on any exit."""
-    host = lane_host(installed, tmp_path, primary=FABLE, secondary=NEON)
-    hosts.append(host)
+    host = lane_host("claude", "antigravity")
     host.scenario([init_event(), {"$children": ["daemon"]}, {"$hold": "release"}])
     host.lane("claude", hold="release-first")
     unrelated = coordinator = None

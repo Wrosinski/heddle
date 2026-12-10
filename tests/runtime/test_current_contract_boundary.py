@@ -327,10 +327,11 @@ def test_ac1_status_and_orient_never_launch_a_provider(tmp_path, monkeypatch):
 
 
 @pytest.mark.toolchain
-def test_ac3_ac9_installed_wheel_exposes_only_current_resources(tmp_path):
-    from tests.runtime.wheel_harness import build_installed_wheel
+def test_ac3_ac9_installed_wheel_exposes_only_current_resources(
+    install_wheel, tmp_path
+):
 
-    installed = build_installed_wheel(tmp_path)
+    installed = install_wheel(tmp_path)
     help_result = installed.run("help", "--json", cwd=tmp_path)
     assert help_result.returncode == 0, help_result.stderr
     manifest = json.loads(help_result.stdout)["data"]

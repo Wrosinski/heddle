@@ -18,7 +18,7 @@ import json
 import pytest
 import yaml
 
-from tests.runtime.wheel_harness import build_installed_wheel, write_review_shims
+from tests.runtime.wheel_harness import write_review_shims
 from tests.secondary_rounds_helpers import windowed
 from tests.structured_review_helpers import disposition as reviewer_disposition
 from tests.structured_review_helpers import finding, finding_ref
@@ -36,8 +36,8 @@ pytestmark = [pytest.mark.acceptance, pytest.mark.e2e, pytest.mark.toolchain]
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("concurrent-reviews"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("concurrent-reviews"))
 
 
 class Providers:

@@ -43,7 +43,7 @@ class InstalledJourney:
                 {
                     "command": str(self.installed.command),
                     "wheel_sha256": sha256(
-                        next((self.installed.root / "dist").glob("*.whl")).read_bytes()
+                        self.installed.wheel.read_bytes()
                     ).hexdigest(),
                     "commands": self.transcript,
                 },

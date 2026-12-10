@@ -20,7 +20,6 @@ from tests.runtime.test_completion_installed import (
     start_host,
 )
 from tests.runtime.wheel_harness import (
-    build_installed_wheel,
     parse_envelope,
     snapshot_tree,
     write_claude_shim,
@@ -33,8 +32,8 @@ pytestmark = [pytest.mark.acceptance, pytest.mark.toolchain, pytest.mark.e2e]
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("f1-installed"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("f1-installed"))
 
 
 def _run_emitted(journey: Journey, envelope, *, expected=0):

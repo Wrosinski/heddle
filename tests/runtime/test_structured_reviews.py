@@ -118,17 +118,16 @@ def test_ac11_native_current_close_then_old_state_refusal(
 
 
 @pytest.mark.toolchain
-def test_ac11_packaged_current_start_and_old_pass_refusal(tmp_path):
+def test_ac11_packaged_current_start_and_old_pass_refusal(install_wheel, tmp_path):
     from tests.operational_model_helpers import fact, fresh_host, run
     from tests.runtime.wheel_harness import (
         admit_installed_feature,
-        build_installed_wheel,
         parse_envelope,
         snapshot_tree,
     )
     from tests.tiering_helpers import ROLES, entry, prepare_input, wire_policy
 
-    installed = build_installed_wheel(tmp_path / "installed")
+    installed = install_wheel(tmp_path / "installed")
     host, _ = fresh_host(tmp_path, seed=False)
     feature = "packaged-current-example"
     created = admit_installed_feature(

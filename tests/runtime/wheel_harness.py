@@ -1,11 +1,4 @@
-"""
-Offline installed-wheel harness shared by adoption portability tests.
-
-This is the third built-wheel occurrence in the runtime suite.  It extracts
-the build/install mechanics already exercised independently by
-``test_search_acceptance.py`` and ``test_packaged_prompt_floor.py`` without
-weakening either parent's product assertions.
-"""
+"""Offline wheel installation and external-provider doubles for disposable hosts."""
 
 from __future__ import annotations
 
@@ -15,6 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import textwrap
 import venv
 from collections.abc import Sequence
@@ -40,6 +34,7 @@ RUNTIME_DISTRIBUTIONS = (
 @dataclass(frozen=True)
 class InstalledWheel:
     root: Path
+    wheel: Path
     environment: Path
     python: Path
     command: Path
@@ -93,18 +88,16 @@ def run(
     )
 
 
-def build_installed_wheel(root: Path) -> InstalledWheel:
-    """Build once and install offline into an otherwise clean virtualenv."""
-    dist_dir = root / "dist"
+def build_candidate_wheel(dist_dir: Path) -> Path:
     build = run(
         [
-            "poetry",
+            sys.executable,
+            "-m",
             "build",
-            "--format",
-            "wheel",
-            "--output",
+            "--no-isolation",
+            "--wheel",
+            "--outdir",
             str(dist_dir),
-            "--no-interaction",
         ],
         cwd=REPO_ROOT,
     )
@@ -117,8 +110,15 @@ def build_installed_wheel(root: Path) -> InstalledWheel:
         f"FAIL installed-wheel fixture: expected one wheel, found {len(wheels)}"
     )
 
+    return wheels[0]
+
+
+def install_candidate_wheel(
+    root: Path, *, wheel: Path, pip_python: Path
+) -> InstalledWheel:
+    """Install the session's immutable wheel into this consumer's own environment."""
     environment = root / "venv"
-    venv.EnvBuilder(with_pip=True, clear=True).create(environment)
+    venv.EnvBuilder(with_pip=False, clear=True).create(environment)
     python = environment / "bin" / "python"
     command = environment / "bin" / "heddle"
     site_query = run(
@@ -139,13 +139,16 @@ def build_installed_wheel(root: Path) -> InstalledWheel:
 
     install = run(
         [
-            str(python),
+            str(pip_python),
             "-m",
             "pip",
+            "--isolated",
+            "--python",
+            str(python),
             "install",
             "--no-index",
             "--no-deps",
-            str(wheels[0]),
+            str(wheel),
         ],
         cwd=root,
     )
@@ -157,11 +160,30 @@ def build_installed_wheel(root: Path) -> InstalledWheel:
     forbidden_log = root / "forbidden-checkout-reads.log"
     network_log = root / "forbidden-network-events.log"
     _install_forbidden_source_audit_hook(site_packages)
+    home = root / "wheel-home"
+    home.mkdir(exist_ok=True)
     clean_env = os.environ.copy()
-    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
+    for key in (
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "VIRTUAL_ENV",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+    ):
         clean_env.pop(key, None)
     clean_env.update(
         {
+            "HOME": str(home),
             "PYTHONNOUSERSITE": "1",
             "PATH": f"{environment / 'bin'}:/usr/bin:/bin",
             "HEDDLE_FORBIDDEN_SOURCE_ROOT": str(REPO_ROOT.resolve()),
@@ -171,6 +193,7 @@ def build_installed_wheel(root: Path) -> InstalledWheel:
     )
     return InstalledWheel(
         root=root,
+        wheel=wheel,
         environment=environment,
         python=python,
         command=command,

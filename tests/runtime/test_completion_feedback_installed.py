@@ -18,7 +18,6 @@ from tests.runtime import test_completion_installed as installed_flow
 from tests.runtime.test_completion_installed import FEATURE, start_host
 from tests.runtime.wheel_harness import (
     REPO_ROOT,
-    build_installed_wheel,
     snapshot_tree,
     write_claude_shim,
 )
@@ -29,8 +28,8 @@ pytestmark = [pytest.mark.acceptance, pytest.mark.e2e, pytest.mark.toolchain]
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("completion-feedback-wheel"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("completion-feedback-wheel"))
 
 
 def _review_briefing_contract(journey, stage: str) -> None:
@@ -410,7 +409,7 @@ def test_completion_feedback_contract_installed(
     repaired = journey.run("feature", "complete", expected=(0, 4))
     assert repaired["data"]["retained_evidence"] == report
 
-    wheel = next((installed.root / "dist").glob("heddle-*.whl"))
+    wheel = installed.wheel
     collision_base = tmp_path / "publication-collision"
     first_receipt = _publish_evidence(journey, wheel, report, base=collision_base)
     (first_receipt / "native-binding.json").write_text(

@@ -12,7 +12,6 @@ import pytest
 import yaml
 
 from tests.runtime.wheel_harness import (
-    build_installed_wheel,
     parse_envelope,
     write_claude_shim,
 )
@@ -34,8 +33,8 @@ pytestmark = [pytest.mark.acceptance, pytest.mark.e2e, pytest.mark.toolchain]
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("tiering-installed"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("tiering-installed"))
 
 
 def assert_isolated(installed):

@@ -14,7 +14,6 @@ import yaml
 
 from tests.content_identity_helpers import git
 from tests.runtime.wheel_harness import (
-    build_installed_wheel,
     parse_envelope,
     write_review_shims,
 )
@@ -61,8 +60,8 @@ SUGGESTION = {
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("secondary-rounds"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("secondary-rounds"))
 
 
 def _isolated(installed):

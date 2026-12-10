@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from heddle.gate.types import FailureReason
-from tests.runtime.wheel_harness import build_installed_wheel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUIDE = REPO_ROOT / "heddle/resources/gate-failure-guide.md"
@@ -37,10 +36,11 @@ RESERVED_FAILURE_REASONS = frozenset(
 
 @pytest.mark.toolchain
 def test_ac11_built_wheel_resolves_self_contained_failure_guide(
+    install_wheel,
     tmp_path: Path,
 ) -> None:
     assert GUIDE.is_file(), "FAIL AC-11: source guide is absent"
-    installed = build_installed_wheel(tmp_path)
+    installed = install_wheel(tmp_path)
     probe = installed.python_probe(
         "from importlib.resources import files; "
         "p=files('heddle').joinpath('resources/gate-failure-guide.md'); "

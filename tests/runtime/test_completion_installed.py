@@ -19,7 +19,6 @@ import yaml
 
 from tests.content_identity_helpers import git
 from tests.runtime.wheel_harness import (
-    build_installed_wheel,
     make_git_host,
     parse_envelope,
     snapshot_tree,
@@ -51,8 +50,8 @@ ADDITIVE_RECORD_FIELDS = frozenset(
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory):
-    return build_installed_wheel(tmp_path_factory.mktemp("w5-installed"))
+def installed(install_wheel, tmp_path_factory):
+    return install_wheel(tmp_path_factory.mktemp("w5-installed"))
 
 
 @dataclass
@@ -102,7 +101,7 @@ class Journey:
                 "stderr": result.stderr,
             }
         )
-        wheel = next((self.installed.root / "dist").glob("*.whl"))
+        wheel = self.installed.wheel
         evidence = {
             "installed_wheel": str(wheel),
             "wheel_sha256": sha256(wheel.read_bytes()).hexdigest(),

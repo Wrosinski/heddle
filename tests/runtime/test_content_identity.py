@@ -227,17 +227,18 @@ def test_ac4_old_or_unbound_evidence_cannot_authorize_current_state(
 
 
 @pytest.mark.toolchain
-def test_ac4_ac14_installed_current_start_and_old_identity_refusal(tmp_path):
+def test_ac4_ac14_installed_current_start_and_old_identity_refusal(
+    install_wheel, tmp_path
+):
     from tests.operational_model_helpers import fresh_host
     from tests.runtime.wheel_harness import (
-        build_installed_wheel,
         parse_envelope,
         snapshot_tree,
     )
     from tests.tiering_helpers import prepare_input, wire_policy
 
     require_current_state()
-    installed = build_installed_wheel(tmp_path / "installed")
+    installed = install_wheel(tmp_path / "installed")
     host, _ = fresh_host(tmp_path, seed=False)
     feature = "packaged-content-example"
     (host / "brief.md").write_text("# Research\nOne packaged current-format feature.\n")

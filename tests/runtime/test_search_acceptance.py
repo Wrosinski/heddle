@@ -21,7 +21,6 @@ import pytest
 from tests.runtime.search_helpers import snapshot_tree
 from tests.runtime.wheel_harness import (
     REPO_ROOT,
-    build_installed_wheel,
 )
 from tests.runtime.wheel_harness import (
     run as _run,
@@ -202,7 +201,9 @@ def _new_feature_contract_errors(text: str) -> list[str]:
 
 @pytest.mark.acceptance
 @pytest.mark.toolchain
-def test_ac10_built_wheel_nested_cwd_without_active_feature(tmp_path: Path) -> None:
+def test_ac10_built_wheel_nested_cwd_without_active_feature(
+    install_wheel, tmp_path: Path
+) -> None:
     """AC-10: the declared wheel works in a clean, nested, docs-only host."""
     pyproject = tomllib.loads(
         (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -212,7 +213,7 @@ def test_ac10_built_wheel_nested_cwd_without_active_feature(tmp_path: Path) -> N
         dependency.lower().startswith("markdown-it-py") for dependency in dependencies
     ), "RED AC-10: markdown-it-py must be a direct wheel dependency"
 
-    installed = build_installed_wheel(tmp_path)
+    installed = install_wheel(tmp_path)
     venv_python = installed.python
     target_site = installed.site_packages
 
