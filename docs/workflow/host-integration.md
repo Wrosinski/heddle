@@ -73,6 +73,15 @@ host's `docs/workflow/engineering-principles.md` if it exists, along with the
 repository's test and release guidance. Host-authored instructions and
 principles remain authoritative outside Heddle's bounded managed regions.
 
+Keep the host's agent instructions in `AGENTS.md` alone: it is the layout
+Heddle expects on every host. Codex reads `AGENTS.md`, and Claude Code reads it
+natively from v2.1.277, but only while no `CLAUDE.md`, `.claude/CLAUDE.md` or
+`CLAUDE.local.md` sits in its working directory or above it. One such file
+makes Claude Code skip every `AGENTS.md`, Heddle's session entry included.
+Claude Code's Project instructions setting can load both, but it is a per-user
+setting the repository cannot rely on. Before adopting, fold the content of any
+of those files into `AGENTS.md` and remove them.
+
 Preview the complete adoption footprint:
 
 ```bash
@@ -447,10 +456,14 @@ names it in a `local-checkout` note. The rules keep Heddle paths and AC,
 finding and decision IDs out of code, tests, shared docs, commit messages and
 pull requests, and take precedence where a briefing would cite them. Your
 agents need only be told to begin feature-work sessions with `heddle orient`
-and never to run `heddle` in a review session. Say so in your personal
-instructions, such as `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`, never in
-a hidden file inside the checkout: when a teammate commits a file at the same
-path, such as `AGENTS.md`, a merge replaces your copy without warning.
+and never to run `heddle` in a review session. Say so in personal `AGENTS.md`
+files outside the checkout, never in a hidden file inside it: when a teammate
+commits a file at the same path, such as `AGENTS.md`, a merge replaces your copy
+without warning. Claude Code reads an `AGENTS.md` in any directory above its
+working directory, so one in the directory that holds your checkouts serves
+them all; Codex reads `~/.codex/AGENTS.md`. A `CLAUDE.md` in the checkout or
+above it hides that file from Claude Code, as
+[adoption](#adopt-a-repository-for-the-first-time) explains.
 
 A new worktree or another clone has none of these files, and a checkout
 without its own `.heddle.yaml` fails with `workspace-invalid` instead of

@@ -72,6 +72,13 @@ authority for the installed version.
   `HEDDLE_AGENT_SESSION=gate`, is not a feature-work session and never runs
   `heddle`. An adopted host receives it on its next `heddle sync`; a host
   adopted with `--no-session-entry` gives its agents that rule itself.
+- The host-integration guide makes `AGENTS.md` the only agent-instruction file
+  on a host. Claude Code reads it natively, but a `CLAUDE.md`,
+  `.claude/CLAUDE.md` or `CLAUDE.local.md` in its working directory or above it
+  makes Claude Code skip every `AGENTS.md`, the session entry included, so the
+  guide asks adopters to fold such files into `AGENTS.md` and remove them. A
+  local checkout's personal instructions go in an `AGENTS.md` above the
+  checkout and in `~/.codex/AGENTS.md`, no longer in `~/.claude/CLAUDE.md`.
 - Every reviewer process, on every lane, runs with
   `HEDDLE_AGENT_SESSION=gate`. Under that marker Heddle refuses each
   state-changing command, `run-gate`, `drive` and `--dry-run` previews
