@@ -133,8 +133,11 @@ authority for the installed version.
   contract checks, written before the implementation by a session that does
   not implement it, from the implementer's own tests, asks reviews for
   correctness findings as failing tests, and matches the verification method
-  to the kind of risk in a change. The packaged briefings and reviewer
-  instructions have not been updated for this yet.
+  to the kind of risk in a change. A new guide, `docs/workflow/writing-tests.md`,
+  says how to design, write and review one test, and the
+  `contract-value-citation-lock` pattern now asks for a literal value-lock
+  test only on a public surface that is hard to undo. The packaged briefings
+  and reviewer instructions have not been updated for this yet.
 - Every repository that uses Heddle now creates and ratifies its own testing
   strategy during integration, by using Heddle's as a baseline, adjusting it
   or writing a new one. The host-integration guide describes the three routes

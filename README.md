@@ -309,6 +309,7 @@ Installation changes never silently rewrite host documents.
 - [Workflow model](docs/design/workflow-model.md): state, review, and evidence rules.
 - [Architecture](docs/design/architecture.md): package structure and integration boundaries.
 - [Testing strategy](docs/workflow/testing-strategy.md): test design, speed targets, selection and execution authority.
+- [Writing tests](docs/workflow/writing-tests.md): how to design, write and review one test.
 - [Release process](docs/workflow/release-process.md): how a version is qualified, tagged and published.
 - [Changelog](CHANGELOG.md): what each release changed.
 - [Contributing](CONTRIBUTING.md): development setup and checks.

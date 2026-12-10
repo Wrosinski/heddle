@@ -7,7 +7,7 @@ ratified: 2026-12-10
 
 _Status: ratified. This is the active testing policy of this repository. The formal runner, execution bands, authority checks and root configuration apply now._
 
-This document says how we design, select and run tests in this repository. It starts with one philosophy, then lists the principles and hard rules that follow from it. The [methodology](#methodology) turns them into budgets, methods and rules for writing tests, and the [reference sections](#reference) hold the procedures and runner mechanics.
+This document says how we design, select and run tests in this repository. It starts with one philosophy, then lists the principles and hard rules that follow from it. The [methodology](#methodology) turns them into budgets and methods, [Writing tests](writing-tests.md) says how to write one test well, and the [reference sections](#reference) hold the procedures and runner mechanics.
 
 It applies the [engineering principles](engineering-principles.md) to testing and does not amend them. When a testing question has more than one reasonable answer, an agent uses the philosophy and principles here to decide, and cites the one principle by name, with the evidence. The reference sections follow from the principles. If one of them appears to contradict a principle, raise the conflict instead of quietly picking a side.
 
@@ -46,13 +46,13 @@ The principles are not ranked, and the order within a group means nothing.
 
 - **Budget first: the loop in seconds, the suite in a minute.** Choose the budget before designing the tests and design to it. Everything an agent waits on, end-to-end tests included, runs in under 60 seconds in essentially every repository we test. Reach that by design first, then test classes, then parallel workers. Inside the edit loop run the tests for what changed; at a boundary run all of it. A test that is too slow is redesigned. Moving it to a slower lane is a recorded exception.
 - **Test logic in the pure core; fake only the outside world.** Put the values, boundaries and failures against pure logic on plain data, where they are cheapest. Fake at the process and I/O boundary, and let a fake accept only what the real system would accept. A patch inside the unit under test proves nothing about it. When logic is hard to test without effects, fix the design (Pure core, effects at the edges) before writing a slower test.
-- **Every test names its defect; depth follows risk.** Before writing a case, say which observable defect it detects. Prove each property once, at the cheapest layer that can show it. Spend depth on what is uncertain or costly to get wrong. Do not write a test per helper or a full product of parameters because they are cheap to generate. No count or coverage figure shows that tests are adequate.
+- **Every test names its defect; depth follows risk.** Test what creates a real risk or what we need to be sure about, and stop there. Before writing a case, say which observable defect it detects. A test that cannot fail for a real defect proves nothing and still costs upkeep, so it is not written, and it is removed when found. Prove each property once, at the cheapest layer that can show it. Spend depth on what is uncertain or costly to get wrong. Do not write a test per helper or a full product of parameters because they are cheap to generate. No count or coverage figure shows that tests are adequate.
 
 ### Independent evidence
 
-- **Contract checks are evidence; author tests are scaffolding.** A contract check is tied to an acceptance criterion or a ratified invariant, runs at a public boundary, and is written before the implementation by a session that does not implement it. It is seen to fail first. An author test is what the implementer writes to steer itself. It is useful and it does not prove a criterion. When a refactor that keeps behaviour breaks one, delete it.
+- **Contract checks are evidence; author tests are scaffolding.** A contract check is tied to an acceptance criterion or a ratified invariant, runs at a public boundary, and is written before the implementation by a session that does not implement it. Where its entry point already exists, it is seen to fail at its assertion. A check that rightly passes from the start, such as a refusal, first shows the accepted case in the same test. An author test is what the implementer writes to steer itself. It is useful and it does not prove a criterion. When a refactor that keeps behaviour breaks one, delete it.
 - **The owner ratifies concepts, not tests.** The owner's judgment is the one fully independent check we have, so spend it where one sentence judges many cases: acceptance examples, invariants, named failures and non-goals. Keep the set small enough to be read. A list that nobody reads anchors nothing.
-- **The judge is not changed quietly.** An edit, deletion, skip, reclassification or waiver of a contract check is a contract change. It is allowed, and it is listed for the owner at close. Additions pass freely.
+- **The judge is not changed quietly.** An edit, deletion, skip, reclassification or waiver of a contract check is a contract change. It is allowed, and it is listed for the owner at close. Additions pass freely, with one exception: a contract check the implementer adds for a criterion case that scaffold missed is listed too, because its author is not independent.
 - **A review finding is a failing test.** A reviewer works from the spec and the diff, without the author's account of them. A correctness finding arrives as a failing test at a public boundary, and after the fix it stays as a contract check. A clean review means no counterexample was found; it does not prove correctness. Design and scope findings remain judgment and are labelled as such.
 
 ### Full verification
@@ -108,9 +108,9 @@ These are design requirements, not measured performance claims, pytest options o
 | | Contract check | Author test |
 | --- | --- | --- |
 | Purpose | Evidence that a criterion or invariant holds | Steering for the implementer |
-| Written by | A session that does not implement the feature | The implementer |
-| Written when | Before the implementation, and seen to fail | During it |
-| Runs against | A public boundary: command, result, exit code, state effect | Anything useful |
+| Written by | A session that does not implement the feature. A case scaffold missed may come from the implementer, and is then listed at close | The implementer |
+| Written when | Before the implementation. It fails at its assertion where the entry point exists; a refusal may pass from the start if the test first shows the accepted case | During it |
+| Runs against | A public boundary: a command, its result, exit code and state effect, or a function the spec or the reviewed plan names | Anything useful |
 | Changing it | Listed for the owner at close | Free; delete it when a refactor breaks it |
 | Counts as proof | Yes | No |
 
@@ -136,24 +136,19 @@ Name the risks at specify. A change gets the rows that apply to it and nothing e
 | Stage | What happens | Who judges |
 | --- | --- | --- |
 | Specify | Acceptance examples, invariants, non-goals and the named risks are written, with the methods those risks call for | The owner ratifies them |
-| Scaffold | Contract checks are written by a session that will not implement, and are recorded failing because the feature is absent | Machine |
+| Scaffold | Contract checks are written by a session that will not implement, and their first run is recorded | Machine |
 | Implement | The loop clock while editing, author tests as needed, the whole suite at each milestone, the witness before review | Machine |
 | Review | The reviewer gets the spec and the diff. Correctness findings come back as failing tests, and the harness confirms that they fail | Independent agent; machine |
-| Close | One page: each criterion with its evidence, every change to a contract check, the witness result, live status, and anything pending | The owner |
+| Close | One page: each criterion with its evidence, every change to a contract check and every one the implementer wrote, the witness result, live status, and anything pending | The owner |
 | Real use | A defect becomes a regression check, plus the answer to which layer should have caught it | The real system |
 
 ### Writing a test
 
-1. Assert expected behavior that is independent of the code under test: not the same value or algorithm the setup used.
-2. Go through the public boundary: the command, its result, its exit code and its effect on state. Keep the real CLI and hook entry points where an AC promises their behavior. Use structural assertions for structural contracts.
-3. Map every AC to evidence. Keep interacting combinations when a named contract needs them.
-4. Keep optional imports and expensive fixtures local to their consumers. Build an expensive immutable input once and share it; mutable state needs an isolated lifetime and explicit restoration. Avoid suite-wide expensive autouse fixtures.
-5. Put shared helpers in support modules. Do not import private helpers from other test modules or depend on another test running first.
-6. Control time with events, barriers and event-anchored clocks, and do not sleep. Keep real scheduling, locking, cancellation, process-group cleanup and recovery tests when those effects are the property being proved.
-7. A test cleans up its processes, file descriptors, temporary workspaces and environment changes on success and on failure. Tests are self-contained across fresh workspaces and do not share mutable repository fixtures. Installation and host adoption start from the adopter's own state.
-8. Classify a test by what it executes, so the loop can select a subset. Keep ordinary behavior tests from launching broad pytest or all-file tooling.
-9. Separate product-performance contracts from suite-performance measurement. Existing contractual timing ceilings remain until their owning contract changes. New fragile host-speed assertions are not a suite management tool.
-10. When a model-driven run fails because the model supplied a wrong value, the runtime's answer is the testable defect. A check on model-supplied input returns a recoverable rejection that names the field, the value received, and the required value or admissible set. Integrity checks over runtime-owned state stay terminal, and a value the runtime can derive is never requested from the model. Replay each such failure from a paid or live run as a committed hermetic case at the seam where the model met it, proving the recoverable rejection and that the corrected call is accepted. Scripted model doubles send only calls a strict provider could send.
+[Writing tests](writing-tests.md) owns how one test is designed, written and reviewed: the three questions to ask of every test, the steps from a criterion to its tests, what writing before the implementation does and does not solve, and how to keep a test cheap. These rules stay here because they concern the suite and not one test:
+
+- Classify a test by what it executes, so the loop can select a subset. Keep ordinary behavior tests from launching broad pytest or all-file tooling.
+- Separate product-performance contracts from suite-performance measurement. Existing contractual timing ceilings remain until their owning contract changes. New fragile host-speed assertions are not a suite management tool.
+- Installation and host adoption tests start from the adopter's own state.
 
 When moving, splitting, reducing or renaming tests, update `Verified-by:`, exact plan commands, mappings, required node identities and structural guards in the same coherent migration. Preserve historical verification artifacts. Keep mechanical moves separate from behavior changes in Git commits; a mechanical commit edits no expected result.
 
@@ -161,6 +156,7 @@ When moving, splitting, reducing or renaming tests, update `Verified-by:`, exact
 
 - **Coverage, test-count or mutation-score targets.** Each measures activity, and an agent can reach each without checking anything.
 - **Assertions on prose.** A test that a document contains a phrase detects edits, not defects. Structural facts, such as links that resolve and commands that exist, are lints. Whether a prompt works is behaviour. Existing tests of this kind are removal backlog.
+- **Tests that copy a literal or restate the code.** They fail only when someone edits both copies. A literal pin is right only for a public surface that is hard to undo, such as a wire vocabulary, an exit-code set or a stored format. Existing pins of internal constants are removal backlog.
 - **Snapshots the implementer can regenerate.** That overwrites the judge without anyone seeing it.
 - **A model's opinion as proof.** "Looks correct" is not a pass, and a review in the author's own context is not independent.
 - **Hand-maintained selection maps,** once the suite meets its ceiling and runs whole.

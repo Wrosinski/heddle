@@ -14,7 +14,12 @@ cannot drift silently from their source or from their own spec.
 **When to use:** any feature whose job is transcribing pinned values
 (design-doc decisions, wire schemas, vocabularies, exit codes) into
 code rather than inventing them. Not for values the feature itself is
-free to choose.
+free to choose. The citation comment applies to every such value. The
+value-lock test in step 2 applies only to a public surface that is hard
+to undo, such as a wire schema, a vocabulary a consumer reads, an
+exit-code set or a stored format. For an internal constant, test the
+behavior it decides and not its literal, as
+[Writing tests](../workflow/writing-tests.md) explains.
 
 **Recipe:**
 
@@ -22,7 +27,7 @@ free to choose.
    Enum, plain tuple) with a **citation comment** beside it naming the
    governing contract or doc section, such as the workflow model
    [interface semantics](../design/workflow-model.md#interface-semantics).
-2. Add a **value-lock test** per constant that asserts against a
+2. For a public surface, add a **value-lock test** per constant that asserts against a
    *transcribed literal* — never re-import the constant under test, or
    the test proves nothing (edit-detection: a transcription typo fails
    loudly even when no other test exercises it). Lock **negative

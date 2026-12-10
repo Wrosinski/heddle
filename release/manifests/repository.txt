@@ -69,6 +69,7 @@ docs/workflow/release-process.md
 docs/workflow/subagent-exploration-patterns.md
 docs/workflow/testing-strategy.md
 docs/workflow/workflow.md
+docs/workflow/writing-tests.md
 heddle/__init__.py
 heddle/__main__.py
 heddle/cli.py

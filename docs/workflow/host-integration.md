@@ -148,8 +148,9 @@ link it from `AGENTS.md`. Take one of three routes, depending on what the
 repository requires:
 
 - **Use Heddle's strategy as the baseline.** Copy
-  [Heddle's testing strategy](testing-strategy.md) from the Heddle repository;
-  the installed package does not contain it. Keep its philosophy, principles,
+  [Heddle's testing strategy](testing-strategy.md) and the
+  [writing-tests guide](writing-tests.md) it points to from the Heddle
+  repository; the installed package does not contain them. Keep its philosophy, principles,
   Inviolables and budgets. Replace the reference sections that describe
   Heddle's own repository, such as the test layout, the markers and bands, the
   runner commands and the current capabilities, with the host's.
