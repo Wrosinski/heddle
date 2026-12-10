@@ -70,14 +70,19 @@ def authored_evidence(state_path, paths, *, kind):
 
 def authored_boundary_verifications(state_path):
     """Declare simple commands and construct current boundary test evidence."""
-    from tests.runtime.validation_helpers import ensure_files
-
-    host = state_path.parents[2]
     state = read_yaml(state_path)
     command = "python3 -c 'print(1)'"
     state["commands"].update(smoke_test=command, acceptance_test=command)
     for milestone in state["milestones"]:
         milestone["verification"]["command"] = command
+    record_passing_boundary_facts(state_path, state)
+
+
+def record_passing_boundary_facts(state_path, state):
+    """Seed the declared commands' prior success against the fixture's current files."""
+    from tests.runtime.validation_helpers import ensure_files
+
+    host = state_path.parents[2]
     paths = sorted(
         {path for milestone in state["milestones"] for path in milestone["owns"]}
     )
@@ -91,7 +96,7 @@ def authored_boundary_verifications(state_path):
         state["verifications"].append(
             {
                 "scope": scope,
-                "command": command,
+                "command": state["commands"][f"{scope}_test"],
                 "exit_code": 0,
                 "at": "2026-06-15T10:00Z",
                 "log": f"verification/{scope}.log",

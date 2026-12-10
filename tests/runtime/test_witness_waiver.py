@@ -14,9 +14,16 @@ from heddle.kernel.verification import VerificationFreshness
 from heddle.runtime.application import execute
 from tests.operational_model_helpers import FEATURE, read, write
 from tests.readiness_helpers import current_readiness, verify
+from tests.runtime.write_path_helpers import record_passing_boundary_facts
 from tests.tiering_completion_helpers import final_host
 
 JOURNAL_ROUTE = f"plans/{FEATURE}.decision-journal.md"
+
+
+def _host_with_prior_witnesses(tmp_path, monkeypatch):
+    host = final_host(tmp_path, monkeypatch, verify_now=False)
+    record_passing_boundary_facts(host.state, read(host.state))
+    return host
 
 
 def _propose(scope: object, *, decision_class: int = 5, dry_run: bool = False):
@@ -116,7 +123,7 @@ def test_waiver_stands_only_at_boundaries_and_never_as_evidence() -> None:
 def test_stale_witness_defaults_to_rerun_and_names_the_waiver(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = _host_with_prior_witnesses(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     readiness, row = _row(host.root, "acceptance", "complete")
@@ -127,7 +134,7 @@ def test_stale_witness_defaults_to_rerun_and_names_the_waiver(
 
 
 def test_owner_waiver_completes_and_is_recorded(tmp_path, monkeypatch) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = _host_with_prior_witnesses(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     decision_id = _waive(host.state, "acceptance")
@@ -150,14 +157,14 @@ def test_owner_waiver_completes_and_is_recorded(tmp_path, monkeypatch) -> None:
 def test_completion_without_waiver_omits_the_waiver_field(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = _host_with_prior_witnesses(tmp_path, monkeypatch)
     accepted = host.complete()
     assert accepted.ok, accepted.to_envelope()
     assert "waived_witness_decision_ids" not in read(host.state)["completion"]
 
 
 def test_later_relevant_edit_restores_the_default_rerun(tmp_path, monkeypatch) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = _host_with_prior_witnesses(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     _waive(host.state, "acceptance")
@@ -231,20 +238,23 @@ def test_waiver_refuses_ineligible_evidence(
 
 
 def test_waiver_refuses_failed_evidence(tmp_path, monkeypatch) -> None:
-    host = final_host(tmp_path, monkeypatch, verify_now=False)
-    verify(host.state, "m1", "m2", "smoke")
+    host = _host_with_prior_witnesses(tmp_path, monkeypatch)
+    _review_fix(host.root, 8)
+    accepted = _propose("acceptance", dry_run=True)
+    assert accepted.ok, accepted.to_envelope()
     value = read(host.state)
     value["commands"]["acceptance_test"] = "python3 -c 'raise SystemExit(1)'"
     write(host.state, value)
     failed = execute(ops.Verify(feature=FEATURE, scope="acceptance"))
     assert read(host.state)["verifications"][-1]["exit_code"] != 0, failed
+    before = host.state.read_bytes()
     refused = _propose("acceptance")
-    assert not refused.ok
+    assert not refused.ok and host.state.read_bytes() == before
     assert "cannot waive a rerun of failed evidence" in refused.error.message
 
 
 def test_waiver_requires_class_five(tmp_path, monkeypatch) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = _host_with_prior_witnesses(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     refused = _propose("acceptance", decision_class=2)
     assert not refused.ok and "class is ineligible" in refused.error.message
@@ -253,7 +263,7 @@ def test_waiver_requires_class_five(tmp_path, monkeypatch) -> None:
 def test_resolution_refuses_evidence_changed_since_proposal(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = _host_with_prior_witnesses(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     added = _propose("acceptance")
     assert added.ok, added.to_envelope()
