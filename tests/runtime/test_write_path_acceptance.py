@@ -5,7 +5,7 @@ Integrated acceptance coverage for the workflow write.
 from __future__ import annotations
 
 import json
-import sys
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,8 @@ from tests.runtime.write_path_helpers import (
 from tests.runtime.write_path_helpers import (
     write_yaml as _write_yaml,
 )
-from tests.structured_review_helpers import scripted_review
+from tests.structured_review_helpers import complete_fixture_coverage
+from tests.tiering_review_helpers import provider_transport, review_content
 
 pytestmark = pytest.mark.acceptance
 
@@ -31,8 +32,6 @@ COMPLETED_BOUNDARY_FIXTURE = (
     REPO_ROOT / "tests" / "fixtures" / "workspaces" / "completed-boundary"
 )
 
-PASS_REVIEW = scripted_review(summary="The scripted review found no issues.")
-
 
 def _prepare_alpha_loop_host(tmp_path: Path) -> Path:
     host = _copy_host(tmp_path, GOLDEN)
@@ -42,28 +41,31 @@ def _prepare_alpha_loop_host(tmp_path: Path) -> Path:
     state["stage"] = "implement"
     state["authorized_through"] = "implement"
     for milestone in state["milestones"]:
+        part = {"m1": "parser", "m2": "validate"}[milestone["id"]]
+        source = host / f"src/example/screening/{part}/value.py"
+        check = host / f"src/tests/screening/{part}/check.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        check.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("VALUE = 0\n")
+        check.write_text(
+            "from runpy import run_path\n"
+            f"assert run_path({str(source.relative_to(host))!r})['VALUE'] == 7\n"
+        )
+        milestone["verification"]["command"] = f"python3 {check.relative_to(host)}"
         if milestone["id"] == "m1":
             # m1's implementation is finished, so its review is exit evidence.
             milestone["status"] = "current"
             milestone["tasks"] = [
                 {"id": "t1", "text": "Parse screening criteria", "status": "done"}
             ]
-            milestone["verification"]["command"] = (
-                f"{sys.executable} -c \"print('m1 verification ok')\""
-            )
         if milestone["id"] == "m2":
             milestone["status"] = "todo"
-            milestone["verification"]["command"] = (
-                f"{sys.executable} -c \"print('m2 verification ok')\""
-            )
             for task in milestone["tasks"]:
                 if task["id"] == "t2":
                     task["status"] = "current"
                 else:
                     task["status"] = "done"
-    state["verifications"] = [
-        fact for fact in state["verifications"] if fact["scope"] != "m2"
-    ]
+    state["verifications"] = []
     for entry in state["feature_policy"]["entries"]:
         if entry["role"] == "milestone-review":
             entry.update(mode="upper-limit", limit=2, minimum_rounds=1)
@@ -72,31 +74,14 @@ def _prepare_alpha_loop_host(tmp_path: Path) -> Path:
     for artifact in reviews.glob("*"):
         if artifact.is_file():
             artifact.unlink()
-    # Materialize the reviewed inputs before recording verification, so the
-    # later engine fixture does not change their content after a passing fact.
-    from tests.runtime.conftest import _ensure_current_owned_input
-    from tests.runtime.write_path_helpers import authored_milestone_verification
-
-    _write_yaml(state_path, state)
-    _ensure_current_owned_input(host)
-    for milestone in state["milestones"]:
-        if milestone["id"] == "m1":
-            state["verifications"] = [
-                fact
-                for fact in state["verifications"]
-                if fact["scope"] != milestone["id"]
-            ]
-            state["verifications"].append(
-                authored_milestone_verification(state_path, milestone)
-            )
+    parser_check = "python3 src/tests/screening/parser/check.py"
+    validation_check = "python3 src/tests/screening/validate/check.py"
     state["commands"].update(
-        smoke_test="python3 -c 'print(1)'",
-        acceptance_test="python3 -c 'print(1)'",
-        live_e2e_test="python3 -c 'print(1)'",
+        smoke_test=parser_check,
+        acceptance_test=f"{parser_check} && {validation_check}",
+        live_e2e_test=validation_check,  # Synthetic host's declared third lane.
     )
     _write_yaml(state_path, state)
-    import subprocess
-
     for args in (
         ["init", "-q"],
         ["config", "user.email", "test@example.test"],
@@ -105,6 +90,7 @@ def _prepare_alpha_loop_host(tmp_path: Path) -> Path:
         ["commit", "-qm", "fixture birth"],
     ):
         subprocess.run(["git", *args], cwd=host, check=True)
+    (host / "src/example/screening/parser/value.py").write_text("VALUE = 7\n")
     return host
 
 
@@ -127,7 +113,6 @@ class TestWritePathAcceptance:
         self,
         run_cli,
         envelope_tools,
-        fake_gate_runner,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -136,8 +121,12 @@ class TestWritePathAcceptance:
         fixture_state_path = GOLDEN / "plans" / "nl-screening" / "state.yaml"
         fixture_before = fixture_state_path.read_bytes()
 
-        def close_current_milestone_review(label: str) -> None:
-            fake_gate_runner(review=PASS_REVIEW, prepare_owned=False)
+        def close_current_milestone_review(
+            label: str, criteria: tuple[str, ...]
+        ) -> None:
+            response = review_content("milestone-review")
+            complete_fixture_coverage(response, criteria)
+            calls = provider_transport(monkeypatch, response)
             code, out, review_err = run_cli(
                 [
                     "run-gate",
@@ -152,13 +141,16 @@ class TestWritePathAcceptance:
                 f"FAIL AC-15: {label} needs a native current review, got exit "
                 f"{code}: {review!r}; stderr={review_err!r}"
             )
+            assert len(calls) == 1, review
             state = _state(host)
-            run = next(
+            recorded = [
                 run
-                for fact in reversed(state["gates"])
-                if fact["gate"] == "milestone-review"
-                for run in reversed(fact["runs"])
-            )
+                for fact in state["gates"]
+                if fact["gate"] == "milestone-review" and fact["scope"] == label
+                for run in fact["runs"]
+            ]
+            assert len(recorded) == 1, review
+            [run] = recorded
             payload = tmp_path / f"{label}-coverage.json"
             payload.write_text(
                 json.dumps(
@@ -173,7 +165,7 @@ class TestWritePathAcceptance:
                                 "references": [
                                     "src/tests/screening/"
                                     f"{'parser' if label == 'm1' else 'validate'}"
-                                    "/heddle_fake_reviewed_input.py"
+                                    "/check.py"
                                 ],
                                 "reason": (
                                     "The milestone verification directly exercises "
@@ -203,7 +195,7 @@ class TestWritePathAcceptance:
                 f"FAIL AC-15: {label} review disposition failed: {disposition!r}"
             )
 
-        close_current_milestone_review("m1")
+        close_current_milestone_review("m1", ("AC-1", "AC-2"))
         code, out, _err = run_cli(
             ["verify", "--scope", "m1", "--feature", "nl-screening", "--json"]
         )
@@ -238,15 +230,7 @@ class TestWritePathAcceptance:
             "FAIL AC-15: kickoff must render the implement briefing"
         )
 
-        for relative in (
-            "src/example/screening/validate",
-            "src/tests/screening/validate",
-        ):
-            owned = host / relative
-            owned.mkdir(parents=True, exist_ok=True)
-            (owned / "heddle_fake_reviewed_input.py").write_text(
-                "VALUE = 7\n", encoding="utf-8"
-            )
+        (host / "src/example/screening/validate/value.py").write_text("VALUE = 7\n")
 
         before_task = _state(host)["revision"]
         code, out, _err = run_cli(
@@ -281,7 +265,7 @@ class TestWritePathAcceptance:
             "FAIL AC-7: verify must capture output to the recorded log path"
         )
 
-        close_current_milestone_review("m2")
+        close_current_milestone_review("m2", ("AC-3",))
 
         before_advance = _state(host)["revision"]
         code, out, _err = run_cli(
@@ -417,14 +401,12 @@ class TestWritePathAcceptance:
 def test_ac15_alpha_loop_end_to_end_no_hand_edited_operational_state(
     run_cli,
     envelope_tools,
-    fake_gate_runner,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     TestWritePathAcceptance().assert_ac15_alpha_loop_end_to_end_no_hand_edited_operational_state(
         run_cli,
         envelope_tools,
-        fake_gate_runner,
         tmp_path,
         monkeypatch,
     )
