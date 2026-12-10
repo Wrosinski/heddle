@@ -21,14 +21,14 @@ We test to learn, as early and as cheaply as we can, whether a feature does what
 
 So we ask three things of our checks: that they answer fast, that something independent of the implementer decides what "right" means, and that the whole feature runs before we call it done. How much of this a feature gets depends on what can go wrong in it.
 
-- *Fast feedback* means the checks an agent waits on finish in seconds, and the complete suite in under a minute. They are deterministic, they need nothing outside the checkout, and a failure points at the defect.
+- *Fast feedback* means the checks an agent waits on finish in seconds, and the fast and toolchain bands together finish in under a minute. They are deterministic, they need nothing outside the checkout, and a failure points at the defect.
 - *Independent evidence* means the expected result comes from somewhere other than the code being judged and the agent that wrote it: an example or invariant the owner ratified, a check written before the implementation by another session, or the real system.
 - *Full verification* means the whole approved flow runs from start to finish through the real application boundary. Where only the real world can show the end behavior, the flow also runs there: against the real provider, or with the real systems working together.
 - *Proportionate* means the method and the effort follow the risks in the change. Speed is the exception: every check an agent waits on is fast, whatever the feature.
 
 Four beliefs are behind this.
 
-**Feedback loses value as it gets slower.** A check that answers in seconds runs after every change, so a defect is found while its cause is still the last edit. A slower check gets batched or skipped, and then one failure has many possible causes. When the whole suite runs in under a minute, nobody has to decide which tests to run.
+**Feedback loses value as it gets slower.** A check that answers in seconds runs after every change, so a defect is found while its cause is still the last edit. A slower check gets batched or skipped, and then one failure has many possible causes. When the fast and toolchain bands run in under a minute, nobody has to decide which tests to run.
 
 **A check is evidence only if it could have failed.** Agents write the code and the tests here, and they stop when the checks are green. A test written by the implementer shares the implementer's misunderstanding. A check the implementer can edit can be made to pass by editing it. The checks are the agent's target, and by default the agent sets its own target. So independence has to be arranged on purpose. That is cheap, because writing is cheap.
 
@@ -44,7 +44,7 @@ The principles are not ranked, and the order within a group means nothing.
 
 ### Fast feedback
 
-- **Budget first: the loop in seconds, the suite in a minute.** Choose the budget before you design the tests, then design to it. Everything an agent waits on, end-to-end tests included, runs in under 60 seconds in essentially every repository we test. Get there through design first, then test classes, then parallel workers. In the edit loop, run the tests for what changed; at a boundary, run all of it. Redesign a test that is too slow. Moving it to a slower lane is an exception, and it is recorded.
+- **Budget first: the loop in seconds, the suite in a minute.** Choose the budget before you design the tests, then design to it. In this repository the fast and toolchain bands together have a 60-second wall-clock budget. Required local end-to-end journeys run and are timed separately. Get there through design first, then test classes, then parallel workers. In the edit loop, run the tests for what changed; at a boundary, run all of it. Redesign a test that is too slow. Moving it to a slower lane is an exception, and it is recorded.
 - **Test logic in the pure core; fake only the outside world.** Test values, boundaries and failures against pure logic on plain data, where that is cheapest. Fake at the process and I/O boundary, and let a fake accept only what the real system would accept. A patch inside the unit under test proves nothing about it. When logic is hard to test without effects, fix the design (Pure core, effects at the edges) before writing a slower test.
 - **Every test names its defect; depth follows risk.** Test what carries a real risk or what we need to be sure about, and stop there. Before writing a case, say which observable defect it detects. A test that cannot fail for a real defect proves nothing and still costs upkeep, so do not write it, and remove it when you find it. Prove each property once, at the cheapest layer that can show it. Spend depth on what is uncertain or costly to get wrong. Do not write a test per helper, or one for every combination of parameters, just because they are cheap to generate. No count or coverage figure shows that tests are adequate.
 
@@ -86,8 +86,8 @@ Each check belongs to one clock. The first two are what an agent waits on, and t
 | Clock | Budget | What runs | When |
 | --- | ---: | --- | --- |
 | Loop | Seconds; 30 s at most | Static checks and the tests for what changed | After each coherent change |
-| Suite | Under 60 s | Every test that is not live, end-to-end and toolchain tests included | Milestone, before review, before close |
-| Boundary | No fixed time | Live runs under declared caps; later, slow checks of the tests themselves | Under the owner's grant |
+| Suite | Under 60 s | The complete fast and toolchain bands together | Milestone, before review, before close |
+| Boundary | No fixed time | Local end-to-end journeys, live runs under declared caps, and later, slow checks of the tests themselves | Under the owner's grant |
 
 Per-case ceilings, which count the whole lifecycle of the case:
 
@@ -369,7 +369,7 @@ Review missed mappings, quarantine age, duplicated proof launches, setup cost an
 | Focused test selection | A maintained strategy and a bounded selection map maintained by hand. |
 | Execution bands and strict proof | Active at the repository root through `tests/pytest_policy.py` and `tests/proof_runner.py`. |
 | Packaged testing guidance | Briefings and review prompts carry the selection, budget and execution-authority rules; local checks of their content do not prove the quality of provider behavior. |
-| Feedback and suite budgets | The [three clocks](#three-clocks) are design budgets. Qualification of the complete non-live suite and automated enforcement are pending. CI assigns the fast and toolchain bands to separate runners after hooks pass. |
+| Feedback and suite budgets | The [three clocks](#three-clocks) are design budgets. Qualification of the combined fast and toolchain bands and automated enforcement are pending. CI assigns the fast and toolchain bands to separate runners after hooks pass. |
 | Contract checks, change list at close, counterexample review | Adopted as policy. The scaffold stage writes tests before implementation and the commit guard covers deleted and renamed tests. The packaged briefings and review prompts carry the separate author, the change list and the failing-test finding as instructions. Nothing enforces them yet: the change list is assembled by hand from the plan's Discoveries and the Git history, and the lead, not the harness, confirms that a reviewer's test fails. |
 | Invariants on generated sequences, fake conformance, mutation, repeated runs | Not built; see [Adoption](#adoption) for the triggers. |
 | Host testing strategy | Required for every host, and created and ratified by hand during integration. `heddle init` does not project this document or the map, and no command checks that a host's strategy exists or is ratified. |
