@@ -256,7 +256,9 @@ _PRIVATE_DEVELOPMENT_ID = re.compile(
     r"R(?:-P)?\d+(?:-\d+)?|P\d+-\d+)\b"
 )
 _BARE_MARKDOWN_REFERENCE = re.compile(r"(?<![/A-Za-z0-9_.-])([A-Za-z0-9_-]+\.md)\b")
-_ALLOWED_GENERATED_MARKDOWN_REFERENCES = {"_aggregate.md", "MEMORY.md"}
+# Bare names may describe adopter or tool files. Actual links and concrete
+# private-record paths still have to pass the repository checks below.
+_HOST_MARKDOWN_NAMES = {"_aggregate.md", "CLAUDE.md", "MEMORY.md"}
 _HISTORICAL_TEST_PATH = re.compile(
     r"(?:^|/)(?:test_(?:pm\d+|m\d+[a-z]?|iar)(?:_|\.)|"
     r"test_[^/]*simplification_wave\d+|(?:m\d+[a-z]?|iar)_helpers\.py$)",
@@ -387,9 +389,7 @@ def check_references(args: argparse.Namespace) -> int:
         Path(path).name for path in public if path.lower().endswith(".md")
     }
     generated = set(policy.get("local_records", {}).get("scaffolds", {}))
-    generated_names = _ALLOWED_GENERATED_MARKDOWN_REFERENCES | {
-        Path(path).name for path in generated
-    }
+    host_names = _HOST_MARKDOWN_NAMES | {Path(path).name for path in generated}
     violations: list[str] = []
     for relative in members:
         try:
@@ -415,7 +415,7 @@ def check_references(args: argparse.Namespace) -> int:
                 for path in concrete
             )
             dangling_bare = narrative_reference and any(
-                name not in public_markdown_names and name not in generated_names
+                name not in public_markdown_names and name not in host_names
                 for name in _BARE_MARKDOWN_REFERENCE.findall(line)
             )
             if relative not in documents:
