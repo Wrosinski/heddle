@@ -20,6 +20,7 @@ from heddle.gate.results import (
     read_bounded,
 )
 from heddle.gate.runners.codex_diagnostics import build_bundle
+from heddle.gate.runners.context_window import CLI_DEFAULT, log_context
 from heddle.gate.runners.environment import gate_agent_env
 from heddle.gate.runners.review_scope import (
     ambiguous_warning,
@@ -28,7 +29,12 @@ from heddle.gate.runners.review_scope import (
     unwrap_shell,
 )
 from heddle.gate.runners.structured import read_native_stream
-from heddle.gate.types import ExecutionResult, FailureReason, PreparedGateRun
+from heddle.gate.types import (
+    ContextInfo,
+    ExecutionResult,
+    FailureReason,
+    PreparedGateRun,
+)
 from heddle.io.process import MonitorConfig, Termination, run_monitored
 
 
@@ -214,6 +220,7 @@ def execute_codex(
             filtered_jsonl_path=None,
             codex_diagnostics=None,
             json_message_path=None,
+            context=_codex_context(paths),
         )
     bundle = build_bundle(
         raw_out=paths.raw_out,
@@ -283,7 +290,17 @@ def execute_codex(
         json_message_path=paths.json_message,
         response_warning=response_warning,
         response_channel="codex.output-last-message",
+        context=_codex_context(paths),
     )
+
+
+def _codex_context(paths: GatePaths) -> ContextInfo:
+    """The Codex lane's context-window facts. Heddle sets no threshold, so
+    Codex compacts at its own default or the user's configuration, and
+    ``codex exec --json`` reports no compaction event, so none is recorded."""
+    context = ContextInfo(compaction_setting=CLI_DEFAULT, observable=False)
+    log_context(paths, context)
+    return context
 
 
 def _reaches_reviews(args: GateArgs, paths: GatePaths, events: list[dict]) -> bool:

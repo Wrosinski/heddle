@@ -49,5 +49,8 @@
 #
 # Review slots that do not read each other's findings launch together through
 # `heddle run-gates`. Set `sequential` to launch one slot at a time instead.
+# An Antigravity reviewer compacts its context at `antigravity_compaction`, a
+# whole percentage of the model's context window; Heddle's default is 90%.
 # reviews:
 #   launch: concurrent
+#   antigravity_compaction: 90%

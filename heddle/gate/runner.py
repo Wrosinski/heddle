@@ -29,7 +29,11 @@ from heddle.gate.results import (
     read_bounded,
     serialize_review_result,
 )
-from heddle.gate.runners.antigravity import AgyRunFailed, execute_antigravity
+from heddle.gate.runners.antigravity import (
+    AGY_AUTO_COMPACT_DEFAULT,
+    AgyRunFailed,
+    execute_antigravity,
+)
 from heddle.gate.runners.claude import execute_claude
 from heddle.gate.runners.codex import execute_codex
 from heddle.gate.summary import build_summary, write_summary
@@ -48,7 +52,11 @@ from heddle.gate.types import (
 )
 from heddle.gate.validation import validate_review
 from heddle.io.process import MonitorResult, Termination
-from heddle.kernel.project_config import KernelError
+from heddle.kernel.project_config import (
+    HEDDLE_CONFIG_FILENAME,
+    KernelError,
+    load_project_config,
+)
 
 
 class GateRunner:
@@ -417,6 +425,7 @@ class GateRunner:
                     paths,
                     prepared,
                     checkout_root=Path(self.args.workdir or self._context.repo_root),
+                    compaction=_antigravity_compaction(self._context.repo_root),
                 )
             except AgyRunFailed as exc:
                 return self._launch_failure(
@@ -656,6 +665,14 @@ def _holds_bytes(path: Path) -> bool:
         return path.stat().st_size > 0
     except OSError:
         return False
+
+
+def _antigravity_compaction(repo_root: Path) -> str:
+    """The host's ``reviews.antigravity_compaction``, else Heddle's default."""
+    if not (repo_root / HEDDLE_CONFIG_FILENAME).is_file():
+        return AGY_AUTO_COMPACT_DEFAULT
+    configured = load_project_config(repo_root).antigravity_compaction
+    return configured or AGY_AUTO_COMPACT_DEFAULT
 
 
 def _binary_available(cli_bin: str) -> bool:

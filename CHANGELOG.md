@@ -44,9 +44,22 @@ authority for the installed version.
   250,000-byte ceiling is refused before any launch with
   `antigravity-input-too-large`, which names the size, the ceiling and the
   policy amendment that moves the slot to another lane.
-  `antigravity-context-compacted`, `antigravity-quota` and
-  `antigravity-api-error` are the lane's other new failure reasons, each with a
-  gate failure guide entry. None of them is retried or rerun on another model.
+  `antigravity-quota` and `antigravity-api-error` are the lane's other new
+  failure reasons, each with a gate failure guide entry. Neither is retried or
+  rerun on another model. A review in which `agy` compacted its context is
+  credited, as on the Claude and Codex lanes.
+- Every review launch records its context window in the gate summary's new
+  `context` field and in the gate log: the compaction threshold in effect,
+  whether the lane reports compaction, each compaction with its context size
+  before and after, and the peak context. Heddle sets the threshold on each
+  lane and replaces any value the host environment carries: `agy` runs with
+  `AGY_CLI_AUTO_COMPACT_OVERRIDE` at 90% of the model's window, or at the
+  whole percentage that `reviews.antigravity_compaction` in `.heddle.yaml`
+  sets, and Claude Code with
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=auto` and without
+  `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` or `DISABLE_AUTO_COMPACT`. Codex keeps its
+  own threshold, and its record says compaction is unobservable because
+  `codex exec --json` does not report it. The record changes no outcome.
 - `heddle drive` stops with a missing-capability result naming `agy` when a
   review slot serving the current step runs on the Antigravity lane and `agy`
   is not on `PATH`. A policy that names the lane only for another role or

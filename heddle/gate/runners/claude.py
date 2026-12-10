@@ -19,6 +19,11 @@ from heddle.gate.results import (
     TruncatedReviewError,
     canonical_json,
 )
+from heddle.gate.runners.context_window import (
+    log_context,
+    prompt_tokens,
+    token_count,
+)
 from heddle.gate.runners.environment import (
     GATE_AGENT_SESSION,
     HEDDLE_AGENT_SESSION_ENV,
@@ -29,7 +34,14 @@ from heddle.gate.runners.review_scope import (
     unrecognized_warning,
 )
 from heddle.gate.runners.structured import read_native_stream
-from heddle.gate.types import ExecutionResult, FailureReason, GateType, PreparedGateRun
+from heddle.gate.types import (
+    CompactionEvent,
+    ContextInfo,
+    ExecutionResult,
+    FailureReason,
+    GateType,
+    PreparedGateRun,
+)
 from heddle.io.claude_events import (
     DISABLE_REFUSAL_FALLBACK_ENV,
     last_result_event,
@@ -44,6 +56,24 @@ CLAUDE_PREAPPROVED_TOOLS = frozenset({"Read", "Grep", "Glob"})
 # Tool parameters that name a path, and the tools whose results list entries.
 CLAUDE_PATH_PARAMETERS = ("file_path", "path", "notebook_path")
 CLAUDE_INSPECTED_RESULTS = frozenset({"Bash", "Grep", "Glob"})
+# Every Claude reviewer compacts at the auto-compaction window Claude Code
+# tunes for its model. The launch removes the overrides a host environment may
+# carry, so the recorded setting is the one in effect.
+CLAUDE_AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+CLAUDE_AUTO_COMPACT_WINDOW = "auto"
+CLAUDE_COMPACTION_OVERRIDES = (
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    "DISABLE_AUTO_COMPACT",
+)
+CLAUDE_COMPACTION_SETTING = (
+    f"{CLAUDE_AUTO_COMPACT_WINDOW_ENV}={CLAUDE_AUTO_COMPACT_WINDOW}"
+)
+# The usage fields whose sum is one request's prompt, cached tokens included.
+_CLAUDE_PROMPT_FIELDS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
 
 
 def classify_claude(
@@ -116,11 +146,13 @@ def execute_claude(
         "env",
         "-u",
         "CLAUDECODE",
+        *(part for name in CLAUDE_COMPACTION_OVERRIDES for part in ("-u", name)),
         f"{HEDDLE_AGENT_SESSION_ENV}={GATE_AGENT_SESSION}",
         f"CLAUDE_CODE_EFFORT_LEVEL={execution_config.reasoning_effort}",
         f"BASH_DEFAULT_TIMEOUT_MS={GATE_BASH_DEFAULT_TIMEOUT_S * 1000}",
         f"BASH_MAX_TIMEOUT_MS={GATE_BASH_MAX_TIMEOUT_S * 1000}",
         f"{DISABLE_REFUSAL_FALLBACK_ENV}=1",
+        CLAUDE_COMPACTION_SETTING,
         cli_bin,
         "--print",
         "--input-format",
@@ -214,6 +246,8 @@ def execute_claude(
                         )
                     else:
                         paths.last_message.write_bytes(raw)
+    context = claude_context(events)
+    log_context(paths, context)
     return ExecutionResult(
         monitor=monitor,
         cli_exit=monitor.exit_code,
@@ -225,6 +259,42 @@ def execute_claude(
         json_message_path=None,
         response_warning=response_warning,
         response_channel=response_channel,
+        context=context,
+    )
+
+
+def claude_context(events: list[dict[str, Any]]) -> ContextInfo:
+    """The context-window facts of one Claude stream: each
+    ``compact_boundary`` event, and the largest context any assistant event's
+    usage or any compaction reports."""
+    compactions: list[CompactionEvent] = []
+    sizes: list[int] = []
+    for position, event in enumerate(events):
+        if event.get("type") == "system" and event.get("subtype") == "compact_boundary":
+            metadata = event.get("compact_metadata")
+            facts = metadata if isinstance(metadata, dict) else {}
+            trigger = facts.get("trigger")
+            compaction = CompactionEvent(
+                position=position,
+                trigger=trigger if isinstance(trigger, str) else None,
+                pre_tokens=token_count(facts.get("pre_tokens")),
+                post_tokens=token_count(facts.get("post_tokens")),
+            )
+            compactions.append(compaction)
+            size = compaction.pre_tokens
+        elif event.get("type") == "assistant":
+            message = event.get("message")
+            usage = message.get("usage") if isinstance(message, dict) else None
+            size = prompt_tokens(usage, _CLAUDE_PROMPT_FIELDS)
+        else:
+            continue
+        if size is not None:
+            sizes.append(size)
+    return ContextInfo(
+        compaction_setting=CLAUDE_COMPACTION_SETTING,
+        observable=True,
+        compactions=tuple(compactions),
+        peak_context_tokens=max(sizes) if sizes else None,
     )
 
 

@@ -124,7 +124,6 @@ def _run_json(run_cli, envelope_tools, args: list[str]) -> dict:
 ANTIGRAVITY_FAILURE_REASONS = (
     "antigravity-quota",
     "antigravity-api-error",
-    "antigravity-context-compacted",
     "antigravity-unapproved-tool",
     "antigravity-incomplete-coverage",
     "out-of-scope-access",

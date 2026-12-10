@@ -124,6 +124,9 @@ class ProjectConfig:
     )
     # How independent review slots launch: one of REVIEW_LAUNCH_MODES.
     review_launch: str = REVIEW_LAUNCH_MODES[0]
+    # The share of the model's context window at which an Antigravity
+    # reviewer compacts, such as "50%"; None keeps Heddle's default.
+    antigravity_compaction: str | None = None
 
 
 def feature_state_path(config: ProjectConfig, slug: str) -> Path:
@@ -298,6 +301,7 @@ def load_project_config(root: Path) -> ProjectConfig:
     autopilot_section_present = False
     checkpoints = dict.fromkeys(CHECKPOINTS_KEYS, True)
     review_launch = REVIEW_LAUNCH_MODES[0]
+    antigravity_compaction: str | None = None
     diagnostics: list[ConfigDiagnostic] = []
 
     # One pass in file order so diagnostics follow document order.
@@ -406,6 +410,16 @@ def load_project_config(root: Path) -> ProjectConfig:
                 if key not in REVIEWS_KEYS:
                     diagnostics.append(_unknown_key_diagnostic(section, key))
                     continue
+                if key == "antigravity_compaction":
+                    if not _is_percentage(value):
+                        raise _wrong_type(
+                            f"reviews.{key}",
+                            "a percentage from 1% to 100%, such as `50%`",
+                            value,
+                            config_path,
+                        )
+                    antigravity_compaction = value
+                    continue
                 if value not in REVIEW_LAUNCH_MODES:
                     raise _wrong_type(
                         f"reviews.{key}",
@@ -439,6 +453,7 @@ def load_project_config(root: Path) -> ProjectConfig:
         diagnostics=tuple(diagnostics),
         checkpoints=checkpoints,
         review_launch=review_launch,
+        antigravity_compaction=antigravity_compaction,
     )
 
 
@@ -504,6 +519,14 @@ def _coerce_autopilot_value(
             )
         return float(value)
     raise AssertionError(f"unhandled autopilot key: {key}")
+
+
+def _is_percentage(value: Any) -> bool:
+    """Whether ``value`` is a whole percentage from 1% to 100%, as ``50%``."""
+    if not isinstance(value, str) or not value.endswith("%"):
+        return False
+    digits = value.removesuffix("%")
+    return digits.isascii() and digits.isdigit() and 1 <= int(digits) <= 100
 
 
 def _wrong_type(

@@ -645,6 +645,37 @@ class ExecutionResult:
     agy_version: AgyVersion | None = None
     # The Antigravity lane's redacted stream audit record; None elsewhere.
     audit: dict[str, Any] | None = None
+    # The launch's context-window facts; None where no reviewer ran.
+    context: ContextInfo | None = None
+
+
+@dataclass(frozen=True)
+class CompactionEvent:
+    """One context compaction a lane's stream reported, at the lane's own
+    stream position: the ``agy`` step index, or the Claude stream event's
+    ordinal. Token counts are the lane's, None where it reports none."""
+
+    position: int
+    trigger: str | None
+    pre_tokens: int | None
+    post_tokens: int | None
+
+
+@dataclass(frozen=True)
+class ContextInfo:
+    """A launch's context-window facts, recorded and never judged.
+
+    ``compaction_setting`` names the threshold Heddle set for the launch, or
+    ``cli-default`` where Heddle sets none. ``observable`` is False on a lane
+    whose stream does not report compaction; its ``compactions`` stay empty
+    and say nothing. ``peak_context_tokens`` is the largest context, cached
+    tokens included, that any model request or compaction in the stream
+    reports."""
+
+    compaction_setting: str
+    observable: bool
+    compactions: tuple[CompactionEvent, ...] = ()
+    peak_context_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -792,6 +823,7 @@ class GateSummary:
     retained_review: CapturedReview | None = None
     agy_version: AgyVersion | None = None
     audit: dict[str, Any] | None = None
+    context: ContextInfo | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = cast(
@@ -821,6 +853,8 @@ class GateSummary:
             data.pop("agy_version", None)
         if self.audit is None:
             data.pop("audit", None)
+        if self.context is None:
+            data.pop("context", None)
         return data
 
 

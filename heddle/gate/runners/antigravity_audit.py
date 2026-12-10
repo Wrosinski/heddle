@@ -5,10 +5,11 @@ violation it finds, each tagged with the outcome-table row it feeds, the
 coverage verdict and the redacted audit record. It orders nothing:
 ``classify_outcome`` in the runner owns precedence.
 
-- **Steps.** A ``subagent`` step is an unapproved tool (row 2); a
-  ``checkpoint`` step is compaction (row 4). Any step that names a tool,
-  those two included, is also judged as a tool call, whatever its type; one
-  that names none, of a type outside the known set, is listed in the record.
+- **Steps.** A ``subagent`` step is an unapproved tool (row 2). A
+  ``checkpoint`` step, a compaction, is no violation: a compacted review is
+  credited as on the other lanes. Any step that names a tool, those two
+  included, is also judged as a tool call, whatever its type; one that names
+  none, of a type outside the known set, is listed in the record.
 - **Tools.** Only the allowlist passes (row 2), and ``manage_task`` only with
   an ``Action`` that carries no input. Every tool's path parameters, allowed
   or not, are checked against the forbidden paths (row 1).
@@ -132,7 +133,6 @@ SUCCESS_STATE = "DONE"
 
 ROW_OUT_OF_SCOPE = 1
 ROW_UNAPPROVED = 2
-ROW_COMPACTED = 4
 
 _PATH_PARAMETER = re.compile(r"(?:path|file|directory|dir|cwd)s?$", re.IGNORECASE)
 _PROCESS_PATH = re.compile(r"/proc/(?:self|thread-self|\d+)(?:/|$)")
@@ -317,13 +317,6 @@ class _Audit:
                 ROW_UNAPPROVED,
                 step,
                 "a subagent step delegates the review",
-            )
-        elif step.kind == "checkpoint":
-            self.flag(
-                FailureReason.ANTIGRAVITY_CONTEXT_COMPACTED,
-                ROW_COMPACTED,
-                step,
-                "a checkpoint step compacted the context",
             )
         if step.tool or step.kind == "tool":
             self.judge_tool(step)

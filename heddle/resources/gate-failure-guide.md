@@ -400,11 +400,11 @@ separate native stop-resolution and round-open route afterward.
 
 ## `antigravity-context-compacted`
 
-**Status:** emitted
+**Status:** reserved
 
-**Evidence:** The Antigravity stream shows a `checkpoint` step: agy compacted the conversation during the review, so the reviewer may no longer hold the input it read. Compaction outranks a terminal failure or an unread chunk in the same run.
+**Evidence:** No current gate runner emits this reason; it is retained for compatibility with older summaries and tooling. Earlier builds failed an Antigravity review whose stream showed a `checkpoint` step, a context compaction. A compacted review is now credited, as on the Claude and Codex lanes, and the gate summary's `context` record lists each compaction.
 
-**Remedy:** The review is not credited. Rerun the gate. If compaction recurs, reduce the review input, for example the milestone's diff, so the review fits without compaction.
+**Remedy:** If an existing record contains it, rerun the gate on the current Heddle; a compaction no longer fails the review.
 
 ## `antigravity-unapproved-tool`
 

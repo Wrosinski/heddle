@@ -151,6 +151,7 @@ def build_summary(
         verdict_note=verdict_note,
         agy_version=execution_result.agy_version,
         audit=execution_result.audit,
+        context=execution_result.context,
     )
 
 

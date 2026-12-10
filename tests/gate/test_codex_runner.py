@@ -20,6 +20,7 @@ from heddle.gate.io import GatePaths
 from heddle.gate.registry import GATES
 from heddle.gate.runners.codex import execute_codex
 from heddle.gate.types import (
+    ContextInfo,
     ExecutionResult,
     GateInvocationOverrides,
     PromptTransport,
@@ -718,6 +719,26 @@ def test_ac21_in_scope_controls_record_on_the_codex_lane(
     )
 
     _assert_recorded(result, case)
+
+
+def test_codex_records_compaction_as_unobservable_at_the_cli_default(
+    tmp_path: Path,
+) -> None:
+    """Heddle sets no Codex threshold and ``codex exec --json`` reports no
+    compaction, so the run records the CLI default and says nothing about
+    compactions."""
+    layout = _review_layout(tmp_path)
+
+    result, log = _run_codex_stream(tmp_path, layout, [])
+
+    _assert_recorded(result, "context record")
+    assert result.context == ContextInfo(
+        compaction_setting="cli-default", observable=False
+    )
+    assert (
+        "ContextWindow: setting cli-default; compactions unobservable; "
+        "peak context unreported"
+    ) in log
 
 
 UNKNOWN_DIRECTORY: dict[str, CodexCase] = {

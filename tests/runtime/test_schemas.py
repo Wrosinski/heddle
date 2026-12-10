@@ -354,8 +354,12 @@ class TestAC10HeddleYamlVocabulary:
         assert schemas.CHECKPOINTS_KEYS == ("specification", "review_changes")
 
     def test_reviews_keys(self):
-        # concurrent-reviews-v1 AC-10: one closed host launch setting.
-        assert getattr(schemas, "REVIEWS_KEYS", None) == ("launch",)
+        # concurrent-reviews-v1 AC-10: one closed host launch setting, and the
+        # Antigravity lane's compaction threshold.
+        assert getattr(schemas, "REVIEWS_KEYS", None) == (
+            "launch",
+            "antigravity_compaction",
+        )
         assert getattr(schemas, "REVIEW_LAUNCH_MODES", None) == (
             "concurrent",
             "sequential",

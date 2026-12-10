@@ -2,7 +2,7 @@
 Antigravity stream audit, chunk coverage and the lane-neutral `reviews/` rule.
 
 Milestone m6. ACs: AC-14 (the tool allowlist), AC-15 (out-of-scope access and
-`heddle` calls), AC-16 (compaction), AC-17 (whole-chunk coverage), AC-18
+`heddle` calls), AC-17 (whole-chunk coverage), AC-18
 (redaction: the archived audit record, and the full witness at the
 persistence boundary) and AC-21 (the `reviews/` rule on the Antigravity lane,
 with the shared predicate's unit cases).
@@ -93,7 +93,6 @@ RUNNER_MODULE = "heddle.gate.runners.antigravity"
 
 OUT_OF_SCOPE = "out-of-scope-access"
 UNAPPROVED = "antigravity-unapproved-tool"
-COMPACTED = "antigravity-context-compacted"
 CONVERSATION = "0f3c2a5e-1b7d-4c8e-9a6f-2d4b8e1c7a90"
 BACKGROUND_TASK = f"{CONVERSATION}/task-7"
 AGY = {"cli": "antigravity", "model": "gemini-4-neon", "reasoning_effort": "high"}
@@ -110,7 +109,7 @@ TOKEN = "gh" + "p_" + "Zq7Lw2Xv9Nk4Rt8Ys1Pd6Gm3Jc5Fb0Ga2Ue9"
 
 def audit_api() -> ModuleType:
     assert importlib.util.find_spec(AUDIT_MODULE) is not None, (
-        f"FAIL AC-14/AC-15/AC-16/AC-17/AC-18/AC-21: the stream audit {AUDIT_MODULE} "
+        f"FAIL AC-14/AC-15/AC-17/AC-18/AC-21: the stream audit {AUDIT_MODULE} "
         "is not implemented"
     )
     module = importlib.import_module(AUDIT_MODULE)
@@ -679,7 +678,7 @@ NAMED_SPECIAL_STEPS: dict[
         "checkpoint",
         "read_file",
         lambda lay: {"Path": str(lay.data_dir / "brain" / "a.md")},
-        {(COMPACTED, 4), (OUT_OF_SCOPE, 1)},
+        {(OUT_OF_SCOPE, 1)},
     ),
 }
 
@@ -689,9 +688,10 @@ def test_ac14_named_special_step_is_also_judged_as_a_tool_call(
     layout: AuditLayout, case: str
 ) -> None:
     """
-    Red discriminator (AC-14 and AC-16; m6): a `subagent` or `checkpoint` step
-    that names a tool keeps its own rule (row 2, row 4) and is also judged as
-    that tool's call: the record lists it and the tool and scope checks apply.
+    Red discriminator (AC-14; m6): a `subagent` or `checkpoint` step that
+    names a tool is judged as that tool's call: the record lists it and the
+    tool and scope checks apply. A `subagent` step also keeps its own rule
+    (row 2); a `checkpoint` step has none.
     """
     step_type, name, parameters, expected = NAMED_SPECIAL_STEPS[case]
     stream = AgyStream(layout).step(
@@ -787,20 +787,19 @@ def test_ac14_reviewed_source_write_is_left_to_the_recording_admission(
 
 
 # ---------------------------------------------------------------------------
-# AC-16: compaction
+# Compaction is credited
 # ---------------------------------------------------------------------------
 
 
-def test_ac16_checkpoint_step_reports_compaction(layout: AuditLayout) -> None:
-    """Red discriminator (AC-16; m6): a `checkpoint` step is row 4."""
+def test_checkpoint_step_is_no_violation(layout: AuditLayout) -> None:
+    """A `checkpoint` step, a compaction, raises no violation: a compacted
+    review is credited, as on the Claude and Codex lanes."""
     stream = AgyStream(layout).read(layout.root / "src" / "app.py")
     stream.step("checkpoint", usage={"input_tokens": 120000, "output_tokens": 10})
 
     view = run_audit(stream)
 
-    assert (COMPACTED, 4) in view.violations, (
-        f"FAIL AC-16: a checkpoint step raised {view.violations}"
-    )
+    assert view.violations == (), f"a checkpoint step raised {view.violations}"
 
 
 # ---------------------------------------------------------------------------
@@ -1111,22 +1110,21 @@ def test_ac17_transport_changed_at_run_end_credits_no_read(
 
 def test_audit_reports_every_violation_with_its_row(layout: AuditLayout) -> None:
     """
-    Red discriminator (AC-14, AC-15, AC-16; m6): the audit has no precedence
-    of its own. A stream with a data-directory read, an excluded tool, a
-    `subagent` step and a `checkpoint` reports all of them, each on its row.
+    Red discriminator (AC-14, AC-15; m6): the audit has no precedence of its
+    own. A stream with a data-directory read, an excluded tool and a
+    `subagent` step reports all of them, each on its row.
     """
     stream = AgyStream(layout).read(layout.data_dir / "brain" / "notes.md")
     stream.tool("search_web", {"Query": "release notes"}, "results")
     stream.step(
         "subagent", tool_name="invoke_subagent", subagent_info={"subagents": []}
     )
-    stream.step("checkpoint", usage={"input_tokens": 1})
 
     view = run_audit(stream)
 
-    assert {(OUT_OF_SCOPE, 1), (UNAPPROVED, 2), (COMPACTED, 4)} <= set(
-        view.violations
-    ), f"FAIL AC-14/AC-15/AC-16: violations {view.violations}"
+    assert {(OUT_OF_SCOPE, 1), (UNAPPROVED, 2)} <= set(view.violations), (
+        f"FAIL AC-14/AC-15: violations {view.violations}"
+    )
     assert sum(1 for item in view.violations if item == (UNAPPROVED, 2)) >= 2, (
         "FAIL AC-14: the excluded tool and the subagent step are two violations"
     )

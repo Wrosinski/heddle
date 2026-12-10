@@ -407,7 +407,7 @@ CHECKPOINTS_KEYS = ("specification", "review_changes")
 # Title prefix of the specification checkpoint question the specify lead records.
 SPECIFICATION_CHECKPOINT_TITLE = "Specification checkpoint"
 # How independent review slots launch; concurrent unless the host says otherwise.
-REVIEWS_KEYS = ("launch",)
+REVIEWS_KEYS = ("launch", "antigravity_compaction")
 REVIEW_LAUNCH_MODES = ("concurrent", "sequential")
 AUTOPILOT_KEYS = (
     "flow",

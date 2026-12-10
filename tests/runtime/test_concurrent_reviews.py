@@ -1975,7 +1975,6 @@ def test_ac12_ac18_a_run_gates_with_nothing_pending_recovers_a_departed_launch(
 AC19_REASONS = (
     "antigravity-quota",
     "antigravity-api-error",
-    "antigravity-context-compacted",
     "antigravity-unapproved-tool",
     "antigravity-incomplete-coverage",
     "out-of-scope-access",
@@ -2003,9 +2002,6 @@ def ac19_stream(lane, reason: str) -> tuple[list, bool]:
             lane.quota_line("UNAVAILABLE", True),
             {"$exit": 3},
         ],
-        "antigravity-context-compacted": lane.clean_stream(
-            {"$step": {"step_type": "checkpoint"}}
-        ),
         "antigravity-unapproved-tool": lane.clean_stream(
             lane.tool_step("search_web", {"query": "review guidance"}, "3 results")
         ),
@@ -2210,7 +2206,7 @@ def test_ac19_new_reason_and_remedy_reach_standalone_run_gate(
 
 
 AC19_PAIRS = (
-    ("antigravity-quota", "antigravity-context-compacted"),
+    ("antigravity-quota", "out-of-scope-access"),
     ("antigravity-api-error", "antigravity-unapproved-tool"),
     ("antigravity-incomplete-coverage", "out-of-scope-access"),
 )

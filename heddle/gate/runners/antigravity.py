@@ -52,9 +52,12 @@ from heddle.gate.results import (
     strict_json,
 )
 from heddle.gate.runners.antigravity_audit import AuditResult, audit_stream
+from heddle.gate.runners.context_window import log_context, prompt_tokens
 from heddle.gate.runners.environment import gate_agent_env
 from heddle.gate.types import (
     AgyVersion,
+    CompactionEvent,
+    ContextInfo,
     ExecutionResult,
     FailureReason,
     PreparedGateRun,
@@ -80,6 +83,14 @@ RESPONSE_CHANNEL = "antigravity.structured_output"
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
 _QUOTA = re.compile(r"quota|exhaust", re.IGNORECASE)
 _KEPT_DIAGNOSTIC_CHARS = 4096
+# agy compacts at a server-set threshold unless this variable sets one. An
+# Antigravity reviewer compacts at the share of its model's window that
+# `reviews.antigravity_compaction` sets, by default 90%, the share Codex uses
+# by default; the setting replaces any value the host environment carries.
+AGY_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+AGY_AUTO_COMPACT_DEFAULT = "90%"
+# The usage fields whose sum is one request's prompt, cached tokens included.
+_AGY_PROMPT_FIELDS = ("input_tokens", "cache_read_tokens")
 _SKIP_BYTES = 1 << 20
 
 
@@ -460,8 +471,8 @@ def classify_outcome(
 ) -> Outcome | None:
     """The lane's outcome table: the first matching row wins, None is success.
 
-    ``violations`` holds the stream audit's out-of-scope, unapproved-tool and
-    compaction findings, ``uncovered`` its coverage verdict and
+    ``violations`` holds the stream audit's out-of-scope and unapproved-tool
+    findings, ``uncovered`` its coverage verdict and
     ``transport_intact`` the post-run digest check; this function alone orders
     them against the process, provider and terminal facts. Canonical
     validation of a successful object follows downstream.
@@ -489,9 +500,7 @@ def classify_outcome(
             FailureReason.MODEL_SUBSTITUTED,
             f"init reported {others[0]!r}, launched {model!r}",
         )
-    # Row 4.
-    if FailureReason.ANTIGRAVITY_CONTEXT_COMPACTED in violations:
-        return Outcome(FailureReason.ANTIGRAVITY_CONTEXT_COMPACTED, "checkpoint step")
+    # Row 4, compaction, is retired: a compacted review is credited.
     # Row 5: process, provider and terminal failures.
     if monitor.termination is Termination.TIMEOUT:
         return Outcome(FailureReason.TIMEOUT, "the monitor's hard timeout ended it")
@@ -553,12 +562,14 @@ def execute_antigravity(
     prepared: PreparedGateRun,
     *,
     checkout_root: Path,
+    compaction: str = AGY_AUTO_COMPACT_DEFAULT,
 ) -> ExecutionResult:
     """Launch ``agy`` once for ``prepared`` and classify what it returned.
+    ``agy`` compacts at ``compaction``, a share of the model's window.
     Once the version is probed, a failure is raised as ``AgyRunFailed``;
     after the launch token is recorded, ``_launch`` raises it itself."""
     cli_bin = args.cli_bin or GATE_CLI_BINARIES["antigravity"]
-    environment = gate_agent_env()
+    environment = {**gate_agent_env(), AGY_AUTO_COMPACT_ENV: compaction}
     version = probe_agy_version(cli_bin, environment)
     _log_version(paths, version)
     try:
@@ -626,6 +637,10 @@ def _launch(
             before_spawn=verify_before_spawn,
         )
         stream = read_stream(paths.raw_out)
+        context = agy_context(
+            stream.events, f"{AGY_AUTO_COMPACT_ENV}={environment[AGY_AUTO_COMPACT_ENV]}"
+        )
+        log_context(paths, context)
         # The post-run digest check binds credited reads to the frozen bytes.
         changes = file_changes(transport.files)
         for change in changes:
@@ -683,6 +698,51 @@ def _launch(
         response_channel=RESPONSE_CHANNEL,
         agy_version=version,
         audit=audit.record,
+        context=context,
+    )
+
+
+def agy_context(events: tuple[dict[str, Any], ...], setting: str) -> ContextInfo:
+    """The context-window facts of one ``agy`` stream launched at ``setting``.
+
+    Each step is read by its updates in the order of its first appearance,
+    as the audit reads it. A ``checkpoint`` step is a compaction: its own
+    usage is the context it compacted, and the next step that reports usage
+    gives the context after it. The peak is the largest prompt any step's
+    usage reports."""
+    kinds: dict[int, str | None] = {}
+    sizes: dict[int, int | None] = {}
+    for event in events:
+        update = event.get("step_update")
+        if not isinstance(update, dict):
+            continue
+        index = update.get("step_index")
+        if isinstance(index, bool) or not isinstance(index, int):
+            continue
+        kind = update.get("step_type")
+        if isinstance(kind, str) or index not in kinds:
+            kinds[index] = kind if isinstance(kind, str) else None
+        size = prompt_tokens(update.get("usage"), _AGY_PROMPT_FIELDS)
+        if size is not None or index not in sizes:
+            sizes[index] = size
+    order = list(kinds)
+    compactions = []
+    for position, index in enumerate(order):
+        if kinds[index] != "checkpoint":
+            continue
+        following = (sizes[step] for step in order[position + 1 :])
+        after = next((size for size in following if size is not None), None)
+        compactions.append(
+            CompactionEvent(
+                position=index, trigger=None, pre_tokens=sizes[index], post_tokens=after
+            )
+        )
+    reported = [size for size in sizes.values() if size is not None]
+    return ContextInfo(
+        compaction_setting=setting,
+        observable=True,
+        compactions=tuple(compactions),
+        peak_context_tokens=max(reported) if reported else None,
     )
 
 

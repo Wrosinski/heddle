@@ -1243,25 +1243,34 @@ def test_ac11_red_path_shim_gate_records_artifact_run_fact_and_status(
         if line.startswith("ClaudeCmd: ")
     )
     command = shlex.split(command_line)
-    assert command[:3] == ["env", "-u", "CLAUDECODE"]
-    assert command[3].startswith("HEDDLE_AGENT_SESSION=")
-    assert command[4].startswith("CLAUDE_CODE_EFFORT_LEVEL=")
-    assert command[5:8] == [
+    assert command[:7] == [
+        "env",
+        "-u",
+        "CLAUDECODE",
+        "-u",
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+        "-u",
+        "DISABLE_AUTO_COMPACT",
+    ]
+    assert command[7].startswith("HEDDLE_AGENT_SESSION=")
+    assert command[8].startswith("CLAUDE_CODE_EFFORT_LEVEL=")
+    assert command[9:13] == [
         "BASH_DEFAULT_TIMEOUT_MS=600000",
         "BASH_MAX_TIMEOUT_MS=900000",
         "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW=auto",
     ]
-    assert command[8] == "claude" and "/" not in command[8]
-    assert command[9:14] == [
+    assert command[13] == "claude" and "/" not in command[13]
+    assert command[14:19] == [
         "--print",
         "--input-format",
         "text",
         "--model",
-        command[13],
+        command[18],
     ]
-    assert command[14:17] == ["--output-format", "stream-json", "--verbose"]
-    assert command[17] == "--append-system-prompt"
-    assert command[19:25] == [
+    assert command[19:22] == ["--output-format", "stream-json", "--verbose"]
+    assert command[22] == "--append-system-prompt"
+    assert command[24:30] == [
         "--tools",
         "Read,Grep,Glob,Bash",
         "--allowedTools",
@@ -1269,21 +1278,21 @@ def test_ac11_red_path_shim_gate_records_artifact_run_fact_and_status(
         "--permission-mode",
         "auto",
     ]
-    assert command[25:30] == [
+    assert command[30:35] == [
         "--max-turns",
         "500",
         "--no-session-persistence",
         "--max-budget-usd",
         "50.00",
     ]
-    assert command[30] == "--json-schema"
-    assert json.loads(command[31])["properties"]["role"]["enum"] == ["spec-review"]
-    assert len(command) == 32
-    assert invocation["argv"] == command[9:]
+    assert command[35] == "--json-schema"
+    assert json.loads(command[36])["properties"]["role"]["enum"] == ["spec-review"]
+    assert len(command) == 37
+    assert invocation["argv"] == command[14:]
     assert invocation["environment"] == {
         "CLAUDECODE": None,
-        "HEDDLE_AGENT_SESSION": command[3].partition("=")[2],
-        "CLAUDE_CODE_EFFORT_LEVEL": command[4].partition("=")[2],
+        "HEDDLE_AGENT_SESSION": command[7].partition("=")[2],
+        "CLAUDE_CODE_EFFORT_LEVEL": command[8].partition("=")[2],
         "BASH_DEFAULT_TIMEOUT_MS": "600000",
         "BASH_MAX_TIMEOUT_MS": "900000",
         "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",

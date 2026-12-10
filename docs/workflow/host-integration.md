@@ -282,9 +282,8 @@ lane. A `heddle run-gates` batch holding such a slot is refused whole, and
 endings, such as U+0007, may reach the reviewer altered.
 
 The lane's other failures are hard too, never retried or rerun on another
-model: `antigravity-context-compacted` when `agy` compacts the conversation
-during the review, `antigravity-quota` and `antigravity-api-error` for errors
-`agy` reports, and `model-substituted` when a different model answered. Each
+model: `antigravity-quota` and `antigravity-api-error` for errors `agy`
+reports, and `model-substituted` when a different model answered. Each
 reason reaches `heddle run-gate`, a `heddle run-gates` member's result and
 `heddle drive`'s stop with its remedy from the gate failure guide. The gate log
 keeps a redacted record of every tool call the reviewer made. Heddle marks the
@@ -327,6 +326,34 @@ On the Antigravity lane `out-of-scope-access` also covers naming agy's data
 directory, recursive searches rooted at `/`, `~`, `$HOME` or `/home`, running
 `heddle` by name, path or module, and inspecting processes, for example with
 `ps`, `pgrep` or a `/proc/<pid>` path.
+
+## Reviewer context compaction
+
+A reviewer's CLI compacts its conversation when the context reaches a
+threshold. Heddle sets that threshold on each lane and replaces any value the
+host environment carries, so the setting in effect is the recorded one:
+
+- Antigravity: `AGY_CLI_AUTO_COMPACT_OVERRIDE`, by default `90%` of the
+  model's context window. Set `reviews.antigravity_compaction` in
+  `.heddle.yaml` to another whole percentage from `1%` to `100%`, such as
+  `50%`, to change it for every Antigravity review on the host.
+- Claude Code: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=auto`, the window Claude Code
+  tunes for the model. The launch removes `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
+  and `DISABLE_AUTO_COMPACT`.
+- Codex: Heddle sets nothing. Codex compacts at its own default or at the
+  limit the user's Codex configuration sets.
+
+Each gate summary records the launch's `context`: the `compaction_setting`,
+whether the lane's stream reports compaction (`observable`), each compaction
+with its stream position, trigger and context size before and after, and
+`peak_context_tokens`, the largest context any request or compaction
+reported. The gate log shows the same facts as a `ContextWindow:` line and
+one `Compaction:` line for each compaction. `codex exec --json` reports no
+compaction, so a Codex record is `observable: false` and its compaction list
+is empty whether or not Codex compacted.
+
+The record changes no outcome. A review that compacted is credited on every
+lane, Antigravity included.
 
 ## Verify the integration
 

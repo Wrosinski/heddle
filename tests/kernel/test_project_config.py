@@ -461,6 +461,49 @@ class TestReviewLaunchSetting:
         assert "'launch'" in config.diagnostics[0].message
 
 
+class TestAntigravityCompactionSetting:
+    """`reviews.antigravity_compaction` sets the share of the model's context
+    window at which an Antigravity reviewer compacts. Absent, it leaves
+    Heddle's default; a value that is not a whole percentage from 1% to 100%
+    fails loud naming the key."""
+
+    def _config(self, tmp_path: Path, body: str):
+        (tmp_path / ".heddle.yaml").write_text(body, encoding="utf-8")
+        return load_project_config(tmp_path)
+
+    def test_absent_leaves_the_default(self, tmp_path):
+        config = self._config(tmp_path, "reviews:\n  launch: sequential\n")
+        assert config.antigravity_compaction is None
+        assert config.diagnostics == ()
+
+    @pytest.mark.parametrize("value", ("1%", "50%", "100%"))
+    def test_a_whole_percentage_is_kept(self, tmp_path, value):
+        config = self._config(
+            tmp_path, f"reviews:\n  antigravity_compaction: {value}\n"
+        )
+        assert config.antigravity_compaction == value
+        assert config.review_launch == "concurrent"
+        assert config.diagnostics == ()
+
+    @pytest.mark.parametrize(
+        "value",
+        (
+            pytest.param("0%", id="zero"),
+            pytest.param("101%", id="above-100"),
+            pytest.param("50.5%", id="fraction"),
+            pytest.param("50", id="no-percent-sign"),
+            pytest.param("500000", id="token-count"),
+            pytest.param("'%'", id="no-digits"),
+            pytest.param("[50%]", id="list"),
+        ),
+    )
+    def test_an_invalid_value_fails_naming_the_key(self, tmp_path, value):
+        with pytest.raises(KernelError) as excinfo:
+            self._config(tmp_path, f"reviews:\n  antigravity_compaction: {value}\n")
+        assert excinfo.value.code == "workspace-invalid"
+        assert "reviews.antigravity_compaction" in excinfo.value.message
+
+
 class TestAntigravityAgentKey:
     """antigravity-reviewer-lane-v1 AC-4 (m2): `agents.antigravity` is a host
     agents key like `claude` and `codex`. A set value parses as a bool; an

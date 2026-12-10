@@ -27,7 +27,7 @@ Scenarios through the real boundary:
    launches of any lane (AC-8);
 4. one run per hard-failure reason of the outcome table's rows 1-7,
    standalone and in a batch, each output naming the exact reason and that
-   reason's own remedy (AC-11, AC-14, AC-15, AC-16, AC-19). The one
+   reason's own remedy (AC-11, AC-14, AC-15, AC-19). The one
    exception is ``inactivity-timeout``: only Heddle's monitor ends a run for
    inactivity, its bound is 1,200 s and the installed CLI has no override;
 5. recovery before recording after the coordinator is killed (AC-12);
@@ -135,7 +135,6 @@ HARD_FAILURES = {
     OUT_OF_SCOPE: None,
     "antigravity-unapproved-tool": None,
     "model-substituted": "model-mismatch",
-    "antigravity-context-compacted": None,
     "timeout": "print-timeout",
     "antigravity-quota": "quota",
     "antigravity-api-error": "retryable-api-error",
@@ -942,9 +941,6 @@ def test_capture_above_the_ceiling_is_refused_before_any_launch(
 def failure_stream(reason: str) -> tuple[list, bool]:
     """The synthetic stream that yields ``reason``; whether it needs chunks."""
     built = {
-        "antigravity-context-compacted": clean_stream(
-            {"$step": {"step_type": "checkpoint"}}
-        ),
         "antigravity-unapproved-tool": clean_stream(
             tool_step("search_web", {"query": "review guidance"}, "3 results")
         ),
@@ -968,7 +964,7 @@ def failure_stream(reason: str) -> tuple[list, bool]:
 def test_each_hard_failure_reaches_standalone_and_batch_output(
     installed, tmp_path, hosts, reason, route
 ):
-    """Scenario 4 (AC-11, AC-14, AC-15, AC-16, AC-19): each hard-failure
+    """Scenario 4 (AC-11, AC-14, AC-15, AC-19): each hard-failure
     reason is recorded on the run and reaches its consumer: the standalone
     error's message names the exact reason and its hint carries that
     reason's own remedy; in a batch, the failed member's reason and remedy

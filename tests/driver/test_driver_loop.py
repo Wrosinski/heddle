@@ -1507,7 +1507,6 @@ def _stub_drive_sessions(monkeypatch) -> dict[str, list]:
 AC19_DRIVE_PATHS = (
     ("antigravity-quota", "run-gate"),
     ("antigravity-api-error", "run-gates"),
-    ("antigravity-context-compacted", "run-gate"),
     ("antigravity-unapproved-tool", "run-gates"),
     ("antigravity-incomplete-coverage", "run-gate"),
     ("out-of-scope-access", "run-gates"),

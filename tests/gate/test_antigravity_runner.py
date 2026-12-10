@@ -60,7 +60,6 @@ ROLES = ("spec-review", "milestone-review", "behavior-review", "complexity-revie
 NEW_REASONS = (
     "antigravity-quota",
     "antigravity-api-error",
-    "antigravity-context-compacted",
     "antigravity-unapproved-tool",
     "antigravity-incomplete-coverage",
     "out-of-scope-access",
@@ -694,6 +693,7 @@ def install_agy(tmp_path: Path, monkeypatch, **gate_args) -> Agy:
     (root / "reviews.json").write_text(json.dumps(reviews), encoding="utf-8")
     monkeypatch.setenv("PATH", f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.delenv(MARKER, raising=False)
+    monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
     (root / "baseline-env.json").write_text(json.dumps(sorted(os.environ)))
     fast_gate_args(monkeypatch, **gate_args)
     observe_prepared(monkeypatch, root)
@@ -1306,6 +1306,95 @@ def test_ac9_ac4_ac11_clean_launch_is_exact_and_records_in_process(
         "FAIL AC-6: the decoded NDJSON content is not the frozen capture"
     )
     route_of(agy, "inline", "AC-6")
+
+
+def test_compacted_review_is_credited_and_each_compaction_recorded(
+    tmp_path, monkeypatch, agy
+):
+    """Every launch compacts at the threshold Heddle sets, whatever the host
+    environment carries. A review that compacted is credited, as on the other
+    lanes, and the gate summary records each compaction and the peak
+    context."""
+    require_runner("compaction")
+    _host, state_path = spec_host(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "50%")
+
+    def response(input_tokens: int, cached: int) -> dict:
+        usage = {"input_tokens": input_tokens, "cache_read_tokens": cached}
+        return {"$step": {"step_type": "agent_response", "usage": usage}}
+
+    agy.scenario(
+        clean_stream(
+            response(1_000, 9_000),
+            {
+                "$step": {
+                    "step_type": "checkpoint",
+                    "usage": {"input_tokens": 2_000, "cache_read_tokens": 38_000},
+                }
+            },
+            response(5_000, 0),
+        )
+    )
+    result = run_gate()
+
+    assert result.ok, f"the compacted review failed: {result.to_envelope()}"
+    assert_recorded(state_path, "compaction")
+    (launch,) = agy.launches()
+    assert launch["env"].get("AGY_CLI_AUTO_COMPACT_OVERRIDE") == (
+        hashlib.sha256(b"90%").hexdigest()
+    ), "the launch does not compact at 90% of the window"
+    summary = summary_for(state_path)
+    stream = Path(summary["artifacts"]["raw_out"]).read_text().splitlines()
+    (checkpoint,) = [
+        update["step_index"]
+        for line in stream
+        if line.startswith("{")
+        for update in (json.loads(line).get("step_update") or {},)
+        if update.get("step_type") == "checkpoint"
+    ]
+    assert summary["context"] == {
+        "compaction_setting": "AGY_CLI_AUTO_COMPACT_OVERRIDE=90%",
+        "observable": True,
+        "compactions": [
+            {
+                "position": checkpoint,
+                "trigger": None,
+                "pre_tokens": 40_000,
+                "post_tokens": 5_000,
+            }
+        ],
+        "peak_context_tokens": 40_000,
+    }
+    log = gate_log(state_path)
+    assert (
+        "ContextWindow: setting AGY_CLI_AUTO_COMPACT_OVERRIDE=90%; compactions 1; "
+        "peak context 40000 tokens"
+    ) in log
+    assert (
+        f"Compaction: position {checkpoint}; trigger unreported; "
+        "context 40000 tokens -> 5000 tokens"
+    ) in log
+
+
+def test_host_config_sets_the_compaction_threshold(tmp_path, monkeypatch, agy):
+    """A host's ``reviews.antigravity_compaction`` replaces Heddle's default
+    threshold at launch, and the gate summary records the value in effect."""
+    require_runner("compaction")
+    host, state_path = spec_host(tmp_path, monkeypatch)
+    config_path = host / ".heddle.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config["reviews"] = {"antigravity_compaction": "50%"}
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    result = run_gate()
+
+    assert result.ok, f"the review failed: {result.to_envelope()}"
+    (launch,) = agy.launches()
+    assert launch["env"].get("AGY_CLI_AUTO_COMPACT_OVERRIDE") == (
+        hashlib.sha256(b"50%").hexdigest()
+    ), "the launch does not compact at the host's 50%"
+    context = summary_for(state_path)["context"]
+    assert context["compaction_setting"] == "AGY_CLI_AUTO_COMPACT_OVERRIDE=50%"
 
 
 def test_ac4_run_gate_naming_only_the_cli_launches_and_records_neon_high(
@@ -2072,7 +2161,8 @@ def test_ac11_new_reasons_never_fall_back_or_retry():
     )
 
 
-# Rows 1, 2, 4 and 6 and their competing pairs: real streams through the audit.
+# Rows 1, 2 and 6 and the competing pairs: real streams through the audit. A
+# compaction beside another failure leaves that failure's reason in place.
 def _data_dir_read() -> dict:
     """A ``read_file`` of agy's data directory that the deny rule refused."""
     return {
@@ -2119,14 +2209,6 @@ AUDIT_ROWS = {
         "antigravity-unapproved-tool",
         False,
     ),
-    "checkpoint": (
-        clean_stream(
-            {"$step": {"step_type": "system_message"}},
-            {"$step": {"step_type": "checkpoint"}},
-        ),
-        "antigravity-context-compacted",
-        False,
-    ),
     "unread-chunk": (
         clean_stream(reads=READ_ALL_BUT_LAST),
         "antigravity-incomplete-coverage",
@@ -2142,12 +2224,12 @@ AUDIT_ROWS = {
                 error="interrupted",
             ),
         ),
-        "antigravity-context-compacted",
+        "execution-failure",
         False,
     ),
     "checkpoint-with-unread-chunks": (
         clean_stream({"$step": {"step_type": "checkpoint"}}, reads=READ_ALL_BUT_LAST),
-        "antigravity-context-compacted",
+        "antigravity-incomplete-coverage",
         True,
     ),
     "denied-data-dir-read-with-valid-object": (
@@ -2172,8 +2254,9 @@ AUDIT_ROWS = {
 
 @pytest.mark.parametrize("row", list(AUDIT_ROWS))
 def test_ac11_audit_outcome_row_standalone(tmp_path, monkeypatch, agy, row):
-    """AC-11 rows 1, 2, 4, 6 and the competing pairs, standalone (real stream
-    through the audit): compaction, compaction, out-of-scope, out-of-scope."""
+    """AC-11 rows 1, 2, 6 and the competing pairs, standalone (real stream
+    through the audit): execution failure and incomplete coverage beside a
+    compaction, then out-of-scope twice."""
     require_audit("AC-11")
     ops, reason, chunked = AUDIT_ROWS[row]
     _host, state_path = spec_host(
@@ -2189,7 +2272,7 @@ def test_ac11_audit_outcome_row_standalone(tmp_path, monkeypatch, agy, row):
 def test_ac11_audit_outcome_rows_as_batch_members(
     tmp_path, monkeypatch, agy, first, second
 ):
-    """AC-11 rows 1, 2, 4, 6 and the competing pairs as ``run-gates`` members
+    """AC-11 rows 1, 2, 6 and the competing pairs as ``run-gates`` members
     (real streams through the audit), two rows per batch over chunked input."""
     require_audit("AC-11")
     _host, state_path = peer_host(tmp_path, monkeypatch, chunked=True)

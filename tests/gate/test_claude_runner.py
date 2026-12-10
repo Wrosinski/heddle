@@ -25,7 +25,12 @@ from heddle.gate.cli import GateArgs, resolve_gate_execution
 from heddle.gate.io import GatePaths
 from heddle.gate.registry import GATES
 from heddle.gate.runners.claude import execute_claude
-from heddle.gate.types import ExecutionResult, GateInvocationOverrides
+from heddle.gate.types import (
+    CompactionEvent,
+    ContextInfo,
+    ExecutionResult,
+    GateInvocationOverrides,
+)
 from tests.driver.helpers import write_executable_script
 from tests.operational_model_helpers import FEATURE
 from tests.proof_continuity_helpers import command
@@ -43,6 +48,9 @@ OBSERVED_ENV = (
     "HEDDLE_AGENT_SESSION",
     "CLAUDECODE",
     "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    "DISABLE_AUTO_COMPACT",
 )
 
 
@@ -97,6 +105,10 @@ def test_every_claude_gate_runs_commands_under_auto_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate_name: str
 ) -> None:
     monkeypatch.setenv("CLAUDECODE", "1")
+    # Host compaction settings never reach the reviewer.
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000")
+    monkeypatch.setenv("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "50")
+    monkeypatch.setenv("DISABLE_AUTO_COMPACT", "1")
     record = tmp_path / "record.json"
     gate_type = GATES[gate_name]
     prepared = SimpleNamespace(
@@ -129,7 +141,86 @@ def test_every_claude_gate_runs_commands_under_auto_mode(
         "HEDDLE_AGENT_SESSION": "gate",
         "CLAUDECODE": None,
         "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "auto",
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": None,
+        "DISABLE_AUTO_COMPACT": None,
     }
+
+
+def test_claude_records_each_compaction_and_the_peak_context(
+    tmp_path: Path,
+) -> None:
+    """The run's context record names the threshold Heddle set, each
+    ``compact_boundary`` event and the largest context any request or
+    compaction reports; the gate log shows them. Compaction fails nothing."""
+
+    def assistant(input_tokens: int, read: int, created: int) -> dict[str, object]:
+        usage = {
+            "input_tokens": input_tokens,
+            "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": created,
+            "output_tokens": 50,
+        }
+        return {"type": "assistant", "message": {"content": [], "usage": usage}}
+
+    events: list[dict[str, object]] = [
+        {"type": "system", "subtype": "init", "model": "claude-opus-5-5"},
+        assistant(10, 90_000, 5_000),
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": {
+                "trigger": "auto",
+                "pre_tokens": 120_000,
+                "post_tokens": 6_000,
+            },
+        },
+        assistant(6_000, 0, 1_000),
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "structured_output": {},
+        },
+    ]
+    gate_type = GATES["spec-review"]
+    prepared = SimpleNamespace(
+        invocation=resolve_gate_execution(
+            gate_type, GateInvocationOverrides(cli="claude")
+        ),
+        transport=SimpleNamespace(system="constraint"),
+        output_contract=SimpleNamespace(schema_json="{}"),
+        assignment_id=None,
+    )
+    args = GateArgs(
+        gate_name="spec-review",
+        cli_bin=str(_replaying_claude(tmp_path / "claude", events)),
+        workdir=tmp_path,
+        poll_seconds=0.05,
+    )
+    paths = _paths(tmp_path)
+
+    result = execute_claude(gate_type, args, paths, "review", prepared)  # type: ignore[arg-type]
+
+    assert result.failure_reason is None
+    assert result.context == ContextInfo(
+        compaction_setting="CLAUDE_CODE_AUTO_COMPACT_WINDOW=auto",
+        observable=True,
+        compactions=(
+            CompactionEvent(
+                position=2, trigger="auto", pre_tokens=120_000, post_tokens=6_000
+            ),
+        ),
+        peak_context_tokens=120_000,
+    )
+    log = paths.log.read_text(encoding="utf-8")
+    assert (
+        "ContextWindow: setting CLAUDE_CODE_AUTO_COMPACT_WINDOW=auto; "
+        "compactions 1; peak context 120000 tokens"
+    ) in log
+    assert (
+        "Compaction: position 2; trigger auto; context 120000 tokens -> 6000 tokens"
+    ) in log
 
 
 def test_gate_timeouts_keep_commands_inside_the_inactivity_window() -> None:
