@@ -15,7 +15,7 @@ from heddle.runtime.application import execute
 from tests.operational_model_helpers import FEATURE, read, write
 from tests.readiness_helpers import current_readiness, verify
 from tests.runtime.write_path_helpers import record_passing_boundary_facts
-from tests.tiering_completion_helpers import final_host
+from tests.tiering_completion_helpers import final_host, prior_proof_host
 
 JOURNAL_ROUTE = f"plans/{FEATURE}.decision-journal.md"
 
@@ -174,7 +174,7 @@ def test_later_relevant_edit_restores_the_default_rerun(tmp_path, monkeypatch) -
 
 
 def test_rerun_supersedes_the_waiver(tmp_path, monkeypatch) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     _waive(host.state, "acceptance")
@@ -283,7 +283,7 @@ def test_completion_ledger_rejects_a_waiver_for_another_fact(
     from heddle.kernel.project_config import KernelError
     from heddle.kernel.state import parse_state_document
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     decision_id = _waive(host.state, "acceptance")
@@ -299,7 +299,7 @@ def test_completion_ledger_rejects_a_waiver_for_another_fact(
 def test_completion_requires_the_waiver_in_the_decision_journal(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     decision_id = _waive(host.state, "acceptance")
@@ -312,7 +312,7 @@ def test_completion_requires_the_waiver_in_the_decision_journal(
 def test_one_waiver_carries_from_peer_review_through_robustness(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="peer-review")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="peer-review")
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     decision_id = _waive(host.state, "acceptance")
@@ -348,7 +348,7 @@ def test_absent_waiver_keeps_historical_decision_receipt_identity() -> None:
 def test_each_lane_is_waived_separately_and_completion_names_both(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _declare_live(host.state)
     verify(host.state, "live")
     _review_fix(host.root, 8)
@@ -396,7 +396,7 @@ def test_waiver_refuses_missing_and_unstable_evidence(
 def test_ownership_expansion_is_waivable_until_ownership_changes_again(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _own(host.root, host.state, "src/extra.py")
     verify(host.state, "smoke")
     _readiness, row = _row(host.root, "acceptance", "complete")
@@ -414,7 +414,7 @@ def test_ownership_expansion_is_waivable_until_ownership_changes_again(
 def test_waiver_stands_at_the_selected_robustness_boundary(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="robustness", overlay=True)
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness", overlay=True)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     decision_id = _waive(host.state, "acceptance")
@@ -426,7 +426,7 @@ def test_waiver_stands_at_the_selected_robustness_boundary(
 def test_refusal_names_the_waiver_beside_the_default_rerun(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="peer-review")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="peer-review")
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     refused = execute(ops.PhaseExit(feature=FEATURE))
@@ -446,7 +446,7 @@ def _open_behavior_review(tmp_path, monkeypatch, run_cli):
         runs,
     )
 
-    host = final_host(
+    host = prior_proof_host(
         tmp_path,
         monkeypatch,
         stage="peer-review",
@@ -536,7 +536,7 @@ def test_ac13_waiver_stays_current_across_a_review_equivalent_change(
 ) -> None:
     from tests.change_impact_verify_helpers import reflow_review_fix
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     decision_id = _waive(host.state, "acceptance")
@@ -555,7 +555,7 @@ def test_ac13_non_equivalent_change_restores_the_rerun_naming_the_path(
 ) -> None:
     from tests.change_impact_explanation_helpers import typed_changes
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     _waive(host.state, "acceptance")
@@ -600,7 +600,7 @@ def test_ac13_resolution_tolerates_a_review_equivalent_change(
 ) -> None:
     from tests.change_impact_verify_helpers import reflow_review_fix
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
     added = _propose("acceptance")
@@ -926,7 +926,7 @@ def test_the_rerun_route_follows_the_stage_and_the_evidence(
 def test_status_and_orient_state_the_route_until_a_waiver_binds(
     tmp_path, monkeypatch, run_cli
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _review_fix(host.root, 8)
     verify(host.state, "smoke")
 
@@ -973,7 +973,7 @@ def test_an_unwaivable_lane_states_why_and_its_refusal_says_the_same(
     tmp_path, monkeypatch, run_cli, change: str
 ) -> None:
     if change in {"command-stale", "lapsed-waiver"}:
-        host = final_host(tmp_path, monkeypatch)
+        host = prior_proof_host(tmp_path, monkeypatch)
         expected = "the stored command changed since the last run"
         if change == "lapsed-waiver":
             _review_fix(host.root, 8)
@@ -1006,73 +1006,31 @@ def test_an_unwaivable_lane_states_why_and_its_refusal_says_the_same(
     )
 
 
-# Each status row of the route matrix, at implement exit and after review (the
-# post-review stages rotate), against a dry run of the waiver proposal.
+# The pure route table covers combinations. These three public decisions
+# must also agree with the route and reason presented to the caller.
 _AGREEMENT_CASES = [
     ("implement", "formatting-only", "accept-prior"),
     ("implement", "content", "rerun-only"),
-    ("implement", "source-set", "rerun-only"),
-    ("implement", "command", "rerun-only"),
-    ("implement", "failed", "rerun-only"),
-    ("implement", "missing", "rerun-only"),
-    ("implement", "unstable", "rerun-only"),
-    ("peer-review", "formatting-only", "waivable"),
-    ("robustness", "content", "waivable"),
-    ("complete", "source-set", "waivable"),
-    ("peer-review", "command", "rerun-only"),
-    ("robustness", "failed", "rerun-only"),
-    ("complete", "missing", "rerun-only"),
-    ("peer-review", "unstable", "rerun-only"),
+    ("peer-review", "content", "waivable"),
 ]
-
-
-def _lane_at(tmp_path, monkeypatch, stage: str, change: str) -> str:
-    """Bring a witness lane to ``change`` at ``stage``; return the lane."""
-    from tests.change_impact_verify_helpers import (
-        implement_exit_host,
-        reflow_review_fix,
-    )
-
-    if stage == "implement":
-        host = implement_exit_host(tmp_path, monkeypatch)
-    else:
-        host = final_host(
-            tmp_path, monkeypatch, stage=stage, overlay=stage == "robustness"
-        )
-    if change == "missing":
-        _declare_live(host.state)
-        return "live"
-    if change == "formatting-only":
-        if stage == "implement":
-            (host.root / "src/example.py").write_text("VALUE = (7)\n")
-        else:
-            _review_fix(host.root, 8)
-            verify(host.state, "acceptance")
-            reflow_review_fix(host.root, 8)
-    elif change == "content":
-        _review_fix(host.root, 8)
-    elif change == "source-set":
-        _own(host.root, host.state, "src/extra.py")
-    else:
-        value = read(host.state)
-        value["commands"]["acceptance_test"] = {
-            "command": value["commands"]["acceptance_test"] + " # changed witness",
-            "failed": "python3 -c 'raise SystemExit(1)'",
-            # The witness passes but rewrites owned content while it runs.
-            "unstable": "python3 tests/check.py && python3 -c "
-            "\"open('src/other.py', 'a').write('# touched\\n')\"",
-        }[change]
-        write(host.state, value)
-        if change != "command":
-            execute(ops.Verify(feature=FEATURE, scope="acceptance"))
-    return "acceptance"
 
 
 @pytest.mark.parametrize(("stage", "change", "route"), _AGREEMENT_CASES)
 def test_every_route_agrees_with_a_dry_run_proposal(
     tmp_path, monkeypatch, stage: str, change: str, route: str
 ) -> None:
-    scope = _lane_at(tmp_path, monkeypatch, stage, change)
+    from tests.change_impact_verify_helpers import implement_exit_host
+
+    host = (
+        implement_exit_host(tmp_path, monkeypatch)
+        if stage == "implement"
+        else prior_proof_host(tmp_path, monkeypatch, stage=stage)
+    )
+    if change == "formatting-only":
+        (host.root / "src/example.py").write_text("VALUE = (7)\n")
+    else:
+        _review_fix(host.root, 8)
+    scope = "acceptance"
     row = _status_row(scope)
     assert row.get("rerun_route", {}).get("route") == route, row
 

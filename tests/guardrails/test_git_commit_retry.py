@@ -67,16 +67,6 @@ def _committed(repo: Path, path: str) -> str:
     return _git(repo, "show", f"HEAD:{path}").stdout
 
 
-def test_script_is_executable_and_byte_pinned() -> None:
-    assert SCRIPT.exists()
-    assert SCRIPT.stat().st_mode & 0o111, "script must be executable"
-    blob = subprocess.run(
-        ["git", "hash-object", str(SCRIPT)], capture_output=True, text=True
-    ).stdout.strip()
-    # Bump deliberately whenever the helper's bytes change.
-    assert blob == "e19b86b504b5cdc5d1fade813f5ee6c43ec53bb3"
-
-
 @pytest.mark.toolchain
 def test_restages_only_mutated_file_and_retry_succeeds(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)

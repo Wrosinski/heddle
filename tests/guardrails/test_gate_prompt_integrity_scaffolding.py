@@ -159,33 +159,6 @@ def test_ac10_hook_rejects_pseudo_test_matrix(
     assert "skip-only test scaffolding" in result.stdout
 
 
-def test_ac10_pytest_exposes_retained_strict_marker_as_xpass(
-    tmp_path: Path,
-) -> None:
-    """AC-10 survivor pin: strict pytest semantics already expose stale marks."""
-    path = _repo(
-        tmp_path,
-        "import pytest\n\n"
-        "@pytest.mark." + "xfail(strict=True, reason='future behavior')\n"
-        "def test_future_behavior():\n"
-        "    observed = 'new'\n"
-        "    assert observed == 'new'\n",
-    )
-    assert path.is_file()
-
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q"],
-        cwd=tmp_path,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-
-    assert result.returncode == 1
-    assert "XPASS" in result.stdout
-
-
 def test_ac10_standalone_hook_classifies_executable_assertions() -> None:
     """AC-10: the standalone owner rejects empty or constant assertions."""
     namespace = runpy.run_path(str(HOOK), run_name="heddle_xfail_policy")

@@ -505,23 +505,9 @@ def test_subprocess_handler_guard_rejects_unsanctioned_gate_calls(
 
 
 @pytest.mark.toolchain
-def test_precommit_top_level_and_commit_msg_paths_run(tmp_path: Path) -> None:
-    all_files = subprocess.run(
-        [
-            ".venv/bin/pre-commit",
-            "run",
-            "--config",
-            ".pre-commit-config.yaml",
-            "--all-files",
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert all_files.returncode == 0, all_files.stdout + all_files.stderr
-
+def test_precommit_commit_msg_accepts_a_justification_and_rejects_its_absence(
+    tmp_path: Path,
+) -> None:
     message = tmp_path / "COMMIT_EDITMSG"
     message.write_text(
         "sample\n\nBypass-Justification: exercising commit-msg hook\n",

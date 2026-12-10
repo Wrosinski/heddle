@@ -3,6 +3,7 @@
 from tests.completion_helpers import CompletionHost
 from tests.operational_model_helpers import FEATURE, SPEC, read, write
 from tests.readiness_helpers import boundary_host, verify
+from tests.runtime.write_path_helpers import record_passing_boundary_facts
 from tests.tiering_helpers import ROLES, axes, entry, wire_policy
 
 
@@ -77,3 +78,12 @@ def final_host(
     return CompletionHost(
         root, path, path.parent / "verification" / "close-suite.calls"
     )
+
+
+def prior_proof_host(tmp_path, monkeypatch, **kwargs):
+    """Start a terminal decision case after the declared checks have passed."""
+    host = final_host(tmp_path, monkeypatch, verify_now=False, **kwargs)
+    state = read(host.state)
+    assert all(milestone["status"] == "done" for milestone in state["milestones"])
+    record_passing_boundary_facts(host.state, state)
+    return host

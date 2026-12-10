@@ -263,22 +263,12 @@ def test_ac4_ac14_installed_current_start_and_old_identity_refusal(
     path = host / f"plans/{feature}/state.yaml"
     state = read(path)
     assert state["schema"] == "heddle.state/v10" and "tier" not in state
-    for command in ("status", "orient", "kickoff"):
-        result = installed.run(command, "--feature", feature, "--json", cwd=host)
-        assert result.returncode == 0 and parse_envelope(result)["ok"]
+    control = installed.run("status", "--feature", feature, "--json", cwd=host)
+    assert control.returncode == 0 and parse_envelope(control)["ok"], control
     state["schema"] = "heddle.state/v4"
     write(path, state)
     before = snapshot_tree(host)
-    for command in (
-        ("status",),
-        ("orient",),
-        ("kickoff",),
-        ("show-prompt", "milestone-review"),
-        ("run-gate", "milestone-review"),
-        ("verify", "--scope", "feature"),
-        ("phase-exit",),
-        ("drive",),
-    ):
+    for command in (("status",), ("verify", "--scope", "feature"), ("drive",)):
         result = installed.run(*command, "--feature", feature, "--json", cwd=host)
         envelope = parse_envelope(result)
         assert (

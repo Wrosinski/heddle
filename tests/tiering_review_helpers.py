@@ -7,9 +7,7 @@ No application, gate engine, canonical decoder, recording or policy is mocked.
 import json
 from pathlib import Path
 
-import yaml
-
-from tests.operational_model_helpers import document, fresh_host
+from tests.operational_model_helpers import document, fresh_host, read
 from tests.structured_review_helpers import content, evidence
 from tests.tiering_helpers import invoke, wire_policy
 
@@ -28,15 +26,11 @@ ROLE_DIMENSIONS = {
 
 
 def runs(path):
-    return [
-        run
-        for gate in yaml.safe_load(path.read_text())["gates"]
-        for run in gate["runs"]
-    ]
+    return [run for gate in read(path)["gates"] for run in gate["runs"]]
 
 
 def dispose(path, rows, *, expect_revision=None, dry_run=False):
-    revision = yaml.safe_load(path.read_text())["revision"]
+    revision = read(path)["revision"]
     return invoke(
         "RecordReviewDisposition",
         feature=V7_FEATURE,
@@ -80,7 +74,7 @@ def open_round(
         "ReviewRoundOpen",
         feature=V7_FEATURE,
         payload=payload,
-        expect_revision=yaml.safe_load(path.read_text())["revision"],
+        expect_revision=read(path)["revision"],
     )
 
 
@@ -114,7 +108,7 @@ def amend(path, selection, *, revision):
         "FeaturePolicy",
         slug=V7_FEATURE,
         payload=wire_policy(revision=revision, overrides={"spec-review": selection}),
-        expect_revision=yaml.safe_load(path.read_text())["revision"],
+        expect_revision=read(path)["revision"],
     )
 
 

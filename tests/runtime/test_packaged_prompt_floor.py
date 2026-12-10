@@ -393,21 +393,23 @@ def test_built_wheel_renders_every_gate_prompt_outside_the_checkout(
     assert all(size > 0 for size in report["rendered"].values())
 
     host = _prepare_show_prompt_host(tmp_path)
+    # The executable smoke below checks entry point discovery. Each gate still
+    # goes through the installed CLI parser, dispatcher and JSON renderer.
+    probe = installed.python_probe(
+        "from heddle.cli import main\n"
+        "from heddle.gate.registry import GATES\n"
+        "for gate in sorted(GATES):\n"
+        "    args = ['show-prompt', gate, '--feature', 'nl-screening', '--json']\n"
+        "    code = main(args)\n"
+        "    if code: raise SystemExit(code)\n",
+        cwd=host,
+    )
+    assert probe.returncode == 0, probe.stderr
+    envelopes = [json.loads(line) for line in probe.stdout.splitlines()]
+    assert len(envelopes) == len(GATES)
     public_rendered: set[str] = set()
-    for gate_name in sorted(GATES):
-        result = installed.run(
-            "show-prompt",
-            gate_name,
-            "--feature",
-            "nl-screening",
-            "--json",
-            cwd=host,
-        )
-        assert result.returncode == 0, (
-            f"installed public show-prompt failed for {gate_name}\n"
-            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
-        envelope = json.loads(result.stdout)
+    for envelope in envelopes:
+        gate_name = envelope["data"]["gate"]
         assert envelope["ok"] is True
         prompt = envelope["data"]["prompt"]
         assert isinstance(prompt, str) and prompt.strip(), (

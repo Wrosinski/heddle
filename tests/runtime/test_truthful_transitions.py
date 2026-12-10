@@ -18,7 +18,7 @@ from heddle.runtime.state_store import commit_state
 from tests.operational_model_helpers import FEATURE, read, write
 from tests.readiness_helpers import verify
 from tests.structured_review_helpers import finding
-from tests.tiering_completion_helpers import final_host
+from tests.tiering_completion_helpers import final_host, prior_proof_host
 from tests.tiering_helpers import entry
 from tests.tiering_review_helpers import (
     current_host,
@@ -40,7 +40,7 @@ def _operation(result):
 def test_f1_a2_fresh_off_robustness_routes_to_one_guarded_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="robustness", base=base)
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness", base=base)
     before = resolve_snapshot(load_project_config(host.root), FEATURE)
 
     status = application.execute(ops.Status(feature=FEATURE))
@@ -72,7 +72,7 @@ def test_f1_a12_driver_selects_wire_complete_guarded_exit_then_handoff(
 ) -> None:
     from heddle.driver import loop
 
-    host = final_host(tmp_path, monkeypatch, stage="robustness")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness")
     config = load_project_config(host.root)
     before = resolve_snapshot(config, FEATURE)
     public = application.execute(ops.Status(feature=FEATURE))
@@ -119,7 +119,7 @@ def test_f1_a12_driver_selects_wire_complete_guarded_exit_then_handoff(
 def test_f1_a3_stale_proof_prevents_off_robustness_shortcut_and_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authorized_through: str
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="robustness")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness")
     state = read(host.state)
     state["authorized_through"] = authorized_through
     state["authorizations"][0]["through"] = authorized_through
@@ -150,7 +150,7 @@ def test_f1_a3_stale_proof_prevents_off_robustness_shortcut_and_write(
 def test_f1_a5_invalid_policy_cannot_qualify_an_empty_robustness_projection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="robustness")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness")
     malformed = read(host.state)
     malformed["feature_policy"]["entries"] = [
         row
@@ -171,7 +171,7 @@ def test_f1_a5_invalid_policy_cannot_qualify_an_empty_robustness_projection(
 def test_f1_a4_turning_robustness_off_retains_native_original_duty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="robustness", overlay=True)
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness", overlay=True)
     calls = provider_transport(
         monkeypatch,
         review_content(
@@ -211,7 +211,7 @@ def test_f1_a4_turning_robustness_off_retains_native_original_duty(
 def test_f1_a11_enabled_robustness_and_other_fresh_stages_do_not_use_shortcut(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    enabled = final_host(
+    enabled = prior_proof_host(
         tmp_path,
         monkeypatch,
         stage="robustness",
@@ -241,7 +241,7 @@ def test_f1_a11_enabled_robustness_and_other_fresh_stages_do_not_use_shortcut(
 def test_f1_a1_a7_phase_preview_separates_actual_and_projected_facts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="peer-review")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="peer-review")
     before = read(host.state)
     state_bytes = host.state.read_bytes()
 
@@ -270,7 +270,7 @@ def test_f1_a1_a7_phase_preview_separates_actual_and_projected_facts(
 def test_f1_a7_human_preview_reports_the_same_transition_facts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="peer-review")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="peer-review")
     revision = read(host.state)["revision"]
 
     code, stdout, stderr = run_cli(
@@ -299,7 +299,7 @@ def test_f1_a7_unrelated_preview_preserves_its_human_and_json_contract(
 ) -> None:
     import json
 
-    host = final_host(tmp_path, monkeypatch, stage="robustness")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness")
     before = host.state.read_bytes()
     revision = read(host.state)["revision"]
     command = [
@@ -357,7 +357,7 @@ def test_f1_a6_a7_phase_result_distinguishes_grant_only_and_noop(
 
     noop_root = tmp_path / "noop"
     noop_root.mkdir()
-    off_host = final_host(noop_root, monkeypatch, stage="robustness")
+    off_host = prior_proof_host(noop_root, monkeypatch, stage="robustness")
     before_noop = read(off_host.state)
     noop = application.execute(
         ops.PhaseExit(
@@ -431,7 +431,7 @@ def test_f1_a8_milestone_results_name_each_single_transition(
 def test_f1_a8_all_done_milestone_noop_explains_why(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="complete")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="complete")
     before = read(host.state)
 
     result = application.execute(
@@ -451,7 +451,7 @@ def test_f1_a8_all_done_milestone_noop_explains_why(
 def test_f1_a10_post_commit_read_failure_preserves_committed_outcome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="robustness")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness")
     before = read(host.state)
 
     def fail_readback(_config, _feature):
@@ -483,7 +483,7 @@ def test_f1_a10_post_commit_read_failure_preserves_committed_outcome(
 def test_f1_a10_newer_post_commit_observation_is_not_attributed_to_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch, stage="robustness")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness")
     before = read(host.state)
     real_resolve = transition_runtime.resolve_snapshot
     raced = False
@@ -522,7 +522,7 @@ def test_f1_a6_off_robustness_offers_human_exit_but_driver_cannot_self_grant(
 ) -> None:
     from heddle.driver import loop
 
-    host = final_host(tmp_path, monkeypatch, stage="robustness")
+    host = prior_proof_host(tmp_path, monkeypatch, stage="robustness")
     state = read(host.state)
     state["authorized_through"] = "robustness"
     state["authorizations"] = [

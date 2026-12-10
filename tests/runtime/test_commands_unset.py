@@ -166,9 +166,9 @@ def test_unset_preserves_history_and_only_optional_live_leaves_required_scopes(
     tmp_path, monkeypatch, key
 ):
     from tests.readiness_helpers import current_readiness, verify
-    from tests.tiering_completion_helpers import final_host
+    from tests.tiering_completion_helpers import prior_proof_host
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     assert execute(
         ops.CommandsSet("live_e2e_test", "python3 tests/check.py", feature=FEATURE)
     ).ok
@@ -207,9 +207,9 @@ def test_unset_preserves_history_and_only_optional_live_leaves_required_scopes(
 def test_unset_accepted_history_refuses_even_an_absent_key(
     tmp_path, monkeypatch, dry_run
 ):
-    from tests.tiering_completion_helpers import final_host
+    from tests.tiering_completion_helpers import prior_proof_host
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     accepted = host.complete()
     assert accepted.ok and accepted.data["accepted"], accepted.to_envelope()
     before = host.state.read_bytes()

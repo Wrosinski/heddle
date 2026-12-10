@@ -13,6 +13,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.runtime.validation_helpers import clean_current_host
+
 pytestmark = [
     pytest.mark.e2e,
 ]
@@ -70,16 +72,6 @@ def _clone_workspace(host: Path, slug: str, *, schema: str) -> None:
     state["feature"] = slug
     state["schema"] = schema
     _write_yaml(state_path, state)
-
-
-def _materialize_owned_files(host: Path) -> None:
-    state_path = _state_path(host)
-    state = _read_yaml(state_path)
-    for milestone in state["milestones"]:
-        for owned in milestone.get("owns", []):
-            target = host / owned
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(f"{owned}\n", encoding="utf-8")
 
 
 def _seed_guardrail_inputs(host: Path) -> None:
@@ -181,7 +173,7 @@ def _seed_single_pattern_violation(host: Path) -> None:
 
 def test_local_migrate_and_validate_no_mocks(tmp_path: Path) -> None:
     """AC-1..AC-13 live-local coverage over real CLI process boundaries."""
-    host = shutil.copytree(TINY, tmp_path / "m5-live")
+    host = clean_current_host(tmp_path, TINY, "m5-live")
     state_path = _state_path(host)
     before = _read_yaml(state_path)
     before_bytes = state_path.read_bytes()
@@ -201,7 +193,6 @@ def test_local_migrate_and_validate_no_mocks(tmp_path: Path) -> None:
         )
     assert _read_yaml(state_path) == before
 
-    _materialize_owned_files(host)
     code, envelope, _stderr = _run_heddle(host, "validate")
     assert code == 0 and envelope["ok"] is True and envelope["diagnostics"] == [], (
         f"FAIL live M5 AC-6: clean validate failed: exit={code}, envelope={envelope!r}"
@@ -246,8 +237,7 @@ def test_local_migrate_and_validate_no_mocks(tmp_path: Path) -> None:
             f"FAIL live M5 AC-10/11/12: missing guardrail token {token!r}"
         )
 
-    validate_global_host = shutil.copytree(TINY, tmp_path / "m5-global-validate")
-    _materialize_owned_files(validate_global_host)
+    validate_global_host = clean_current_host(tmp_path, TINY, "m5-global-validate")
     _clone_workspace(validate_global_host, "future-lab", schema="heddle.state/v2")
     _clone_workspace(validate_global_host, "drift-lab", schema="heddle.state/v1")
     _seed_single_pattern_violation(validate_global_host)

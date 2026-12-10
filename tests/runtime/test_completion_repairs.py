@@ -15,7 +15,7 @@ from tests.completion_helpers import CompletionHost
 from tests.content_identity_helpers import git
 from tests.operational_model_helpers import FEATURE, read, write
 from tests.readiness_helpers import verify
-from tests.tiering_completion_helpers import final_host
+from tests.tiering_completion_helpers import final_host, prior_proof_host
 from tests.tiering_helpers import snapshot
 
 
@@ -130,7 +130,7 @@ def _remove_close_suite(host) -> None:
 def test_f3_a1_preview_and_apply_report_every_independent_repair_without_effects(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _retro(host).write_text("# Retrospective without required sections\n")
     _seed_policy_decision(host)
     _journal(host).write_text("# Decision Journal\n")
@@ -217,7 +217,7 @@ def test_local_history_ignored_journal_and_retrospective_remain_authoritative(
     tmp_path, monkeypatch
 ) -> None:
     """Survivor pin for AC-7: close reads exact ignored local documents."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     journal = _journal(host)
     retrospective = _retro(host)
     relative = [
@@ -252,7 +252,7 @@ def test_local_history_completion_uses_exact_workflow_control_exclusions(
     """AC-4 red: public completion excludes only this feature's control paths."""
     from heddle.runtime import completion
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     observed = {}
     original = completion.reconcile_current_source
 
@@ -310,7 +310,7 @@ def test_completion_accepts_unbound_review_record_in_reviews_and_archives_it(
     tmp_path, monkeypatch
 ) -> None:
     """AC-6 survivor pin: the legal review directory stays outside ownership."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     record = host.state.parent / "reviews/lead-assessment.md"
     record.parent.mkdir(exist_ok=True)
     record.write_text("# Lead assessment\n")
@@ -329,7 +329,7 @@ def test_completion_mixed_unresolved_paths_keep_all_required_repairs(
     tmp_path, monkeypatch
 ) -> None:
     """AC-6 red: review guidance augments rather than replaces mixed repairs."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     (host.state.parent / "lead-assessment.md").write_text("# Review record\n")
     (host.state.parent / "product.py").write_text("VALUE = 9\n")
     foreign = host.root / "foreign-feature-note.md"
@@ -348,7 +348,7 @@ def test_completion_mixed_unresolved_paths_keep_all_required_repairs(
 def test_f3_a2_public_json_and_human_reports_expose_the_same_ordered_repairs(
     tmp_path, monkeypatch, run_cli
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _retro(host).write_text("")
     _journal(host).write_bytes(b"\xff\xfe")
     _remove_frontmatter_fence(host)
@@ -391,7 +391,7 @@ def test_f3_a2_public_json_and_human_reports_expose_the_same_ordered_repairs(
 def test_f3_a3_reports_one_truthful_cause_per_dependent_input(
     tmp_path, monkeypatch, artifact, condition, expected
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     path = {
         "retrospective": _retro(host),
         "decision-journal": _journal(host),
@@ -414,7 +414,7 @@ def test_f3_a3_reports_one_truthful_cause_per_dependent_input(
 def test_f3_a3_blank_journal_without_required_facts_remains_valid(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _journal(host).write_text("")
 
     result = host.complete(dry_run=True)
@@ -466,7 +466,7 @@ def test_f3_a4_integrity_and_authority_refusals_keep_preflight_precedence(
 def test_f3_a5_missing_suite_uses_the_effective_grant_and_names_real_config_repair(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _retro(host).write_text("")
     _remove_close_suite(host)
     value = read(host.state)
@@ -489,7 +489,7 @@ def test_f3_a5_missing_suite_uses_the_effective_grant_and_names_real_config_repa
 def test_f3_a5_user_grant_preserves_the_missing_suite_exemption(
     tmp_path, monkeypatch
 ) -> None:
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _remove_close_suite(host)
 
     result = host.complete(dry_run=True)

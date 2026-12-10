@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tarfile
@@ -249,7 +250,8 @@ def native_pending_host(installed, tmp_path, *, reviewed=False, flow="hitl"):
         "    assert runpy.run_path('src/example.py')['VALUE'] == 7\n"
         "if __name__ == '__main__':\n"
         "    test_declared_value()\n"
-        f"    with Path({str(journey.calls)!r}).open('a') as stream:\n"
+        "    log = Path(__file__).resolve().parents[2] / 'local-commands.log'\n"
+        "    with log.open('a') as stream:\n"
         "        stream.write(sys.argv[1] + '\\n')\n"
     )
     write_declared_documents(journey)
@@ -664,46 +666,8 @@ sys.exit(main([
     assert len(orphans) == 1
     orphan_bytes = orphans[0].read_bytes()
 
-    spec = journey.root / SPEC
-    original_spec = spec.read_bytes()
-    spec.write_bytes(original_spec + b"\nChanged reviewed source.\n")
-    source_refusal = journey.run(
-        "run-gate",
-        "review-test-scaffolding",
-        "--cli",
-        "claude",
-        "--model",
-        FABLE["model"],
-        "--reasoning-effort",
-        "high",
-        expected=(3, 4),
-    )
-    assert "exact prepared replay" in repr(source_refusal).lower()
-    assert journey.count(journey.providers) == provider_calls_before + 1
-    spec.write_bytes(original_spec)
-
-    journey.run(
-        "commands",
-        "set",
-        "test_command",
-        "--command",
-        "python3 tests/check.py changed-manifest",
-    )
-    manifest_refusal = journey.run(
-        "run-gate",
-        "review-test-scaffolding",
-        "--cli",
-        "claude",
-        "--model",
-        FABLE["model"],
-        "--reasoning-effort",
-        "high",
-        expected=(3, 4),
-    )
-    assert "exact prepared replay" in repr(manifest_refusal).lower()
-    assert journey.count(journey.providers) == provider_calls_before + 1
-    journey.run("commands", "set", "test_command", "--command", original_command)
-
+    # Unchanged inputs reuse the original publication. Identity drift and other
+    # binding changes have separate AC-22 recovery witnesses.
     recovered = journey.run(
         "run-gate",
         "review-test-scaffolding",
@@ -766,6 +730,30 @@ sys.exit(main(["feature", "complete", "--feature", {FEATURE!r}, "--json"]))
     return result
 
 
+@pytest.fixture(scope="module")
+def pending_checkpoint(installed, tmp_path_factory):
+    """Native unreviewed admission and verification, before any completion attempt."""
+    return native_pending_host(installed, tmp_path_factory.mktemp("pending-checkpoint"))
+
+
+def copy_pending_checkpoint(checkpoint, tmp_path):
+    root = shutil.copytree(
+        checkpoint.root, tmp_path / checkpoint.root.name, symlinks=True
+    )
+    calls = tmp_path / checkpoint.calls.name
+    shutil.copy2(checkpoint.calls, calls)
+    assert git_authority(root) == git_authority(checkpoint.root)
+    return Journey(
+        checkpoint.installed,
+        root,
+        root / checkpoint.nested.relative_to(checkpoint.root),
+        calls,
+        tmp_path / checkpoint.providers.name,
+        dict(checkpoint.env),
+        [],
+    )
+
+
 @pytest.mark.parametrize(
     "cut",
     [
@@ -780,11 +768,14 @@ sys.exit(main(["feature", "complete", "--feature", {FEATURE!r}, "--json"]))
 @pytest.mark.toolchain
 @pytest.mark.e2e
 def test_ac13_installed_interruption_retry_preserves_acceptance(
-    installed, tmp_path, cut
+    installed, tmp_path, cut, request
 ):
-    journey = native_pending_host(
-        installed, tmp_path, reviewed=cut == "partial-cleanup"
-    )
+    if cut == "partial-cleanup":
+        journey = native_pending_host(installed, tmp_path, reviewed=True)
+    else:
+        journey = copy_pending_checkpoint(
+            request.getfixturevalue("pending_checkpoint"), tmp_path
+        )
     git_before_fault = git_authority(journey.root)
     journey.run("feature", "complete", "--dry-run")
     unknown = None
@@ -834,8 +825,10 @@ def test_ac13_installed_interruption_retry_preserves_acceptance(
 
 @pytest.mark.toolchain
 @pytest.mark.e2e
-def test_ac13_installed_accepted_spec_conflict_is_repairable(installed, tmp_path):
-    journey = native_pending_host(installed, tmp_path)
+def test_ac13_installed_accepted_spec_conflict_is_repairable(
+    pending_checkpoint, tmp_path
+):
+    journey = copy_pending_checkpoint(pending_checkpoint, tmp_path)
     journey.run("feature", "complete", "--dry-run")
     original = (journey.root / SPEC).read_bytes()
     result = interrupt(journey, "postaccept")

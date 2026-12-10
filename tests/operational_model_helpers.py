@@ -241,12 +241,18 @@ def document(**kw):
 
 
 def read(path):
-    return yaml.safe_load(path.read_text())
+    return yaml.load(
+        path.read_text(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    )
 
 
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(value, sort_keys=False))
+    path.write_text(
+        yaml.dump(
+            value, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper), sort_keys=False
+        )
+    )
 
 
 def fresh_host(tmp_path, *, state=None, name="host", seed=True):

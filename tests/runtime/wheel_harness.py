@@ -115,12 +115,11 @@ def build_candidate_wheel(dist_dir: Path) -> Path:
 
 def install_candidate_wheel(
     root: Path, *, wheel: Path, pip_python: Path
-) -> InstalledWheel:
-    """Install the session's immutable wheel into this consumer's own environment."""
+) -> tuple[Path, Path]:
+    """Install the candidate and its audit hook once per test worker."""
     environment = root / "venv"
     venv.EnvBuilder(with_pip=False, clear=True).create(environment)
     python = environment / "bin" / "python"
-    command = environment / "bin" / "heddle"
     site_query = run(
         [
             str(python),
@@ -157,11 +156,18 @@ def install_candidate_wheel(
         f"stdout:\n{install.stdout}\nstderr:\n{install.stderr}"
     )
 
+    _install_forbidden_source_audit_hook(site_packages)
+    return environment, site_packages
+
+
+def wheel_context(
+    root: Path, *, wheel: Path, environment: Path, site_packages: Path
+) -> InstalledWheel:
+    """Give this consumer private host configuration and audit logs."""
     forbidden_log = root / "forbidden-checkout-reads.log"
     network_log = root / "forbidden-network-events.log"
-    _install_forbidden_source_audit_hook(site_packages)
     home = root / "wheel-home"
-    home.mkdir(exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
     clean_env = os.environ.copy()
     for key in (
         "PYTHONPATH",
@@ -185,6 +191,7 @@ def install_candidate_wheel(
         {
             "HOME": str(home),
             "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
             "PATH": f"{environment / 'bin'}:/usr/bin:/bin",
             "HEDDLE_FORBIDDEN_SOURCE_ROOT": str(REPO_ROOT.resolve()),
             "HEDDLE_FORBIDDEN_SOURCE_LOG": str(forbidden_log),
@@ -195,8 +202,8 @@ def install_candidate_wheel(
         root=root,
         wheel=wheel,
         environment=environment,
-        python=python,
-        command=command,
+        python=environment / "bin" / "python",
+        command=environment / "bin" / "heddle",
         site_packages=site_packages,
         env=clean_env,
         forbidden_log=forbidden_log,

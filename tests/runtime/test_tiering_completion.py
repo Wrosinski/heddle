@@ -15,7 +15,7 @@ from heddle.contracts import operations as ops
 from heddle.runtime.application import execute
 from tests.operational_model_helpers import FEATURE, read, write
 from tests.readiness_helpers import current_readiness, verify
-from tests.tiering_completion_helpers import final_host
+from tests.tiering_completion_helpers import final_host, prior_proof_host
 from tests.tiering_helpers import ROLES, entry, invoke, snapshot, wire_policy
 
 
@@ -73,7 +73,7 @@ def test_terminal_orient_keeps_session_history_out_of_current_guidance(
     tmp_path, monkeypatch
 ) -> None:
     """AC-1 red: accepted history stays visible without becoming current advice."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     historical = "continue the historical implementation"
     _add_session_and_refresh(host, historical)
     completed = host.complete()
@@ -90,7 +90,7 @@ def test_terminal_orient_preserves_pending_effect_repair_actions(
     tmp_path, monkeypatch, run_cli
 ) -> None:
     """AC-2 red: suppress stale prose while retaining typed repair routing."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     _add_session_and_refresh(host)
     original_replace = os.replace
 
@@ -149,7 +149,7 @@ def test_complete_stage_without_acceptance_keeps_existing_orientation_contract(
     tmp_path, monkeypatch
 ) -> None:
     """AC-1 survivor pin: display stage alone is not terminal authority."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     historical = "finish the still-current completion work"
     _add_session_and_refresh(host, historical)
 
@@ -165,7 +165,7 @@ def test_terminal_orient_without_sessions_has_no_current_handoff(
     tmp_path, monkeypatch
 ) -> None:
     """AC-1 survivor pin: an accepted sessionless feature remains readable."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     assert host.complete().ok
 
     orient = execute(ops.Orient(feature=FEATURE))
@@ -179,7 +179,7 @@ def test_completion_reports_retained_and_unknown_files_in_distinct_classes(
     tmp_path, monkeypatch
 ) -> None:
     """AC-3/AC-5 red: selected evidence and operator files never share a class."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     accepted = host.complete()
     assert accepted.ok, accepted.to_envelope()
     host.commit_retention()
@@ -206,7 +206,7 @@ def test_completion_preview_reports_pending_retention_without_writes(
     tmp_path, monkeypatch
 ) -> None:
     """AC-3/AC-4 red: preview exposes validated local identity without binding."""
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     before = snapshot(host.root)
 
     preview = host.complete(dry_run=True)

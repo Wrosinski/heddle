@@ -92,9 +92,9 @@ def test_kickoff_appends_the_rules_to_an_accepted_features_briefing(
     from heddle.contracts import operations as ops
     from heddle.runtime.application import execute
     from tests.operational_model_helpers import FEATURE
-    from tests.tiering_completion_helpers import final_host
+    from tests.tiering_completion_helpers import prior_proof_host
 
-    host = final_host(tmp_path, monkeypatch)
+    host = prior_proof_host(tmp_path, monkeypatch)
     completed = host.complete()
     assert completed.ok, completed.to_envelope()
     _git(host.root, "rm", "-q", "--cached", ".heddle.yaml")

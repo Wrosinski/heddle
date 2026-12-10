@@ -273,10 +273,6 @@ def _heading_before(text: str, needle: str) -> str:
     return headings[-1]
 
 
-def _runtime_within_bound(elapsed_s: float) -> bool:
-    return elapsed_s < 10.0
-
-
 def _pass_spec_review_event() -> str:
     from tests.structured_review_helpers import complete_fixture_coverage
     from tests.tiering_review_helpers import review_content
@@ -1394,11 +1390,7 @@ def test_ac12_red_lane_is_fast_scrubbed_offline_and_checkout_independent(
         for value in origins.values()
     )
     assert all(not Path(value).is_relative_to(REPO_ROOT) for value in origins.values())
-    assert _runtime_within_bound(elapsed), (
-        f"FAIL AC-12: installed command interval was {elapsed:.3f}s"
-    )
-    assert _runtime_within_bound(9.999_999)
-    assert not _runtime_within_bound(10.0)
+    assert elapsed < 10.0, f"FAIL AC-12: installed command interval was {elapsed:.3f}s"
     assert not installed_wheel.forbidden_log.exists() or (
         installed_wheel.forbidden_log.read_text(encoding="utf-8") == ""
     )
@@ -1702,68 +1694,42 @@ RUNNER_CASES = (
 
 
 @pytest.mark.toolchain
-def test_ac15_red_installed_doctor_reports_exact_runner_presence_matrix(
+def test_installed_doctor_reports_present_and_absent_runners(
     installed_wheel: InstalledWheel,
     tmp_path: Path,
 ) -> None:
-    """AC-15 red: the installed doctor publishes the exact runner rows,
-    each probed by its binary (antigravity-reviewer-lane-v1 AC-4: `agy`)."""
-    from heddle.contracts.schemas import AGENTS_KEYS
-
-    cases = RUNNER_CASES
-    assert tuple(AGENTS_KEYS) == ("claude", "codex", "antigravity")
-    for case_index, (agents_yaml, enabled) in enumerate(cases):
-        host, nested = make_git_host(tmp_path, f"ac15-installed-{case_index}")
-        _write_manual_initialized_host(host)
-        (host / ".heddle.yaml").write_text(
-            "layout:\n  plans: journey-plans\n" + agents_yaml,
-            encoding="utf-8",
-        )
-        for present in (False, True):
-            shim_bin = tmp_path / f"ac15-installed-{case_index}-{present}"
-            shim_bin.mkdir()
-            expected_paths: dict[str, str] = {}
-            if present:
-                for agent in enabled:
-                    executable = write_executable(
-                        shim_bin / RUNNER_BINARIES[agent],
-                        "#!/bin/sh\nexit 99\n",
-                    )
-                    expected_paths[agent] = str(executable.resolve())
-            env = dict(installed_wheel.env)
-            env["PATH"] = f"{shim_bin}:{env['PATH']}"
-
-            code, envelope, result = _run_json(
-                installed_wheel,
-                nested,
-                "doctor",
-                "--json",
-                env=env,
-            )
-            assert code == 0 and envelope["ok"] is True, (
-                f"FAIL AC-15: installed doctor exited {code}: "
-                f"{envelope!r}\n{result.stderr}"
-            )
-            rows = [
-                row
-                for row in envelope["diagnostics"]
-                if row["code"].startswith("runner-")
-            ]
-            assert rows == [
-                {
-                    "severity": "info",
-                    "code": f"runner-{agent}",
-                    "message": (
-                        f"{RUNNER_BINARIES[agent]} executable found at "
-                        f"{expected_paths[agent]}"
-                        if present
-                        else f"{RUNNER_BINARIES[agent]} executable not found on PATH"
-                    ),
-                    "source": "present" if present else "absent",
-                }
-                for agent in enabled
-            ]
-            assert envelope["data"]["healthy"] is True
+    """Exercise installed discovery with both a present and an absent executable."""
+    host, nested = make_git_host(tmp_path, "doctor")
+    _write_manual_initialized_host(host)
+    (host / ".heddle.yaml").write_text(
+        "layout:\n  plans: journey-plans\n"
+        "agents:\n  antigravity: true\n  codex: true\n",
+        encoding="utf-8",
+    )
+    shim_bin = tmp_path / "runners"
+    shim_bin.mkdir()
+    agy = write_executable(shim_bin / "agy", "#!/bin/sh\nexit 99\n")
+    env = {**installed_wheel.env, "PATH": str(shim_bin)}
+    code, envelope, result = _run_json(
+        installed_wheel, nested, "doctor", "--json", env=env
+    )
+    assert code == 0 and envelope["ok"], (envelope, result.stderr)
+    assert envelope["data"]["healthy"]
+    rows = [row for row in envelope["diagnostics"] if row["code"].startswith("runner-")]
+    assert rows == [
+        {
+            "code": "runner-codex",
+            "severity": "info",
+            "source": "absent",
+            "message": "codex executable not found on PATH",
+        },
+        {
+            "code": "runner-antigravity",
+            "severity": "info",
+            "source": "present",
+            "message": f"agy executable found at {agy.resolve()}",
+        },
+    ]
 
 
 def test_ac15_red_runner_builder_uses_which_only_in_schema_order(

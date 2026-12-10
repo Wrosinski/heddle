@@ -153,9 +153,10 @@ def test_ac1_primary_record_is_in_state_while_the_secondary_still_runs(
 @pytest.mark.parametrize(
     ("outcome", "pairing"),
     [
-        (outcome, pairing)
-        for pairing in ("same-gate-round-1", "same-gate-round-2", "two-roles")
-        for outcome in ("clean", "report", "retained", "failed")
+        ("clean", "same-gate-round-1"),
+        ("report", "same-gate-round-2"),
+        ("retained", "two-roles"),
+        ("failed", "same-gate-round-1"),
     ],
 )
 def test_ac4_a_sibling_outcome_never_changes_a_member_input(

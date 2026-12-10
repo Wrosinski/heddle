@@ -104,9 +104,9 @@ def test_ac12_completion_preview_retains_execution_and_reporting_contracts(
     tmp_path, monkeypatch
 ) -> None:
     """AC-12 red: new visibility coexists with the existing dry-run contract."""
-    from tests.tiering_completion_helpers import final_host
+    from tests.tiering_completion_helpers import prior_proof_host
 
-    completed = final_host(tmp_path, monkeypatch)
+    completed = prior_proof_host(tmp_path, monkeypatch)
     config = yaml.safe_load((completed.root / ".heddle.yaml").read_text())
     command = config["autopilot"]["test_command"]
     before = snapshot(completed.root)
@@ -124,30 +124,9 @@ def test_ac12_completion_preview_retains_execution_and_reporting_contracts(
     assert snapshot(completed.root) == before
 
 
-def test_ac12_survivor_completion_dry_run_reports_but_does_not_execute_suite(
-    tmp_path, monkeypatch
-) -> None:
-    """AC-12 survivor: completion preview never launches the host command."""
-    host, _state_path = current_host(tmp_path, monkeypatch, stage="complete")
-    sentinel = host / "close-suite-ran"
-    command = (
-        f"python -c \"from pathlib import Path; Path('{sentinel}').write_text('ran')\""
-    )
-    _configure_close_suite(host, command)
-    result = application.execute(ops.FeatureComplete(feature=V7_FEATURE, dry_run=True))
-    # The fixture may have earlier completion blockers; preview still cannot run it.
-    assert not sentinel.exists()
-    if result.ok:
-        assert result.data["dry_run"] is True
-        assert result.data["close_suite_command"] == command
-
-
 @pytest.mark.parametrize("configured", [False, True])
-@pytest.mark.parametrize(
-    "surface", ["preview", "write", "retry", "status", "kickoff", "portfolio"]
-)
 def test_proof_continuity_close_suite_projection_uses_execution_authority(
-    tmp_path, monkeypatch, configured, surface
+    tmp_path, monkeypatch, configured
 ):
     """AC-9: prospective null vs recorded fact; no rerun on retry/read/config drift."""
     from tests.operational_model_helpers import read, write
@@ -167,50 +146,46 @@ def test_proof_continuity_close_suite_projection_uses_execution_authority(
     state["milestones"][0]["owns"].append(".heddle.yaml")
     write(host.state, state)
     verify(host.state, "m1", "m2", "acceptance", "smoke")
-    if surface == "preview":
-        before = snapshot(host.root)
-        result = host.complete(dry_run=True)
-        assert result.ok, result.to_envelope()
-        expected_fact = None
-        assert snapshot(host.root) == before
-        assert host.suite_calls() == []
-    else:
-        accepted = host.complete()
-        assert accepted.ok and accepted.data["accepted"], accepted.to_envelope()
-        expected_fact = read(host.state)["completion"]["close_suite"]
-        if surface == "write":
-            result = accepted
-        else:
-            # A changed current configuration must not replace accepted execution.
-            _configure_close_suite(host.root, "python3 -c 'raise SystemExit(99)'")
-            before = snapshot(host.root)
-            if surface == "retry":
-                result = host.complete()
-            elif surface == "portfolio":
-                from dataclasses import replace
 
-                result = application.execute(ops.Status(all_features=True))
-                assert snapshot(host.root) == before
-                assert result.ok, result.to_envelope()
-                result = replace(
-                    result,
-                    data=next(
-                        row
-                        for row in result.data["features"]
-                        if row["feature"] == V7_FEATURE
-                    ),
-                )
-            else:
-                operation = ops.Status if surface == "status" else ops.Kickoff
-                result = application.execute(operation(feature=V7_FEATURE))
-                assert snapshot(host.root) == before
-            assert result.ok, result.to_envelope()
-        assert host.suite_calls() == (["close"] if configured else [])
-    assert result.data["close_suite_command"] == command
-    assert result.data["close_suite"] == expected_fact
-    assert result.data["close_obligation"] == {
-        "configured": configured,
-        "command": command,
-        "source": ".heddle.yaml:autopilot.test_command",
-        "runs_at": "feature complete",
-    }
+    def assert_projection(data, fact):
+        assert data["close_suite_command"] == command
+        assert data["close_suite"] == fact
+        assert data["close_obligation"] == {
+            "configured": configured,
+            "command": command,
+            "source": ".heddle.yaml:autopilot.test_command",
+            "runs_at": "feature complete",
+        }
+
+    before = snapshot(host.root)
+    preview = host.complete(dry_run=True)
+    assert preview.ok, preview.to_envelope()
+    assert_projection(preview.data, None)
+    assert snapshot(host.root) == before and host.suite_calls() == []
+
+    accepted = host.complete()
+    assert accepted.ok and accepted.data["accepted"], accepted.to_envelope()
+    fact = read(host.state)["completion"]["close_suite"]
+    calls = ["close"] if configured else []
+    assert_projection(accepted.data, fact)
+    assert host.suite_calls() == calls
+
+    _configure_close_suite(host.root, "python3 -c 'raise SystemExit(99)'")
+    before = snapshot(host.root)
+    for operation in (
+        ops.Status(feature=V7_FEATURE),
+        ops.Kickoff(feature=V7_FEATURE),
+        ops.Status(all_features=True),
+    ):
+        result = application.execute(operation)
+        assert result.ok, result.to_envelope()
+        data = result.data
+        if isinstance(operation, ops.Status) and operation.all_features:
+            data = next(row for row in data["features"] if row["feature"] == V7_FEATURE)
+        assert_projection(data, fact)
+        assert snapshot(host.root) == before and host.suite_calls() == calls
+
+    retry = host.complete()
+    assert retry.ok, retry.to_envelope()
+    assert_projection(retry.data, fact)
+    assert host.suite_calls() == calls

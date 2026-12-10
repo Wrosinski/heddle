@@ -338,32 +338,25 @@ def test_completion_feedback_contract_installed(
     provider_calls = journey.count(journey.providers)
     close_suite_calls = journey.count(journey.calls)
 
-    for command in ("status", "orient", "kickoff"):
-        observed = journey.run(command)
-        assert observed["data"]["retained_evidence"] == report
+    # Component cases exercise the three read surfaces. Here the installed
+    # orient command also distinguishes the archived handoff from current work.
     orient = journey.run("orient")
+    assert orient["data"]["retained_evidence"] == report
     assert orient["data"]["next_steps"] is None
     assert orient["data"]["latest_session"]["next_steps"] == "stale historical handoff"
 
-    for command in (
-        ("feature", "complete"),
-        ("status",),
-        ("orient",),
-        ("kickoff",),
-    ):
-        human = installed.run(
-            *command, "--feature", FEATURE, cwd=journey.nested, env=journey.env
-        )
-        journey.record(human, cwd=journey.nested)
-        assert human.returncode in (0, 4), human.stdout + human.stderr
-        rendered = human.stdout + human.stderr
-        assert "stale historical handoff" not in rendered
-        assert f"retained local evidence: {capture['path']}" in rendered
-        assert f"roles: {', '.join(capture['roles'])}" in rendered
-        assert (
-            f"verified archive member: {report['archive']}::{capture['path']}"
-            in rendered
-        )
+    human = installed.run(
+        "orient", "--feature", FEATURE, cwd=journey.nested, env=journey.env
+    )
+    journey.record(human, cwd=journey.nested)
+    rendered = human.stdout + human.stderr
+    assert human.returncode == 0, rendered
+    assert "stale historical handoff" not in rendered
+    assert f"retained local evidence: {capture['path']}" in rendered
+    assert f"roles: {', '.join(capture['roles'])}" in rendered
+    assert (
+        f"verified archive member: {report['archive']}::{capture['path']}" in rendered
+    )
 
     assert snapshot_tree(journey.root) == tree_after_completion
     assert journey.state.read_bytes() == state_after_completion
@@ -378,29 +371,23 @@ def test_completion_feedback_contract_installed(
     damaged_state = journey.state.read_bytes()
     damaged_provider_calls = journey.count(journey.providers)
     damaged_close_calls = journey.count(journey.calls)
-    for command in ("status", "orient", "kickoff"):
-        pending = journey.run(command, expected=(0, 4))
-        if command == "orient":
-            assert pending["data"]["next_steps"] is None
-            assert (
-                pending["data"]["latest_session"]["next_steps"]
-                == "stale historical handoff"
-            )
-        assert pending["data"]["retained_evidence"]["status"] == "conflict"
-        assert any(
-            action["reason"] == "retry pending effects of accepted completion"
-            for action in pending["next_actions"]
-        )
-    for command in ("status", "orient", "kickoff"):
-        human = installed.run(
-            command, "--feature", FEATURE, cwd=journey.nested, env=journey.env
-        )
-        journey.record(human, cwd=journey.nested)
-        rendered = human.stdout + human.stderr
-        assert human.returncode == 0, rendered
-        assert "stale historical handoff" not in rendered
-        assert "retry pending effects" in rendered
-        assert "retained evidence conflict" in rendered.lower()
+    pending = journey.run("orient", expected=(0, 4))
+    assert pending["data"]["next_steps"] is None
+    assert pending["data"]["latest_session"]["next_steps"] == "stale historical handoff"
+    assert pending["data"]["retained_evidence"]["status"] == "conflict"
+    assert any(
+        action["reason"] == "retry pending effects of accepted completion"
+        for action in pending["next_actions"]
+    )
+    human = installed.run(
+        "orient", "--feature", FEATURE, cwd=journey.nested, env=journey.env
+    )
+    journey.record(human, cwd=journey.nested)
+    rendered = human.stdout + human.stderr
+    assert human.returncode == 0, rendered
+    assert "stale historical handoff" not in rendered
+    assert "retry pending effects" in rendered
+    assert "retained evidence conflict" in rendered.lower()
     assert snapshot_tree(journey.root) == damaged_tree
     assert journey.state.read_bytes() == damaged_state
     assert journey.count(journey.providers) == damaged_provider_calls

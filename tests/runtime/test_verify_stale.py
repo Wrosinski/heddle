@@ -510,11 +510,31 @@ def test_stale_rows_report_each_run_and_name_a_stopping_limit(
     tmp_path, monkeypatch, run_cli
 ) -> None:
     host = _stale_host(tmp_path, monkeypatch)
-    # m1's and acceptance's checks execute this source, which now outlasts the
-    # hard limit; m2's does not.
-    (host.root / "src/example.py").write_text(
-        "import time\ntime.sleep(30)\nVALUE = 7\n"
-    )
+    from heddle.io import process
+
+    state = read(host.state)
+    timeouts = {
+        state["milestones"][0]["verification"]["command"],
+        state["commands"]["acceptance_test"],
+    }
+    real_monitor = process.run_monitored
+
+    def monitor(argv, capture_path, config):
+        if argv[-1] not in timeouts:
+            return real_monitor(argv, capture_path, config)
+        capture_path.write_bytes(b"")
+        return process.MonitorResult(
+            124,
+            process.Termination.TIMEOUT,
+            False,
+            0,
+            "",
+            [],
+            launch_time=0.0,
+            termination_time=config.hard_timeout_s,
+        )
+
+    monkeypatch.setattr(process, "run_monitored", monitor)
     monkeypatch.setenv("HEDDLE_VERIFY_HARD_TIMEOUT_SECONDS", "2")
 
     code, envelope = run_stale(run_cli)

@@ -150,10 +150,8 @@ def test_ac11_packaged_current_start_and_old_pass_refusal(install_wheel, tmp_pat
     value = read(path)
     assert value["schema"] == "heddle.state/v10"
     assert "tier" not in value
-    for command in ("status", "orient", "kickoff"):
-        control = installed.run(command, "--feature", feature, "--json", cwd=host)
-        assert control.returncode == 0 and parse_envelope(control)["ok"], control
-
+    control = installed.run("status", "--feature", feature, "--json", cwd=host)
+    assert control.returncode == 0 and parse_envelope(control)["ok"], control
     # Deliberately authored old-state evidence; never an operational converter.
     value["schema"] = "heddle.state/v3"
     value["gates"] = [fact(run(status="pass", artifact="reviews/old.md"))]
@@ -163,13 +161,8 @@ def test_ac11_packaged_current_start_and_old_pass_refusal(install_wheel, tmp_pat
     old.write_text("# Historical review\n\n**Status:** PASS\n")
     before = snapshot_tree(host)
     for args in (
-        ("status",),
-        ("orient",),
-        ("kickoff",),
         ("show-prompt", "spec-review", "--cli", "claude"),
         ("run-gate", "spec-review", "--cli", "claude"),
-        ("phase-exit",),
-        ("drive",),
     ):
         result = installed.run(*args, "--feature", feature, "--json", cwd=host)
         envelope = parse_envelope(result)

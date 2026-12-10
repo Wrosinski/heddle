@@ -20,7 +20,7 @@ CURRENT_INVENTORY: Path = (
     REPO_ROOT / "tests" / "fixtures" / "pytest-inventory-current.txt.gz.b64"
 )
 CURRENT_INVENTORY_SHA256 = (
-    "8253d9abfd2404eaf8294acc2653f83bfd8467c49a494a631cc91b50fcb5097d"
+    "0db3a99d22f0f7d031f7aa95a2e2e26d66ac4efd762fd9c30518f79462dbf6a6"
 )
 
 COMPLETE_BAND_SCRIPT = REPO_ROOT / "scripts" / "run-complete-test-band.py"
@@ -272,35 +272,53 @@ def test_ac7_installed_consumers_leave_fast_for_their_explicit_band(
     assert all("::" + name in classified.stdout for name in expected), classified.stdout
 
 
+class _PartitionCheck:
+    def pytest_collection_finish(self, session):
+        from tests import pytest_policy
+
+        nodes = set()
+        for item in session.items:
+            assert item.nodeid not in nodes, item.nodeid
+            nodes.add(item.nodeid)
+            marks = {mark.name for mark in item.iter_markers()}
+            primary = next(
+                (band for band in ("live", "e2e", "toolchain") if band in marks),
+                "routine",
+            )
+            expected = {primary}
+            if primary == "routine" and "slow" not in marks:
+                expected.add("fast")
+            actual = {
+                band
+                for band in pytest_policy.BANDS
+                if pytest_policy._eligible(item, band)
+            }
+            assert actual == expected, (item.nodeid, actual, expected)
+        _assert_same_nodes(
+            "unfiltered collection",
+            nodes,
+            _inventory(CURRENT_INVENTORY, CURRENT_INVENTORY_SHA256),
+        )
+
+
 def test_ac7_full_corpus_matches_current_inventory_and_band_partition():
-    baseline = _inventory(CURRENT_INVENTORY, CURRENT_INVENTORY_SHA256)
-
-    unfiltered_nodes = _node_ids(
-        _repository_run("--collect-only", "-p", "no:tests.pytest_policy")
+    # Collect in a fresh interpreter, outside the running proof's filtered session.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tests.guardrails.test_pytest_inventory",
+            "--check-partition",
+        ],
+        cwd=REPO_ROOT,
+        env={"PATH": os.defpath, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+        check=False,
     )
-    assert len(unfiltered_nodes) == len(set(unfiltered_nodes)), (
-        "unfiltered collection returned duplicate node IDs"
-    )
-    unfiltered = set(unfiltered_nodes)
-    _assert_same_nodes("unfiltered collection", unfiltered, baseline)
-
-    bands = {
-        band: set(_node_ids(_repository_run("--collect-only", "--test-band", band)))
-        for band in ("fast", "routine", "toolchain", "e2e", "live")
-    }
-    assert bands["fast"] <= bands["routine"], (
-        "fast must remain a subset of routine collection"
-    )
-    partition_bands = ("routine", "toolchain", "e2e", "live")
-    overlaps = {
-        f"{left}/{right}": sorted(bands[left] & bands[right])
-        for index, left in enumerate(partition_bands)
-        for right in partition_bands[index + 1 :]
-        if bands[left] & bands[right]
-    }
-    assert not overlaps, f"band partition overlaps:\n{overlaps}"
-    band_union = set().union(*(bands[band] for band in partition_bands))
-    _assert_same_nodes("band union", band_union, unfiltered)
+    assert result.returncode == 0, result.stdout
 
 
 def test_ac8_direct_pytest_loads_root_policy_and_complete_proof():
@@ -349,4 +367,11 @@ def test_ac8_active_formal_guidance_uses_checked_launcher():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-partition"]:
+        raise SystemExit(
+            pytest.main(
+                ["--collect-only", "-p", "no:tests.pytest_policy"],
+                plugins=[_PartitionCheck()],
+            )
+        )
     raise SystemExit(_regenerate_inventory(sys.argv[1:]))

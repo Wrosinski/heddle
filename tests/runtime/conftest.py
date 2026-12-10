@@ -40,6 +40,7 @@ def install_wheel(tmp_path_factory):
     from tests.runtime.wheel_harness import (
         build_candidate_wheel,
         install_candidate_wheel,
+        wheel_context,
     )
 
     root = tmp_path_factory.mktemp("candidate-wheel")
@@ -49,7 +50,12 @@ def install_wheel(tmp_path_factory):
         installer = root / "installer"
         venv.EnvBuilder(with_pip=True).create(installer)
         pip_python = installer / "bin" / "python"
-    return partial(install_candidate_wheel, wheel=wheel, pip_python=pip_python)
+    environment, site_packages = install_candidate_wheel(
+        root, wheel=wheel, pip_python=pip_python
+    )
+    return partial(
+        wheel_context, wheel=wheel, environment=environment, site_packages=site_packages
+    )
 
 
 def assert_envelope_shape(envelope: dict) -> None:

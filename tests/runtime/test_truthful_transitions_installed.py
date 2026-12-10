@@ -358,9 +358,8 @@ def _assert_installed_identity(journey: Journey) -> None:
     assert Path(identity["python"]).resolve() == journey.installed.python.resolve()
 
 
-def _install_capability_only_claude(journey: Journey, root: Path) -> Path:
+def _install_capability_only_claude(env, provider_log: Path, root: Path) -> Path:
     probe_log = root / "capability-probes.jsonl"
-    provider_log = journey.providers
     binary = write_executable(
         root / "capability-bin" / "claude",
         textwrap.dedent(
@@ -383,9 +382,7 @@ def _install_capability_only_claude(journey: Journey, root: Path) -> Path:
             """
         ),
     )
-    journey.env["PATH"] = (
-        str(binary.parent) + os.pathsep + journey.installed.env["PATH"]
-    )
+    env["PATH"] = str(binary.parent) + os.pathsep + env["PATH"]
     return probe_log
 
 
@@ -403,7 +400,7 @@ def _reach_off_robustness(journey: Journey) -> dict:
 
 
 def test_installed_guidance_progresses_once_and_preserves_handoff(
-    installed, tmp_path
+    installed, tmp_path, monkeypatch
 ) -> None:
     journey, _proof = _prepare_peer_boundary(
         installed, tmp_path, flow="hitl", reviewed=True
@@ -462,21 +459,38 @@ def test_installed_guidance_progresses_once_and_preserves_handoff(
     assert retry["data"]["effects"]["cleanup"]["status"] == "complete"
     assert journey.state.read_bytes() == accepted_state
 
+    # The automatic leg starts at the boundary whose stop condition it tests.
+    from tests.operational_model_helpers import FEATURE as auto_feature
+    from tests.operational_model_helpers import read, write
+    from tests.tiering_completion_helpers import prior_proof_host
+
     auto_root = tmp_path / "auto-leg"
     auto_root.mkdir()
-    auto, _auto_proof = _prepare_peer_boundary(
-        installed, auto_root, flow="auto", reviewed=False
+    auto = prior_proof_host(auto_root, monkeypatch, stage="robustness")
+    before_drive = read(auto.state)
+    before_drive["flow"] = "auto"
+    write(auto.state, before_drive)
+    env = dict(installed.env)
+    provider_calls = auto_root / "provider-calls.jsonl"
+    probe_log = _install_capability_only_claude(env, provider_calls, auto_root)
+    driven = installed.run(
+        "drive",
+        "--feature",
+        auto_feature,
+        "--until",
+        "complete",
+        "--json",
+        cwd=auto.root,
+        env=env,
     )
-    _reach_off_robustness(auto)
-    auto_before = auto.read()
-    probe_log = _install_capability_only_claude(auto, auto_root)
-    driven = auto.run("drive", "--until", "complete")
-    assert driven["data"]["status"] == "until-reached"
-    assert auto.read()["stage"] == "complete"
-    assert auto.read()["revision"] == auto_before["revision"] + 1
-    assert auto.read()["sessions"] == auto_before["sessions"]
+    assert driven.returncode == 0, (driven.stdout, driven.stderr)
+    assert parse_envelope(driven)["data"]["status"] == "until-reached"
+    after_drive = read(auto.state)
+    assert after_drive["stage"] == "complete"
+    assert after_drive["revision"] == before_drive["revision"] + 1
+    assert after_drive["sessions"] == before_drive["sessions"]
     assert probe_log.read_text().count("--help") == 1
-    assert auto.count(auto.providers) == 0
+    assert not provider_calls.exists()
     assert not installed.forbidden_log.exists() and not installed.network_log.exists()
 
 
@@ -524,7 +538,9 @@ def test_installed_guidance_blocks_then_resumes_after_proof_repair(
     assert journey.count(journey.providers) == 0
     assert not journey.archive.exists()
 
-    probe_log = _install_capability_only_claude(journey, tmp_path)
+    probe_log = _install_capability_only_claude(
+        journey.env, journey.providers, tmp_path
+    )
     failed_drive = journey.run("drive", expected=1)
     assert failed_drive["error"]["code"] == "attempt-cap"
     failed_state = journey.read()

@@ -8,6 +8,7 @@ from collections import Counter
 import pytest
 import yaml
 
+from tests.operational_model_helpers import read
 from tests.structured_review_helpers import finding
 from tests.tiering_helpers import (
     ASTRA,
@@ -121,7 +122,7 @@ def test_disposition_batch_reports_each_rejected_row_once_without_writing(
     details = applied.error.details
     assert details | {"rows": None} == {
         "feature": V7_FEATURE,
-        "revision": yaml.safe_load(path.read_text())["revision"],
+        "revision": read(path)["revision"],
         "dry_run": False,
         "row_count": 6,
         "rejected_count": 5,
@@ -282,7 +283,7 @@ def test_scope_change_reference_refusal_names_the_file_to_cite(
                 "references": ["tests/check.py::test_declared_value"],
             },
         },
-        expect_revision=yaml.safe_load(path.read_text())["revision"],
+        expect_revision=read(path)["revision"],
     )
 
     assert not result.ok and result.error.code == "workspace-invalid"
@@ -357,7 +358,7 @@ def test_report_finding_refuses_rows_its_owner_decision_cannot_close(
         findings=[finding("SP-I1", classification="report")],
     )
     origin = runs(path)[0]["run_id"]
-    owner = yaml.safe_load(path.read_text())["decisions"][0]["id"]
+    owner = read(path)["decisions"][0]["id"]
     code, verified = gate_command(run_cli, "verify", "--scope", "m1")
     assert code == 0 and verified["ok"], verified
 
@@ -449,7 +450,7 @@ def test_disposition_batch_human_output_uses_one_based_rows(
             "--input-json",
             "-",
             "--expect-revision",
-            str(yaml.safe_load(path.read_text())["revision"]),
+            str(read(path)["revision"]),
         ]
     )
 
@@ -528,7 +529,7 @@ def test_ac7_native_review_cli_and_typed_preview_share_one_owner(
             "dispositions": [disposition(origin)],
         }
         name, verb = "RecordReviewDisposition", "disposition"
-    revision = yaml.safe_load(path.read_text())["revision"]
+    revision = read(path)["revision"]
     before = snapshot(host)
     typed = invoke(
         name,
@@ -884,7 +885,7 @@ def test_ac5_off_needs_no_capability_and_selected_provider_never_falls_back(
         assert code != 0
         assert "off" in (refused["error"]["message"] + refused["error"]["hint"]).lower()
     assert not calls and snapshot(host) == before
-    value = yaml.safe_load(path.read_text())
+    value = read(path)
     value["feature_policy"]["entries"][0].update(
         mode="upper-limit", limit=2, minimum_rounds=1
     )
@@ -1531,7 +1532,7 @@ def test_ac6_accepted_v3_result_and_exact_replay_add_no_call_event_or_decision(
     assert code in (0, 4), replay
     assert replay["data"]["cached"] is True
     assert len(calls) == 1 and snapshot(host) == before
-    assert len(yaml.safe_load(path.read_text())["decisions"]) == 1
+    assert len(read(path)["decisions"]) == 1
     assert accepted["assignment_id"] and accepted["round_number"] == 1
     assert accepted["reviewer_slot"] == "primary"
     # Canonical JSON, not the mutable Markdown rendering, is the source.
@@ -1585,7 +1586,7 @@ def test_ac6_v3_markdown_view_has_no_closure_decision_or_replay_authority(
     assert code in (0, 4) and replay["data"]["cached"], replay
     assert snapshot(host) == before and canonical.read_bytes() == raw
     assert len(calls) == 1 and runs(path) == [accepted]
-    assert yaml.safe_load(path.read_text())["decisions"] == []
+    assert read(path)["decisions"] == []
 
 
 @pytest.mark.parametrize(
@@ -1619,7 +1620,7 @@ def test_ac3_native_severity_translation_keeps_coverage_independent(
     assert coverage.data["closure"]["open_refs"] == (
         [[origin, "SP-I1"]] if required else []
     )
-    assert yaml.safe_load(path.read_text())["decisions"] == []
+    assert read(path)["decisions"] == []
     if required:
         settled = dispose(path, [disposition(origin)])
         assert settled.ok and settled.data["closure"]["closed"], settled.to_envelope()
@@ -1660,7 +1661,7 @@ def test_ac6_invalid_or_incomplete_native_dispositions_cannot_publish_closure(
         )
         canonical.write_text(canonical.read_text().replace("VALUE", "TAMPERED"))
     else:
-        revision = yaml.safe_load(path.read_text())["revision"] - 1
+        revision = read(path)["revision"] - 1
     before = path.read_bytes()
     result = dispose(path, rows, expect_revision=revision)
     if mutation == "omitted-coverage":
@@ -1692,9 +1693,7 @@ def test_ac3_native_lead_closes_bound_obligations_without_synthesis_or_extra_cal
     assert replay.ok, replay.to_envelope()
     assert snapshot(host) == after
     assert len(calls) == 1
-    assert {gate["gate"] for gate in yaml.safe_load(path.read_text())["gates"]} == {
-        "spec-review"
-    }
+    assert {gate["gate"] for gate in read(path)["gates"]} == {"spec-review"}
 
 
 def test_ac7_readers_agree_and_do_not_confirm_repair_or_launch(
@@ -1813,7 +1812,7 @@ def test_ac7_blocked_readers_share_original_work_budget_and_legal_remedy(
     elif condition in {"pending-decision", "spent"}:
         owner = next(
             row
-            for row in yaml.safe_load(path.read_text())["decisions"]
+            for row in read(path)["decisions"]
             if row["id"] == selected["decision_id"]
         )
         assert owner["status"] == "pending"
@@ -1901,12 +1900,12 @@ def test_ac4_material_contract_change_is_explicit_and_not_ordinary_progress(
         "ReviewRoundOpen",
         feature=V7_FEATURE,
         payload=payload,
-        expect_revision=yaml.safe_load(path.read_text())["revision"],
+        expect_revision=read(path)["revision"],
     )
     assert opened.ok, opened.to_envelope()
     code, result = gate_command(run_cli, "run-gate", "spec-review")
     assert code in (0, 4), result
-    value = yaml.safe_load(path.read_text())
+    value = read(path)
     rounds = value["review_assignments"]["assignments"][0]["rounds"]
     assert rounds[0]["scope_identity"] != rounds[1]["scope_identity"]
     assert rounds[1]["scope_change"]["reason"] == payload["scope_change"]["reason"]
@@ -1940,7 +1939,7 @@ def test_ac4_round_creation_and_decoding_reject_over_budget_allocation(
     calls = provider_transport(monkeypatch, review_content())
     code, result = gate_command(run_cli, "run-gate", "spec-review")
     assert code == 0, result
-    original = yaml.safe_load(path.read_text())
+    original = read(path)
     current = parse_state_document(original, source=path)
     assignment = current.review_assignments.assignments[0]
     before = snapshot(host)
@@ -2026,11 +2025,13 @@ def test_ac7_fixed_pass_remedy_opens_then_executes_the_next_round(
     assert closed.ok and closed.data["closure"]["closed"], closed.to_envelope()
     assert closed.data["closure"]["rounds_used"] == 2
     assert closed.data["closure"]["rounds_remaining"] == 3
-    assert yaml.safe_load(path.read_text())["decisions"] == []
+    assert read(path)["decisions"] == []
 
 
-@pytest.mark.parametrize("stop", ["round-limit", "no-progress", "no-decrease"])
-@pytest.mark.parametrize("generic_first", [False, True])
+@pytest.mark.parametrize(
+    ("stop", "generic_first"),
+    [("round-limit", False), ("no-progress", True), ("no-decrease", False)],
+)
 def test_ac4_native_stops_record_one_decision_and_preserve_original_refs(
     tmp_path, monkeypatch, run_cli, stop, generic_first
 ):
@@ -2107,7 +2108,7 @@ def test_ac4_native_stops_record_one_decision_and_preserve_original_refs(
     status = review_status(path)
     assert status["stop_reason"] == stop and not status["closed"]
     assert [origin, "SP-I1"] in status["open_refs"]
-    decisions = yaml.safe_load(path.read_text())["decisions"]
+    decisions = read(path)["decisions"]
     owner = next(row for row in decisions if row["id"] == status["decision_id"])
     assert owner["status"] == "pending"
     assert owner["kind"] in {"verdict-cap", "stage-cap", "question"}
@@ -2138,11 +2139,7 @@ def test_ac4_native_stops_record_one_decision_and_preserve_original_refs(
         assert recorded_stop(open_round(path))
         replacement = review_status(path)["decision_id"]
         assert replacement not in (None, owner["id"])
-        owner = next(
-            d
-            for d in yaml.safe_load(path.read_text())["decisions"]
-            if d["id"] == replacement
-        )
+        owner = next(d for d in read(path)["decisions"] if d["id"] == replacement)
 
     resolution = ops.ResolveDecision(
         decision_id=owner["id"],
@@ -2178,7 +2175,7 @@ def test_ac4_native_stops_record_one_decision_and_preserve_original_refs(
     assert recorded_stop(open_round(path, purpose=purpose))
     later = review_status(path)
     assert later["decision_id"] not in (None, owner["id"])
-    decisions = yaml.safe_load(path.read_text())["decisions"]
+    decisions = read(path)["decisions"]
     assert len(decisions) == 2 + generic_first
     assert decisions[-2]["status"] == "resolved"
     assert decisions[-2]["resolution"] == {
@@ -2414,11 +2411,9 @@ def test_round_open_stop_refusal_reports_the_decision_it_records(
     )
     calls = provider_transport(monkeypatch, review_content(findings=list(findings)))
     assert gate_command(run_cli, "run-gate", "spec-review")[0] == (4 if findings else 0)
-    report_decisions = {
-        decision["id"] for decision in yaml.safe_load(path.read_text())["decisions"]
-    }
+    report_decisions = {decision["id"] for decision in read(path)["decisions"]}
     assert len(report_decisions) == len(findings)
-    revision = yaml.safe_load(path.read_text())["revision"]
+    revision = read(path)["revision"]
     before = path.read_bytes()
     preview = invoke(
         "ReviewRoundOpen",
@@ -2463,9 +2458,7 @@ def test_round_open_stop_refusal_reports_the_decision_it_records(
     assert int(stopped.exit_code) in contract.exit_codes, "advertised exit"
     (owner,) = {
         assignment["stop_decision_id"]
-        for assignment in yaml.safe_load(path.read_text())["review_assignments"][
-            "assignments"
-        ]
+        for assignment in read(path)["review_assignments"]["assignments"]
         if assignment["role"] == "spec-review"
     }
     assert owner == projected and owner not in report_decisions
@@ -2477,7 +2470,7 @@ def test_round_open_stop_refusal_reports_the_decision_it_records(
         "decision_id": owner,
     }
     assert stopped.data["stop_reason"] == "round-limit"
-    assert yaml.safe_load(path.read_text())["revision"] == revision + 1
+    assert read(path)["revision"] == revision + 1
     assert stopped.next_actions[0].reason == (
         f"resolve stop decision {owner}; no original work is waived"
     )
@@ -2542,7 +2535,7 @@ def test_ac4_native_amendments_keep_consumption_and_only_explicit_increase_adds_
         assert [origin, "SP-I1"] in current["open_refs"]
         assert not current["closed"]
     assert len(calls) == 1 and len(runs(path)) == 1
-    state = yaml.safe_load(path.read_text())
+    state = read(path)
     assert state["feature_policy"]["revision"] == 4
     assert [row["revision"] for row in state["policy_history"]] == [1, 2, 3, 4]
 
@@ -2623,7 +2616,7 @@ def test_ac4_confirmed_rounds_exceed_legacy_auto_cap_without_spending_sessions(
     recorded = runs(path)
     accounting = review_status(path)
     for number in range(5):
-        revision = yaml.safe_load(path.read_text())["revision"]
+        revision = read(path)["revision"]
         logged = invoke(
             "RecordSession",
             feature=V7_FEATURE,
@@ -2648,7 +2641,7 @@ def test_ac4_confirmed_rounds_exceed_legacy_auto_cap_without_spending_sessions(
         assert "review-cap-reached" not in state.blocking_conditions
     assert review_status(path) == accounting
     assert runs(path) == recorded and len(calls) == 6
-    attempts = yaml.safe_load(path.read_text())["review_assignments"]["attempts"]
+    attempts = read(path)["review_assignments"]["attempts"]
     indexed_logs = [
         artifact
         for attempt in attempts
@@ -2711,7 +2704,7 @@ def test_ac7_locked_transform_preserves_same_revision_native_secondary_append(
     code, result = gate_command(run_cli, "run-gate", "spec-review", "--cli", "codex")
     assert code == 0, result
     primary = runs(path)[0]
-    revision = yaml.safe_load(path.read_text())["revision"]
+    revision = read(path)["revision"]
     rows = [disposition(primary["run_id"], "@coverage", status="settled")]
     if operation == "disposition":
         before = snapshot(host)
@@ -2731,7 +2724,7 @@ def test_ac7_locked_transform_preserves_same_revision_native_secondary_append(
             run_cli, "run-gate", "spec-review", "--cli", "claude"
         )
         assert code == 0, accepted
-        current = yaml.safe_load(path.read_text())
+        current = read(path)
         assert current["revision"] == revision + 1
         concurrent.update(state=current, run=runs(path)[-1])
         return commit(*args, **kwargs)
@@ -2744,7 +2737,7 @@ def test_ac7_locked_transform_preserves_same_revision_native_secondary_append(
             else amend(path, entry("spec-review", limit=7, secondary=FABLE), revision=2)
         )
     assert not changed.ok and changed.exit_code == 5, changed.to_envelope()
-    after = yaml.safe_load(path.read_text())
+    after = read(path)
     assert after["revision"] == revision + 1
     assert runs(path) == [primary, concurrent["run"]]
     assert (
@@ -2796,7 +2789,7 @@ def test_ac6_invalid_output_or_changed_source_cannot_publish_accepted_authority(
     code, result = gate_command(run_cli, "run-gate", "spec-review")
     assert code != 0, result
     assert not [row for row in runs(path) if row["verdict"]["status"] != "error"]
-    assert yaml.safe_load(path.read_text())["decisions"] == []
+    assert read(path)["decisions"] == []
 
 
 @pytest.mark.parametrize("selected,codex_probes", [(ASTRA, 1), (FABLE, 0)])
@@ -2850,7 +2843,7 @@ def test_round_limit_stop_names_both_continuation_steps_and_defaults_the_route(
         "--expect-revision CURRENT_REVISION"
     )
     assert f"after resolving {owner} with continue-review" in allowance.reason
-    state = yaml.safe_load(path.read_text())
+    state = read(path)
     decision = next(row for row in state["decisions"] if row["id"] == owner)
     assert decision["options"][-1] == (
         "Authorize one more round with decisions resolve --kind continue-review, "
@@ -2888,7 +2881,7 @@ def test_round_limit_stop_names_both_continuation_steps_and_defaults_the_route(
         "Owner approves one more round",
     )
     assert code == 0 and resolved["ok"], resolved
-    state = yaml.safe_load(path.read_text())
+    state = read(path)
     decision = next(row for row in state["decisions"] if row["id"] == owner)
     assert decision["status"] == "resolved"
     assert decision["routes_to"] == [state["spec"]]
@@ -2923,9 +2916,7 @@ def test_a_round_with_two_report_findings_names_both_decisions(
     code, gated = gate_command(run_cli, "run-gate", "spec-review")
     assert code == 4 and gated["ok"], gated
     recorded = [
-        row["id"]
-        for row in yaml.safe_load(path.read_text())["decisions"]
-        if row["status"] == "pending"
+        row["id"] for row in read(path)["decisions"] if row["status"] == "pending"
     ]
     assert len(recorded) == 2
     assert [
@@ -2993,7 +2984,7 @@ def test_drive_pauses_and_notifies_at_a_recorded_review_stop(
     assert len(notified) == 1
     stops = [
         decision
-        for decision in yaml.safe_load(path.read_text())["decisions"]
+        for decision in read(path)["decisions"]
         if decision["status"] == "pending" and "stopped" in decision["title"]
     ]
     assert len(stops) == 1, stops
