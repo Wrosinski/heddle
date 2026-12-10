@@ -118,7 +118,10 @@ heddle init
 
 Review the resulting diff. Heddle writes its lock last and preserves host bytes
 outside its managed markers. The host must review and ratify the generated
-engineering-principles seed; `init` does not ratify it.
+engineering-principles seed; `init` does not ratify it. The host must also
+create and ratify its
+[testing strategy](#create-and-ratify-the-testing-strategy), which `init` does
+not create.
 
 To keep the session entry out of `AGENTS.md`, for example when the file is
 shared with people who do not use Heddle, adopt with
@@ -130,6 +133,54 @@ change it, move `.heddle.lock` aside and adopt again with
 `heddle init --adopt-existing`, adding `--no-session-entry` to opt out. When
 opting out, remove the managed block from `AGENTS.md` yourself; nothing
 maintains it afterwards.
+
+## Create and ratify the testing strategy
+
+Every repository that uses Heddle has its own testing strategy, created and
+ratified by the owner as part of integration. Do this before the first feature
+is specified. The packaged briefings carry the general rules for selecting
+tests and for execution authority. They do not know the host's speed targets,
+test classes or commands, or when a feature needs an end-to-end or live run.
+Without a strategy, each session decides those again.
+
+Write it at `docs/workflow/testing-strategy.md`, beside the principles, and
+link it from `AGENTS.md`. Take one of three routes, depending on what the
+repository requires:
+
+- **Use Heddle's strategy as the baseline.** Copy
+  [Heddle's testing strategy](testing-strategy.md) from the Heddle repository;
+  the installed package does not contain it. Keep its philosophy, principles,
+  Inviolables and budgets. Replace the reference sections that describe
+  Heddle's own repository, such as the test layout, the markers and bands, the
+  runner commands and the current capabilities, with the host's.
+- **Adjust it.** Start from the same copy and change what the host's
+  requirements change, for example a principle that does not fit or a
+  different ceiling for the complete suite. Give the reason beside each
+  change, so a later reader can tell a decision from drift.
+- **Write a new one.** A new strategy still answers the same questions: how
+  fast a test of each class and the complete suite must be; when a feature
+  needs full verification through end-to-end or live tests, and how the amount
+  follows the feature; what counts as proof; which runs need the owner's
+  explicit grant; and how tests are classified, selected and run.
+
+An agent may draft the strategy. Only the owner ratifies it, after reviewing
+it, by setting the frontmatter:
+
+```yaml
+---
+status: ratified
+ratified: <date>
+---
+```
+
+Until then the document is a draft, and a testing choice it would settle stays
+the owner's to make. Later amendments are ratified the same way.
+
+`heddle init` does not create this file, and no Heddle command checks it. A
+missing or unratified strategy raises no blocker, unlike unratified principles,
+so confirm it by hand when you verify the integration. A host adopted before
+this requirement creates and ratifies its strategy before its next feature is
+specified.
 
 ## Configure the host repository
 
@@ -378,6 +429,10 @@ heddle orient
 On a healthy repository with no active feature, `heddle orient` may return exit
 3 and route to `heddle feature prepare`. That is a legal and expected fresh-host
 outcome rather than an integration failure.
+
+These commands do not check the testing strategy. Confirm by hand that
+`docs/workflow/testing-strategy.md` exists and that its frontmatter says
+`status: ratified`.
 
 Fresh checkouts do not need raw captures, historical logs or raw archives from
 accepted features. Their absence is informational in `doctor`, `validate`,

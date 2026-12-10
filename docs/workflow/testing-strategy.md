@@ -1,12 +1,19 @@
+---
+status: ratified
+ratified: 2026-12-10
+---
+
 # Testing strategy
 
-_Status: active repository testing policy. The formal runner, execution bands, authority checks and root configuration apply now._
+_Status: ratified. This is the active testing policy of this repository. The formal runner, execution bands, authority checks and root configuration apply now._
 
 This document says how we design, select and run tests in this repository. It starts with one philosophy, then lists the principles and hard rules that follow from it. The [reference sections](#applying-the-strategy) after them hold the budgets, procedures and runner mechanics that carry the principles out.
 
 It applies the [engineering principles](engineering-principles.md) to testing and does not amend them. When a testing question has more than one reasonable answer, an agent uses the philosophy and principles here to decide, and cites the one principle by name, with the evidence. The reference sections follow from the principles. If one of them appears to contradict a principle, raise the conflict instead of quietly picking a side.
 
 This document owns test design, test selection, execution authority and what counts as proof. The [workflow guide](workflow.md) and the delivered stage briefings own the stage-by-stage procedure. The [selection map](../testing/test-selection-map.md) lists the current witnesses for each contract. `tests/pytest_policy.py` owns the band predicates.
+
+Every repository that Heddle is integrated into has its own ratified testing strategy. This one is Heddle's. A host may use it as a baseline, adjust it or write a new one; the [host integration guide](host-integration.md#create-and-ratify-the-testing-strategy) says how.
 
 ## Philosophy
 
@@ -298,14 +305,14 @@ Review mapping misses, quarantine age, duplicate proof launches, setup cost and 
 | Execution bands and strict proof | Active at the repository root through `tests/pytest_policy.py` and `tests/proof_runner.py`. |
 | Packaged testing guidance | Briefings and review prompts carry selection, budget and execution-authority rules; local content checks do not prove provider behavior quality. |
 | Feedback and suite budgets | The [Budgets](#budgets) apply as design requirements; existing tests and the complete suite are not all qualified against them, and nothing enforces them automatically. |
-| Host strategy/map installation | Manual adoption; `heddle init` does not project these documents. |
+| Host testing strategy | Required for every host, and created and ratified by hand during integration. `heddle init` does not project this document or the map, and no command checks that a host's strategy exists or is ratified. |
 | Shared-helper hardening and parallel workers | No suite-wide isolation or qualified parallel-worker guarantee. Inspect the selected helpers. |
 
 Update capability claims when implementation and supporting evidence change. The configured health command is an exact strict-proof selection; its presence does not grant broader, e2e or live execution.
 
 ## Editing
 
-The philosophy, principles, Inviolables and budget ceilings are the owner's preferences. Agents change them only at the owner's direction. The reference sections change together with the implementation or procedure they describe.
+The philosophy, principles, Inviolables and budget ceilings are the owner's preferences. Agents change them only at the owner's direction. The owner ratifies the strategy after reviewing it, and the frontmatter records that with `status: ratified` and the date. The reference sections change together with the implementation or procedure they describe.
 
 When you write or change a principle, follow the authoring rules in the [engineering principles](engineering-principles.md#editing): keep it short and general, give the condition and the reason, state it once, and keep "never" and "always" for the Inviolables. A principle earns its place only if it could realistically lose.
 

@@ -249,6 +249,11 @@ instructions. The adopter must author and ratify
 `docs/workflow/engineering-principles.md`: set `status: ratified` after reviewing
 and adopting those principles. Interactive work proceeds without it; the
 automated flow stops on a `principles-not-ratified` blocker until it is set.
+The adopter must also create and ratify a testing strategy at
+`docs/workflow/testing-strategy.md`, using Heddle's as a baseline, adjusting it
+or writing a new one; the
+[host-integration guide](docs/workflow/host-integration.md#create-and-ratify-the-testing-strategy)
+describes the three routes. No Heddle command checks it.
 Then run doctor to check the installation:
 
 ```bash
@@ -303,7 +308,7 @@ Installation changes never silently rewrite host documents.
 - [Workflow guide](docs/workflow/workflow.md): the development lifecycle.
 - [Workflow model](docs/design/workflow-model.md): state, review, and evidence rules.
 - [Architecture](docs/design/architecture.md): package structure and integration boundaries.
-- [Testing strategy](docs/workflow/testing-strategy.md): test selection and execution authority.
+- [Testing strategy](docs/workflow/testing-strategy.md): test design, speed targets, selection and execution authority.
 - [Release process](docs/workflow/release-process.md): how a version is qualified, tagged and published.
 - [Changelog](CHANGELOG.md): what each release changed.
 - [Contributing](CONTRIBUTING.md): development setup and checks.

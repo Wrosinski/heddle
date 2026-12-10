@@ -124,6 +124,17 @@ authority for the installed version.
   test-scaffolding review reads stale, a preparation the old reading refused
   for a missing primary binding or a sample naming a missing test now
   succeeds, and the acceptance criteria a review must cover can change.
+- The testing strategy opens with a philosophy, principles and Inviolables,
+  in the format of the engineering principles, and the engineering principles
+  now reference it. Every test that is not live is fast: an end-to-end journey
+  takes a couple of seconds and the complete suite runs in under 60 seconds.
+  Live runs have no fixed time budget, only declared caps; the 60-minute
+  ceilings for end-to-end and live lanes are gone.
+- Every repository that uses Heddle now creates and ratifies its own testing
+  strategy during integration, by using Heddle's as a baseline, adjusting it
+  or writing a new one. The host-integration guide describes the three routes
+  and the `status: ratified` frontmatter. `heddle init` does not create the
+  file and no command checks it.
 
 ## [0.3.0] - 2026-11-23
 
