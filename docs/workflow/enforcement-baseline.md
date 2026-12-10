@@ -105,11 +105,7 @@ single owner of package scope.
 ## CI Checks
 
 `.github/workflows/quality.yml` runs on pushes and pull requests with
-`contents: read` permission. Its Python 3.13 job creates `.venv`, installs the
-development extras, runs `.venv/bin/pre-commit run --all-files`, then runs
-the explicit fast and toolchain bands. CI also checks the local-record
-publication boundary across the relevant commit range. E2E and live execution retain their
-separate permission boundaries.
+`contents: read` permission. The hooks job checks the publication boundary and runs the repository hooks. After it passes, the fast and toolchain bands run concurrently on separate Python 3.13 runners. Each has its own checkout and development environment. The toolchain job provisions its offline formatter fixture. The `quality` check requires hooks and both bands to succeed.
 
 For local work, select exact tests using the
 [test-selection map](../testing/test-selection-map.md). The CI band commands

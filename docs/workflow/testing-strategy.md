@@ -369,11 +369,11 @@ Review missed mappings, quarantine age, duplicated proof launches, setup cost an
 | Focused test selection | A maintained strategy and a bounded selection map maintained by hand. |
 | Execution bands and strict proof | Active at the repository root through `tests/pytest_policy.py` and `tests/proof_runner.py`. |
 | Packaged testing guidance | Briefings and review prompts carry the selection, budget and execution-authority rules; local checks of their content do not prove the quality of provider behavior. |
-| Feedback and suite budgets | The [three clocks](#three-clocks) apply as design requirements; existing tests and the complete suite are not qualified against them, parallel workers are not set up, and nothing enforces the ceilings automatically. |
+| Feedback and suite budgets | The [three clocks](#three-clocks) are design budgets. Qualification of the complete non-live suite and automated enforcement are pending. CI assigns the fast and toolchain bands to separate runners after hooks pass. |
 | Contract checks, change list at close, counterexample review | Adopted as policy. The scaffold stage writes tests before implementation and the commit guard covers deleted and renamed tests. The packaged briefings and review prompts carry the separate author, the change list and the failing-test finding as instructions. Nothing enforces them yet: the change list is assembled by hand from the plan's Discoveries and the Git history, and the lead, not the harness, confirms that a reviewer's test fails. |
 | Invariants on generated sequences, fake conformance, mutation, repeated runs | Not built; see [Adoption](#adoption) for the triggers. |
 | Host testing strategy | Required for every host, and created and ratified by hand during integration. `heddle init` does not project this document or the map, and no command checks that a host's strategy exists or is ratified. |
-| Shared-helper hardening and parallel workers | Nothing guarantees suite-wide isolation or qualified parallel workers. Inspect the selected helpers. |
+| Shared-helper hardening and parallel workers | The [selection map](../testing/test-selection-map.md) records the measured two-process Antigravity selection. Whole-suite worker counts still require isolation checks and timing on the intended host. |
 
 Update these capability claims when the implementation and its supporting evidence change. The configured health command is an exact strict-proof selection; its presence does not grant broader, e2e or live execution.
 

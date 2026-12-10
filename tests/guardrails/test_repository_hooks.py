@@ -1006,36 +1006,42 @@ def test_pre_commit_baseline_ac2_ci_replays_the_local_quality_contract() -> None
     assert set(workflow["on"]) == {"push", "pull_request"}
     assert workflow["permissions"] == {"contents": "read"}
 
-    steps = workflow["jobs"]["quality"]["steps"]
-    uses = [step["uses"] for step in steps if "uses" in step]
-    assert "actions/checkout@v7" in uses
-    assert "actions/setup-python@v7" in uses
-    setup_python = next(
-        step for step in steps if step.get("uses") == "actions/setup-python@v7"
-    )
-    assert str(setup_python["with"]["python-version"]) == "3.13"
+    jobs = workflow["jobs"]
+    hooks, bands, quality = (jobs[name] for name in ("hooks", "tests", "quality"))
+    for job in (hooks, bands):
+        steps = job["steps"]
+        assert any(step.get("uses") == "actions/checkout@v7" for step in steps)
+        setup = next(
+            step for step in steps if step.get("uses") == "actions/setup-python@v7"
+        )
+        assert str(setup["with"]["python-version"]) == "3.13"
+        commands = "\n".join(step.get("run", "") for step in steps)
+        assert "python -m venv .venv" in commands
+        assert ".venv/bin/python -m pip install -e '.[dev]'" in commands
+        assert "--allow-e2e" not in commands and "--allow-live" not in commands
 
-    commands = [step["run"] for step in steps if "run" in step]
-    joined = "\n".join(commands)
-    assert "python -m venv .venv" in joined
-    assert ".venv/bin/python -m pip install -e '.[dev]'" in joined
-    hook_index = next(
-        index
-        for index, command in enumerate(commands)
-        if ".venv/bin/pre-commit run --all-files" in command
+    assert any(
+        step.get("run") == ".venv/bin/pre-commit run --all-files"
+        for step in hooks["steps"]
     )
-    test_commands = [
-        command for command in commands if ".venv/bin/python -m pytest" in command
-    ]
-    assert test_commands == [
-        ".venv/bin/python -m pytest --test-band=fast",
-        ".venv/bin/python -m pytest --test-band=toolchain",
-    ]
-    fast_index = commands.index(test_commands[0])
-    toolchain_index = commands.index(test_commands[1])
-    assert hook_index < fast_index < toolchain_index
-    assert "--allow-e2e" not in joined
-    assert "--allow-live" not in joined
+    assert bands["needs"] == "hooks"
+    assert bands["strategy"]["matrix"]["band"] == ["fast", "toolchain"]
+    assert bands["strategy"]["fail-fast"] is False
+    prepare = next(step for step in bands["steps"] if "npm ci" in step.get("run", ""))
+    run = next(step for step in bands["steps"] if "-m pytest" in step.get("run", ""))
+    assert prepare["if"] == "matrix.band == 'toolchain'"
+    assert bands["steps"].index(prepare) < bands["steps"].index(run)
+    assert run["env"]["BAND"] == "${{ matrix.band }}"
+    assert run["run"] == '.venv/bin/python -m pytest --test-band="$BAND"'
+
+    assert set(quality["needs"]) == {"hooks", "tests"}
+    assert quality["if"] == "always()"
+    (gate,) = quality["steps"]
+    assert gate["env"] == {
+        "HOOKS": "${{ needs.hooks.result }}",
+        "TESTS": "${{ needs.tests.result }}",
+    }
+    assert gate["run"] == 'test "$HOOKS" = success && test "$TESTS" = success'
 
 
 def test_pre_commit_baseline_ac3_ruff_covers_all_maintained_python() -> None:

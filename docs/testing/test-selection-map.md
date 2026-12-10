@@ -9,6 +9,8 @@ fixtures, and direct consumers. A row is a discovery route, not a command to
 run every listed file. Historical activation records are not executable selections or standing test
 authorization. Inspect the current files and helpers before choosing nodes.
 
+For a change spanning all four Antigravity gate-test modules, two local proof processes have been timed on a single physical core with two logical CPUs. Give each process a separate pytest base temp directory and cache directory. Keep the audit and preparation files together in one process, and the runner and classification files together in the other. All 208 cases passed in each of three paired comparisons. The median wall times including startup were 3.89s with one process and 3.54s with two. A change to one boundary still selects its own cases. Keep directed live observations from one admission in the same process so they share the provider call.
+
 | Changed contract | Start with | Inspect direct consumers / cost boundary |
 | --- | --- | --- |
 | Project configuration and layout | [kernel config](../../tests/kernel/test_project_config.py), [kernel boundaries](../../tests/kernel/test_boundaries.py) | Runtime config validation and installed discovery; acceptance labels do not establish relevance |
