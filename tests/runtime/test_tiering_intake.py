@@ -13,6 +13,7 @@ import yaml
 from heddle.contracts.schemas import STAGES
 from tests.tiering_helpers import (
     ASTRA,
+    ASTRA_XHIGH,
     FABLE,
     FEATURE,
     axes,
@@ -1009,7 +1010,7 @@ def test_ac7_formal_policy_faults_do_not_offer_intake_repair(host, fault, remedy
 # secondary-reviewer-rounds-v1 (AC-1, AC-8) at the public intake boundary.
 SCAFFOLD_SUGGESTION = {
     "role": "review-test-scaffolding",
-    "secondary": {"cli": "codex", "model": "gpt-6-astra", "reasoning_effort": "xhigh"},
+    "secondary": ASTRA_XHIGH,
     "secondary_rounds": "all",
 }
 

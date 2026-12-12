@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.tiering_helpers import (
-    ASTRA,
+    ASTRA_XHIGH,
     FABLE,
     OPUS,
     ROLES,
@@ -21,7 +21,6 @@ from tests.tiering_helpers import (
     policy,
 )
 
-ASTRA_XHIGH = {**ASTRA, "reasoning_effort": "xhigh"}
 FABLE_HIGH = {**FABLE, "reasoning_effort": "high"}
 
 
@@ -461,9 +460,6 @@ def test_v8_snapshot_uses_confirmed_policy_without_legacy_tier(
 
 
 # secondary-reviewer-rounds-v1 (AC-1, AC-7, AC-8): the window on a role entry.
-ASTRA_SUGGESTION = {"cli": "codex", "model": "gpt-6-astra", "reasoning_effort": "xhigh"}
-
-
 def _windowed_wire(value, *, role="spec-review", secondary=FABLE, **kw):
     """A literal wire policy whose one entry states an explicit window."""
     chosen = entry(role, secondary=secondary, **kw)
@@ -645,7 +641,7 @@ def test_ac8_suggestions_name_the_scaffolding_secondary_without_selecting_it():
         assert payload["suggestions"] == [
             {
                 "role": "review-test-scaffolding",
-                "secondary": ASTRA_SUGGESTION,
+                "secondary": ASTRA_XHIGH,
                 "secondary_rounds": "all",
             }
         ]
@@ -660,7 +656,7 @@ def test_ac8_suggestions_name_the_scaffolding_secondary_without_selecting_it():
         assert scaffold.secondary is None
         adopted = replace(
             scaffold,
-            secondary=api().Reviewer(**ASTRA_SUGGESTION),
+            secondary=api().Reviewer(**ASTRA_XHIGH),
             secondary_rounds="all",
         )
         kernel.effective_policy(

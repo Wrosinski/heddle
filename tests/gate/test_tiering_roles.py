@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tests.tiering_helpers import ASTRA, FABLE, OPUS, RETIRED, ROLES
+from tests.tiering_helpers import ASTRA_XHIGH, FABLE, OPUS, RETIRED, ROLES
 from tests.tiering_review_helpers import ROLE_DIMENSIONS, review_content
 
 
@@ -21,19 +21,17 @@ def test_ac5_execution_matrix_resolves_recommended_primary_and_secondary_lanes()
     from heddle.gate.registry import GATES
     from heddle.gate.types import GateInvocationOverrides
 
-    astra = {**ASTRA, "reasoning_effort": "xhigh"}
+    astra_high = {**ASTRA_XHIGH, "reasoning_effort": "high"}
     fable = {**FABLE, "reasoning_effort": "high"}
-    sol = {"cli": "codex", "model": "gpt-6.1-sol", "reasoning_effort": "high"}
-    sol_xhigh = {**sol, "reasoning_effort": "xhigh"}
     codex = {
-        "spec-review": astra,
-        "plan-review": astra,
-        "review-test-scaffolding": astra,
-        "milestone-review": sol,
-        "peer-review-sequential": sol_xhigh,
-        "behavior-review": astra,
-        "complexity-review": astra,
-        "robustness-analysis": astra,
+        "spec-review": ASTRA_XHIGH,
+        "plan-review": ASTRA_XHIGH,
+        "review-test-scaffolding": ASTRA_XHIGH,
+        "milestone-review": astra_high,
+        "peer-review-sequential": ASTRA_XHIGH,
+        "behavior-review": ASTRA_XHIGH,
+        "complexity-review": ASTRA_XHIGH,
+        "robustness-analysis": ASTRA_XHIGH,
     }
     claude = {
         "spec-review": fable,
@@ -69,8 +67,8 @@ def test_ac5_execution_matrix_resolves_recommended_primary_and_secondary_lanes()
             "model": execution.model,
             "reasoning_effort": execution.reasoning_effort,
         } == reviewer
-    assert CLI_FALLBACKS["codex"].model == sol["model"]
-    assert CLI_FALLBACKS["codex"].reasoning_effort == sol["reasoning_effort"]
+    assert CLI_FALLBACKS["codex"].model == astra_high["model"]
+    assert CLI_FALLBACKS["codex"].reasoning_effort == astra_high["reasoning_effort"]
 
 
 @pytest.mark.parametrize("role", RETIRED)

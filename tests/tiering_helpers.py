@@ -38,6 +38,8 @@ RETIRED = (
     "plan-review-synthesis",
     "review-test-scaffolding-synthesis",
 )
+ASTRA_XHIGH = {"cli": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "xhigh"}
+# Keep the older models in explicitly selected fixture policies.
 ASTRA = {"cli": "codex", "model": "gpt-6-astra", "reasoning_effort": "high"}
 FABLE = {"cli": "claude", "model": "claude-fable-5-2", "reasoning_effort": "high"}
 SOL = {"cli": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"}

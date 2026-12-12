@@ -157,7 +157,7 @@ session presents it for approval at the specification checkpoint.
 
 **Offer a concept review; run it only when the owner opts in.** Before
 approval, offer an independent review of the concept. The default reviewer is
-GPT-6 Astra at `xhigh` reasoning, run directly through the Codex CLI rather than
+GPT-6.3 Astra at `xhigh` reasoning, run directly through the Codex CLI rather than
 as a native gate, with a review prompt written for this feature. First run:
 
 ```bash
@@ -172,7 +172,7 @@ See [Codex sandbox qualification](host-integration.md#codex-read-only-sandbox)
 for Linux diagnosis and the checks after repair. Then launch the review:
 
 ```bash
-codex exec --ephemeral --sandbox read-only -m gpt-6-astra \
+codex exec --ephemeral --sandbox read-only -m gpt-6.3-astra \
   -c 'model_reasoning_effort="xhigh"' -C <repo> -o <review-output> - < <review-prompt>
 ```
 

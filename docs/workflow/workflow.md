@@ -268,7 +268,7 @@ touch), and how will we know it works. The owner approves it at the research
 checkpoint with the decomposition, before the spec and plan are written; a
 driven specify session without an approved concept drafts against it and
 presents it at the specification checkpoint. An independent concept review runs
-only when the owner opts in; by default it is GPT-6 Astra at `xhigh`, run
+only when the owner opts in; by default it is GPT-6.3 Astra at `xhigh`, run
 directly through the Codex CLI with a prompt written for the feature, not a
 native gate. The [brainstorming guidelines](brainstorming-guidelines.md) own its
 sections and review procedure.

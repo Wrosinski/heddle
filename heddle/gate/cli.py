@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from heddle.contracts.gate_execution import (
+    DEFAULT_CODEX_REVIEW_MODEL,
     MODEL_FORMAT_ERROR,
     REASONING_EFFORT_DOMAIN_ERROR,
     SANDBOX_DOMAIN_ERROR,
@@ -60,7 +61,7 @@ CLI_FALLBACKS = {
     ),
     "codex": GateExecutionConfig(
         cli="codex",
-        model="gpt-6.1-sol",
+        model=DEFAULT_CODEX_REVIEW_MODEL,
         reasoning_effort="high",
         sandbox="danger-full-access",
     ),

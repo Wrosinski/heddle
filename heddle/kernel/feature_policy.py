@@ -30,7 +30,11 @@ from heddle.contracts.feature_policy import (
     Reviewer,
     SecondarySuggestion,
 )
-from heddle.contracts.gate_execution import VALID_GATE_CLIS, VALID_REASONING_EFFORTS
+from heddle.contracts.gate_execution import (
+    DEFAULT_CODEX_REVIEW_MODEL,
+    VALID_GATE_CLIS,
+    VALID_REASONING_EFFORTS,
+)
 
 
 class ReviewAllowancePolicyError(ValueError):
@@ -246,7 +250,7 @@ def _base(axes: FeatureAxes) -> str:
 def recommend_policy(axes: FeatureAxes) -> Recommendation:
     validate_axes(axes)
     base = _base(axes)
-    astra = Reviewer("codex", "gpt-6-astra", "xhigh")
+    astra = Reviewer("codex", DEFAULT_CODEX_REVIEW_MODEL, "xhigh")
     fable = Reviewer("claude", "claude-fable-5-2", "high")
     opus = Reviewer("claude", "claude-opus-5-5", "xhigh")
     reviewers = {

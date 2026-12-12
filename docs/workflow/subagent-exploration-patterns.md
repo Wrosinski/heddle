@@ -62,38 +62,21 @@ the workflow reference.
 
 ### Model tier
 
-Default a delegated explorer to the exploration model tier. The read-only
-briefs in the Pattern Catalog (Patterns 1–6) are context gathering, and the
-cheaper reasoning model produces them at materially lower cost. Reserve the top
-tier for work whose product is interpretation rather than retrieval: a
-contested design question, a brief that must weigh conflicting contracts, or an
-independent cold read of an implementation against its acceptance criteria.
-This is a default with an escape, not a prohibition. A badly targeted explorer
-that returns a thin brief costs more than it saves once the caller re-derives
-it.
+Use these exploration defaults for the read-only briefs in Patterns 1–6.
 
-Bindings, current as of 2026-09-29:
+- **Codex** (2026-12-12) — Select `gpt-6.3-astra` when spawning an explorer.
+  Use the same model for retrieval and interpretation, including an independent
+  read of an implementation against its acceptance criteria.
+- **Claude** (2026-09-29) — `CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-5` in
+  `.claude/settings.json` sets the default. An agent definition's `model:` and an
+  explicit per-spawn model take precedence. Reserve escalation to Fable 5.2 for
+  interpretation, such as weighing conflicting contracts. Leave
+  `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` unset to allow that choice.
 
-- Claude: `CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-5` in `.claude/settings.json`
-  is the default for sub-agents. An agent definition's `model:` and an explicit
-  per-spawn model take precedence over it, so escalating to Fable 5.2 is a
-  per-call decision. Do not set `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, which
-  removes that escape.
-- Codex: project-scoped custom agents live under `.codex/agents`; the explicit
-  implementation adapter pins Sol there. No exploration-specific custom agent
-  or repository-wide default is configured, so the lead names `gpt-6.1-sol` at
-  spawn for explorers and escalates to `gpt-6-astra` deliberately.
-
-These exploration bindings do not set implementation-worker effort. The
-explicit Fable/Opus and Astra/Sol implementation adapters pin their workers to
-`xhigh`; changing that value is a deliberate adapter change rather than an
-exploration-tier escalation.
-
-CLI gate lanes are out of scope. Gate model and effort come from the confirmed feature policy, subject to
-host constraints; the exploration lane and the gate lane differ on
-purpose. The model names above are dated bindings, re-derived under the
-model-generation audit trigger in
-`heddle/resources/prompt-authoring-standards.md`.
+The explicit Fable/Opus and Astra/Sol implementation adapters keep their own
+worker models and `xhigh` effort. The confirmed feature policy selects gate
+models and effort, subject to host constraints. Revisit the exploration defaults
+under the [model-generation audit trigger](../../heddle/resources/prompt-authoring-standards.md#model-generation-audit-trigger).
 
 ## Applicability
 
@@ -491,5 +474,5 @@ After a fan-out returns, synthesize the briefs before acting on them:
 | Chaining sub-agents (output of A feeds B) | Sequential dependency eliminates parallelism benefit  | Run both reads in the IDE agent, or combine into one sub-agent |
 | Vague scope ("explore the codebase")      | Sub-agent wastes context discovering what to read     | Specify exact file paths and directories                       |
 | Re-exploring areas already in context     | Duplicates work the IDE agent already did             | Skip the sub-agent for familiar code                           |
-| Top-tier model for a retrieval brief      | Pays interpretation-grade cost for context gathering  | Spawn at the exploration tier (§ Model tier); escalate per call |
+| Using an implementation worker for a lookup | Applies the wrong model and write permissions | Use the read-only explorer and its [model settings](#model-tier) |
 | Delegating without independent useful work | Coordination adds cost without resolving uncertainty | Work directly unless a bounded source-backed report helps |

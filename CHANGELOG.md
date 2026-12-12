@@ -67,6 +67,10 @@ authority for the installed version.
 
 ### Changed
 
+- New review recommendations, all Codex gate defaults and the opt-in concept
+  review use `gpt-6.3-astra` at the existing reasoning efforts. Confirmed
+  policies keep their recorded models. This repository's Codex explorers also
+  use `gpt-6.3-astra`. The dedicated Sol implementation agent is unchanged.
 - The session-entry block that `heddle init` writes into `AGENTS.md` now ends
   with a sentence saying that a review session, which Heddle marks with
   `HEDDLE_AGENT_SESSION=gate`, is not a feature-work session and never runs

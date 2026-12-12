@@ -12,6 +12,7 @@ from tests.operational_model_helpers import read
 from tests.structured_review_helpers import finding
 from tests.tiering_helpers import (
     ASTRA,
+    ASTRA_XHIGH,
     FABLE,
     OPUS,
     RETIRED,
@@ -812,8 +813,8 @@ def test_ac6_batch_qualification_reuses_original_snapshot_then_refreshes_after_w
     [
         ("spec-review", "spec-review", ASTRA),
         ("plan-review", "plan-review", FABLE),
-        ("review-test-scaffolding", "scaffold", SOL_XHIGH),
-        ("milestone-review", "implement", SOL),
+        ("review-test-scaffolding", "scaffold", ASTRA_XHIGH),
+        ("milestone-review", "implement", {**SOL, "model": "gpt-6.1-sol"}),
         ("peer-review-sequential", "peer-review", OPUS),
         ("behavior-review", "peer-review", OPUS),
         ("complexity-review", "peer-review", SOL),

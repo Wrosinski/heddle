@@ -659,7 +659,7 @@ written. A driven specify session whose bound research has no approved concept
 authors one in the workspace brief, drafts against it and presents it at the
 specification checkpoint. Work whose spec or plan was drafted earlier keeps its
 documents; no retroactive concept is needed. The opt-in concept review defaults
-to GPT-6 Astra through the Codex CLI; a host without Codex uses the reviewer the
+to GPT-6.3 Astra through the Codex CLI; a host without Codex uses the reviewer the
 owner names.
 
 Every new feature now stops once at specify exit, after the documents are

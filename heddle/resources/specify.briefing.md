@@ -110,7 +110,7 @@ research and documents; do not demand a retroactive concept.
 
 Before approval, offer a concept review. Run it only when the owner opts in; in
 a driven session, only when a recorded owner resolution asks for it. By default
-the reviewer is GPT-6 Astra at `xhigh`, run directly through the Codex CLI
+the reviewer is GPT-6.3 Astra at `xhigh`, run directly through the Codex CLI
 rather than as a native gate.
 Before the provider call, check command execution and repository access with
 `codex sandbox -P :read-only -C <repo> -- git status --porcelain`.
@@ -120,7 +120,7 @@ pending: retain its exit status and stderr, and arrange host repair or an
 owner-authorized alternative. On Linux, `bwrap: loopback` can indicate an
 AppArmor denial during sandbox setup; an administrator should inspect the
 kernel log before changing host policy. After a successful preflight, launch:
-`codex exec --ephemeral --sandbox read-only -m gpt-6-astra -c 'model_reasoning_effort="xhigh"' -C <repo> -o <output> - < <prompt>`.
+`codex exec --ephemeral --sandbox read-only -m gpt-6.3-astra -c 'model_reasoning_effort="xhigh"' -C <repo> -o <output> - < <prompt>`.
 Without Codex, use the reviewer the owner names. Write the prompt for this
 feature: supply the brief and concept, name the related specs and code, and ask
 the reviewer to verify factual claims against the repository, challenge the

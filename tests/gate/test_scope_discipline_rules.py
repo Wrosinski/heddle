@@ -204,7 +204,7 @@ class TestL3ConceptNote:
         for anchor in (
             "Run it only when the owner opts in; in a driven session, only when "
             "a recorded owner resolution asks for it",
-            "codex exec --ephemeral --sandbox read-only -m gpt-6-astra",
+            "codex exec --ephemeral --sandbox read-only -m gpt-6.3-astra",
             "rather than as a native gate",
             "Without Codex, use the reviewer the owner names",
             "challenge the approach against the strongest alternative",
@@ -264,7 +264,7 @@ class TestL3ConceptNote:
         )
         for anchor in (
             "run it only when the owner opts in",
-            "codex exec --ephemeral --sandbox read-only -m gpt-6-astra",
+            "codex exec --ephemeral --sandbox read-only -m gpt-6.3-astra",
             'model_reasoning_effort="xhigh"',
             "rather than as a native gate",
             "This local preflight makes no provider call",

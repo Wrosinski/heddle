@@ -6,6 +6,8 @@ import re
 from collections.abc import Mapping
 from types import MappingProxyType
 
+DEFAULT_CODEX_REVIEW_MODEL = "gpt-6.3-astra"
+
 VALID_GATE_CLIS = frozenset({"claude", "codex", "antigravity"})
 VALID_OVERRIDE_AXES = frozenset({"cli", "model", "reasoning_effort"})
 VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})

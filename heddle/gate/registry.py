@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from heddle.contracts.gate_execution import DEFAULT_CODEX_REVIEW_MODEL
 from heddle.contracts.gates import (
     FINDING_PRODUCING_GATES as FINDING_PRODUCING_GATES,
 )
@@ -28,28 +29,21 @@ CLAUDE_FABLE_POLICY = GateLanePolicy(
     reasoning_effort="high",
     sandbox="auto",
 )
-CODEX_ASTRA_POLICY = GateLanePolicy(
-    cli="codex",
-    model="gpt-6-astra",
-    reasoning_effort="xhigh",
-    sandbox="danger-full-access",
-)
 CODEX_POLICY = GateLanePolicy(
     cli="codex",
-    model="gpt-6.1-sol",
+    model=DEFAULT_CODEX_REVIEW_MODEL,
     reasoning_effort="high",
     sandbox="danger-full-access",
 )
 CODEX_XHIGH_POLICY = GateLanePolicy(
     cli="codex",
-    model="gpt-6.1-sol",
+    model=DEFAULT_CODEX_REVIEW_MODEL,
     reasoning_effort="xhigh",
     sandbox="danger-full-access",
 )
-FABLE_ASTRA_LANE_POLICIES = (CLAUDE_FABLE_POLICY, CODEX_ASTRA_POLICY)
-OPUS_ASTRA_LANE_POLICIES = (CLAUDE_STANDARD_POLICY, CODEX_ASTRA_POLICY)
+FABLE_ASTRA_LANE_POLICIES = (CLAUDE_FABLE_POLICY, CODEX_XHIGH_POLICY)
+OPUS_ASTRA_LANE_POLICIES = (CLAUDE_STANDARD_POLICY, CODEX_XHIGH_POLICY)
 MILESTONE_LANE_POLICIES = (CLAUDE_STANDARD_POLICY, CODEX_POLICY)
-XHIGH_LANE_POLICIES = (CLAUDE_STANDARD_POLICY, CODEX_XHIGH_POLICY)
 
 GATES: dict[str, GateType] = {
     "spec-review": GateType(
@@ -117,7 +111,7 @@ GATES: dict[str, GateType] = {
         requires_milestone=False,
         requires_diff=False,
         supported_clis=ALL_CLIS,
-        lane_policies=XHIGH_LANE_POLICIES,
+        lane_policies=OPUS_ASTRA_LANE_POLICIES,
         tool_permissions=REVIEW_TOOLS,
         output_contract=review_output_contract("peer-review-sequential"),
         prompt_template="prompts/peer-review-sequential.md",

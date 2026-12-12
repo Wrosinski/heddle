@@ -72,14 +72,14 @@ The recommended reviewer defaults are:
 
 | Review role | Primary model / effort | Secondary model / effort | `secondary_rounds` |
 | --- | --- | --- | --- |
-| `spec-review` | `gpt-6-astra` / `xhigh` | `claude-fable-5-2` / `high` | `all` |
-| `plan-review` | `gpt-6-astra` / `xhigh` | `claude-fable-5-2` / `high` | `all` |
-| `review-test-scaffolding` | `claude-opus-5-5` / `xhigh` | Full: `gpt-6-astra` / `xhigh`; Light: none (suggested: `gpt-6-astra` / `xhigh`) | `all` when selected |
-| `milestone-review` | `claude-opus-5-5` / `xhigh` | Full: `gpt-6-astra` / `xhigh`; Light: none | Full: 1; Light: — |
+| `spec-review` | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `high` | `all` |
+| `plan-review` | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `high` | `all` |
+| `review-test-scaffolding` | `claude-opus-5-5` / `xhigh` | Full: `gpt-6.3-astra` / `xhigh`; Light: none (suggested: `gpt-6.3-astra` / `xhigh`) | `all` when selected |
+| `milestone-review` | `claude-opus-5-5` / `xhigh` | Full: `gpt-6.3-astra` / `xhigh`; Light: none | Full: 1; Light: — |
 | `peer-review-sequential` | `claude-opus-5-5` / `xhigh` | None | — |
-| `behavior-review` | `claude-opus-5-5` / `xhigh` | `gpt-6-astra` / `xhigh` | Full: `all`; Light: 1 (role off) |
+| `behavior-review` | `claude-opus-5-5` / `xhigh` | `gpt-6.3-astra` / `xhigh` | Full: `all`; Light: 1 (role off) |
 | `complexity-review` | `claude-opus-5-5` / `xhigh` | None | — |
-| `robustness-analysis` | `gpt-6-astra` / `xhigh` | `claude-fable-5-2` / `high` | 1 |
+| `robustness-analysis` | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `high` | 1 |
 
 The Full base selects the scaffolding secondary for every round, because
 tests that cannot fail have passed a single scaffolding reviewer. Under the

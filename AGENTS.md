@@ -14,6 +14,9 @@ A review session, which Heddle marks with `HEDDLE_AGENT_SESSION=gate`, is not a 
 
 Engineering preferences are governed by `docs/workflow/engineering-principles.md`.
 
+When spawning an explorer, select the model specified in the
+[exploration policy](docs/workflow/subagent-exploration-patterns.md#model-tier).
+
 Feature execution records stay local under the paths declared in
 `release/public-repository.toml`. Never stage or force-add those records.
 Keep proposals in the ignored proposal directory; publish maintained product

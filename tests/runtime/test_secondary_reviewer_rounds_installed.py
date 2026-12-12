@@ -30,7 +30,14 @@ from tests.secondary_rounds_helpers import (
 )
 from tests.structured_review_helpers import disposition as reviewer_disposition
 from tests.structured_review_helpers import finding, finding_ref
-from tests.tiering_helpers import FABLE, entry, prepare_input, snapshot, wire_policy
+from tests.tiering_helpers import (
+    ASTRA_XHIGH,
+    FABLE,
+    entry,
+    prepare_input,
+    snapshot,
+    wire_policy,
+)
 from tests.tiering_installed_helpers import (
     FEATURE,
     all_off,
@@ -54,7 +61,7 @@ pytestmark = [pytest.mark.acceptance, pytest.mark.e2e, pytest.mark.toolchain]
 
 SUGGESTION = {
     "role": "review-test-scaffolding",
-    "secondary": {"cli": "codex", "model": "gpt-6-astra", "reasoning_effort": "xhigh"},
+    "secondary": ASTRA_XHIGH,
     "secondary_rounds": "all",
 }
 
