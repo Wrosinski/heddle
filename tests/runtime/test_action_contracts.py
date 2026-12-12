@@ -549,7 +549,8 @@ def test_ac11_driver_consumes_action_variants_without_class_repair():
     """AC-11 structural red pin: no command-class repair remains in the loop."""
     from heddle.driver import loop
 
-    source = inspect.getsource(loop.run_loop)
+    # Check both the notice-collecting entry point and the action dispatch loop.
+    source = inspect.getsource(loop.run_loop) + inspect.getsource(loop._run_loop)
     assert "InterpretReview, ops.RecordReviewDisposition" not in source
     assert "AuthoringAction" in source and "DecisionAction" in source
 
