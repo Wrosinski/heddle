@@ -31,6 +31,7 @@ from heddle.contracts.feature_policy import (
     SecondarySuggestion,
 )
 from heddle.contracts.gate_execution import (
+    DEFAULT_ANTIGRAVITY_REVIEW_MODEL,
     DEFAULT_CODEX_REVIEW_MODEL,
     VALID_GATE_CLIS,
     VALID_REASONING_EFFORTS,
@@ -252,12 +253,13 @@ def recommend_policy(axes: FeatureAxes) -> Recommendation:
     base = _base(axes)
     astra = Reviewer("codex", DEFAULT_CODEX_REVIEW_MODEL, "xhigh")
     fable = Reviewer("claude", "claude-fable-5-2", "high")
+    neon = Reviewer("antigravity", DEFAULT_ANTIGRAVITY_REVIEW_MODEL, "high")
     opus = Reviewer("claude", "claude-opus-5-5", "xhigh")
     reviewers = {
         "spec-review": astra,
         "plan-review": astra,
         "review-test-scaffolding": opus,
-        "milestone-review": opus,
+        "milestone-review": neon,
         "peer-review-sequential": opus,
         "behavior-review": opus,
         "complexity-review": opus,
@@ -275,6 +277,8 @@ def recommend_policy(axes: FeatureAxes) -> Recommendation:
     if base == "full":
         secondary_reviewers["review-test-scaffolding"] = astra
         secondary_reviewers["milestone-review"] = astra
+    else:
+        secondary_reviewers["peer-review-sequential"] = neon
     # Secondaries that serve every round: iterative document reviews, and on
     # the full base behaviour review, which runs once per feature.
     every_round = {

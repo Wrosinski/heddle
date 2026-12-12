@@ -39,6 +39,7 @@ RETIRED = (
     "review-test-scaffolding-synthesis",
 )
 ASTRA_XHIGH = {"cli": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "xhigh"}
+NEON = {"cli": "antigravity", "model": "gemini-4-neon", "reasoning_effort": "high"}
 # Keep the older models in explicitly selected fixture policies.
 ASTRA = {"cli": "codex", "model": "gpt-6-astra", "reasoning_effort": "high"}
 FABLE = {"cli": "claude", "model": "claude-fable-5-2", "reasoning_effort": "high"}

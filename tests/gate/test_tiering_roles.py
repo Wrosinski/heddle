@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tests.tiering_helpers import ASTRA_XHIGH, FABLE, OPUS, RETIRED, ROLES
+from tests.tiering_helpers import ASTRA_XHIGH, FABLE, NEON, OPUS, RETIRED, ROLES
 from tests.tiering_review_helpers import ROLE_DIMENSIONS, review_content
 
 
@@ -54,11 +54,12 @@ def test_ac5_execution_matrix_resolves_recommended_primary_and_secondary_lanes()
                 "reasoning_effort": execution.reasoning_effort,
             } == reviewer
     for role in ROLES:
-        reviewer = (
-            codex[role]
-            if role in {"spec-review", "plan-review", "robustness-analysis"}
-            else claude[role]
-        )
+        if role == "milestone-review":
+            reviewer = NEON
+        elif role in {"spec-review", "plan-review", "robustness-analysis"}:
+            reviewer = codex[role]
+        else:
+            reviewer = claude[role]
         execution = resolve_gate_execution(
             GATES[role], GateInvocationOverrides()
         ).exec_config

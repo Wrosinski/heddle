@@ -277,8 +277,11 @@ its coverage and keep unperformed repository inspection pending.
 
 ## Use the Antigravity review lane
 
-The Antigravity CLI, `agy`, is an optional third review lane beside Claude
-Code and Codex. Heddle tests the lane with `agy` 1.5.19. The gate log records
+Both Light and Full recommend Gemini 4 Neon through the Antigravity CLI
+(`agy`) as the primary reviewer for every milestone. Light also recommends
+Neon as the secondary reviewer for the first round of sequential peer review.
+If your host lacks `agy`, choose available reviewers before confirming the
+policy. Heddle tests the lane with `agy` 1.5.19. The gate log records
 the version `agy` reports, and a different or unknown version only adds a
 warning there. `agy` updates itself when it runs, so set
 `AGY_CLI_DISABLE_AUTO_UPDATE=1` in the environment Heddle runs in to keep it on

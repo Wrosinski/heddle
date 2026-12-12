@@ -18,6 +18,7 @@ commands:
 agents:
   claude: true
   codex:  true
+  antigravity: true
 
 autopilot:
   # `flow: auto` refuses to drive without test_command. notify_command is

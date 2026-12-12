@@ -54,11 +54,11 @@ or stale. If you know Spec Kit, start with
   human completion handoff. Review limits and non-progress checks help keep
   repeated attempts under control.
 
-Heddle runs locally and keeps workflow records in your workspace. It integrates
-with installed Codex and Claude Code runners, and with the Antigravity CLI
-(`agy`) as an optional third review lane that the
-[host-integration guide](docs/workflow/host-integration.md#use-the-antigravity-review-lane)
-describes; model execution uses the selected provider.
+Heddle runs locally and keeps workflow records in your workspace. The
+recommended review policies use Codex, Claude Code and the
+[Antigravity CLI](docs/workflow/host-integration.md#use-the-antigravity-review-lane)
+(`agy`). Both policies recommend Gemini 4 Neon for milestone reviews.
+Choose reviewers that your host can run before confirming the policy.
 
 ## Try it in two minutes
 

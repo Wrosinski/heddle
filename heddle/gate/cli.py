@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from heddle.contracts.gate_execution import (
+    DEFAULT_ANTIGRAVITY_REVIEW_MODEL,
     DEFAULT_CODEX_REVIEW_MODEL,
     MODEL_FORMAT_ERROR,
     REASONING_EFFORT_DOMAIN_ERROR,
@@ -67,7 +68,7 @@ CLI_FALLBACKS = {
     ),
     "antigravity": GateExecutionConfig(
         cli="antigravity",
-        model="gemini-4-neon",
+        model=DEFAULT_ANTIGRAVITY_REVIEW_MODEL,
         reasoning_effort="high",
         sandbox="dangerously-skip-permissions",
     ),

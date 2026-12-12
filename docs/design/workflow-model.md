@@ -75,8 +75,8 @@ The recommended reviewer defaults are:
 | `spec-review` | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `high` | `all` |
 | `plan-review` | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `high` | `all` |
 | `review-test-scaffolding` | `claude-opus-5-5` / `xhigh` | Full: `gpt-6.3-astra` / `xhigh`; Light: none (suggested: `gpt-6.3-astra` / `xhigh`) | `all` when selected |
-| `milestone-review` | `claude-opus-5-5` / `xhigh` | Full: `gpt-6.3-astra` / `xhigh`; Light: none | Full: 1; Light: — |
-| `peer-review-sequential` | `claude-opus-5-5` / `xhigh` | None | — |
+| `milestone-review` | `gemini-4-neon` / `high` | Full: `gpt-6.3-astra` / `xhigh`; Light: none | Full: 1; Light: — |
+| `peer-review-sequential` | `claude-opus-5-5` / `xhigh` | Light: `gemini-4-neon` / `high`; Full: none (role off) | Light: 1; Full: — |
 | `behavior-review` | `claude-opus-5-5` / `xhigh` | `gpt-6.3-astra` / `xhigh` | Full: `all`; Light: 1 (role off) |
 | `complexity-review` | `claude-opus-5-5` / `xhigh` | None | — |
 | `robustness-analysis` | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `high` | 1 |
@@ -90,10 +90,14 @@ adds a milestone-review secondary for each milestone's first round, and runs
 the behaviour-review secondary in every round, so a second model verifies the
 fixes to the behaviour findings it raised.
 
-GPT models use Codex; Claude models use Claude Code. Apart from those Full-base
-secondaries and windows, these reviewer choices apply across scope, complexity
-and testability assessments. Those axes still select the Light or Full role
-schedule. Every active role is recommended in `convergence` mode with a minimum
+Gemini uses the [Antigravity CLI](../workflow/host-integration.md#use-the-antigravity-review-lane)
+(`agy`). GPT models use Codex and Claude models use Claude Code. Neon reviews
+every round of each milestone under both schedules. On Light, Neon also joins
+Opus for the first round of sequential peer review. Light requires at least
+seven feature-level calls plus one per milestone. Full requires at least nine
+feature-level calls plus two per milestone.
+
+Every active role is recommended in `convergence` mode with a minimum
 of one round, so no round limit stops a review by default and the call budget
 has no ceiling. Closure ends a review, or a no-progress stop, which every role
 has; spec, plan and scaffolding reviews also stop on no decrease, which
@@ -112,7 +116,7 @@ Claude Code reviewers get Read, Grep, Glob and Bash under
 `--permission-mode auto`: the read tools are pre-approved and Bash commands pass
 the auto-mode classifier. They inherit the operator's Claude settings. A Claude
 reviewer's commands time out after 600 s by default and 900 s at most; each
-attempt is capped at 500 turns and 50 USD. Gate runs of either CLI end after
+attempt is capped at 500 turns and 50 USD. Gate runs end after
 1200 s without stream activity and 2700 s overall.
 
 Claude Code's refusal fallback is switched off for every Claude launch, so a

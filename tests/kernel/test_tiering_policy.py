@@ -12,6 +12,7 @@ import pytest
 from tests.tiering_helpers import (
     ASTRA_XHIGH,
     FABLE,
+    NEON,
     OPUS,
     ROLES,
     SOL_XHIGH,
@@ -82,7 +83,7 @@ def test_ac2_all_axis_boundaries_recommend_the_declared_base(
         "spec-review": ASTRA_XHIGH,
         "plan-review": ASTRA_XHIGH,
         "review-test-scaffolding": OPUS,
-        "milestone-review": OPUS,
+        "milestone-review": NEON,
         "peer-review-sequential": OPUS,
         "behavior-review": OPUS,
         "complexity-review": OPUS,
@@ -93,12 +94,10 @@ def test_ac2_all_axis_boundaries_recommend_the_declared_base(
         "plan-review": FABLE_HIGH,
         "behavior-review": ASTRA_XHIGH,
         "robustness-analysis": FABLE_HIGH,
-        # The full base reviews scaffolded tests and milestones with a second
-        # model.
         **(
             {"review-test-scaffolding": ASTRA_XHIGH, "milestone-review": ASTRA_XHIGH}
             if base == "full"
-            else {}
+            else {"peer-review-sequential": NEON}
         ),
     }
     every_round = {"spec-review", "plan-review"} | (
@@ -127,7 +126,7 @@ def test_ac2_all_axis_boundaries_recommend_the_declared_base(
             overrides={row.role: row for row in result.entries},
         )
     )
-    assert effective.budget.feature_minimum == (6 if base == "light" else 9)
+    assert effective.budget.feature_minimum == (7 if base == "light" else 9)
     # The full base's milestone secondary serves each milestone's first round.
     assert effective.budget.per_milestone_minimum == (1 if base == "light" else 2)
     # AC-7: convergence sets no call ceiling.
@@ -149,7 +148,7 @@ def test_ac2_large_high_default_roles_tuples_and_dual_first_schedule():
     assert rows["review-test-scaffolding"].secondary_rounds == "all"
     assert result.suggestions == ()
     assert asdict(rows["review-test-scaffolding"].primary) == OPUS
-    assert asdict(rows["milestone-review"].primary) == OPUS
+    assert asdict(rows["milestone-review"].primary) == NEON
     assert asdict(rows["milestone-review"].secondary) == ASTRA_XHIGH
     assert rows["milestone-review"].secondary_rounds == 1
     assert asdict(rows["behavior-review"].primary) == OPUS
@@ -670,7 +669,6 @@ def test_ac8_suggestions_name_the_scaffolding_secondary_without_selecting_it():
 # antigravity-reviewer-lane-v1, milestone m2 (AC-4, AC-5). Model validation
 # applies to new selections at policy confirmation; stored history decodes as
 # today (`heddle.kernel.feature_policy._reviewer` stays unchanged).
-NEON = {"cli": "antigravity", "model": "gemini-4-neon", "reasoning_effort": "high"}
 CODEX_GEMINI = {"cli": "codex", "model": "gemini-4-neon", "reasoning_effort": "high"}
 CLAUDE_GEMINI = {
     "cli": "claude",

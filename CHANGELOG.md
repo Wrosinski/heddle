@@ -67,8 +67,12 @@ authority for the installed version.
 
 ### Changed
 
-- New review recommendations, all Codex gate defaults and the opt-in concept
-  review use `gpt-6.3-astra` at the existing reasoning efforts. Confirmed
+- Light and Full recommend `gemini-4-neon` at `high` as the primary milestone
+  reviewer through `agy`. Full keeps Astra as the first-round secondary on
+  each milestone. Light adds Neon to the first round of sequential peer
+  review alongside Opus. Existing confirmed policies are unchanged.
+- New Codex review recommendations, all Codex gate defaults and the opt-in
+  concept review use `gpt-6.3-astra` at the existing reasoning efforts. Confirmed
   policies keep their recorded models. This repository's Codex explorers also
   use `gpt-6.3-astra`. The dedicated Sol implementation agent is unchanged.
 - The session-entry block that `heddle init` writes into `AGENTS.md` now ends

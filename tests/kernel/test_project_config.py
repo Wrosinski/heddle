@@ -344,7 +344,11 @@ class TestAC3SeamRetired:
             "lint": ".venv/bin/ruff check heddle/ tests/",
             "typecheck": ".venv/bin/mypy heddle",
         }
-        assert dict(config.agents) == {"claude": True, "codex": True}
+        assert dict(config.agents) == {
+            "claude": True,
+            "codex": True,
+            "antigravity": True,
+        }
         # gates deliberately omitted — no host narrowing; the tier matrix
         # alone governs (Decision Log).
         assert config.gates_enabled is None

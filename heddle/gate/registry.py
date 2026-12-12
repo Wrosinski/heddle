@@ -101,7 +101,7 @@ GATES: dict[str, GateType] = {
         milestone_output_naming=True,
         context_builders=("milestone",),
         preflight_applicable=True,
-        default_cli="claude",
+        default_cli="antigravity",
     ),
     "peer-review-sequential": GateType(
         name="peer-review-sequential",
