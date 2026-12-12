@@ -37,6 +37,9 @@ from heddle.contracts.gate_execution import (
     VALID_REASONING_EFFORTS,
 )
 
+NEON_REVIEWER = Reviewer("antigravity", DEFAULT_ANTIGRAVITY_REVIEW_MODEL, "high")
+OPUS_REVIEWER = Reviewer("claude", "claude-opus-5-5", "xhigh")
+
 
 class ReviewAllowancePolicyError(ValueError):
     """The requested allowance belongs on the complete policy surface."""
@@ -253,8 +256,8 @@ def recommend_policy(axes: FeatureAxes) -> Recommendation:
     base = _base(axes)
     astra = Reviewer("codex", DEFAULT_CODEX_REVIEW_MODEL, "xhigh")
     fable = Reviewer("claude", "claude-fable-5-2", "high")
-    neon = Reviewer("antigravity", DEFAULT_ANTIGRAVITY_REVIEW_MODEL, "high")
-    opus = Reviewer("claude", "claude-opus-5-5", "xhigh")
+    neon = NEON_REVIEWER
+    opus = OPUS_REVIEWER
     reviewers = {
         "spec-review": astra,
         "plan-review": astra,

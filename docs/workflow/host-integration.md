@@ -346,11 +346,20 @@ lane. A `heddle run-gates` batch holding such a slot is refused whole, and
 `heddle drive` stops there. C0 control characters other than tab and line
 endings, such as U+0007, may reach the reviewer altered.
 
-The lane's other failures are hard too, never retried or rerun on another
-model: `antigravity-quota` and `antigravity-api-error` for errors `agy`
-reports, and `model-substituted` when a different model answered. Each
-reason reaches `heddle run-gate`, a `heddle run-gates` member's result and
-`heddle drive`'s stop with its remedy from the gate failure guide. The gate log
+When `agy` reports `antigravity-quota` for the default Neon reviewer,
+Heddle records the failure and applies the following rules for that round.
+
+- On a milestone, `claude-opus-5-5` at `xhigh` replaces the Neon primary.
+  Full keeps its scheduled Astra secondary. Opus must be enabled and available.
+- On sequential peer review with the default Opus primary, Heddle skips the
+  Neon secondary. The primary must complete and runs only once.
+
+The gate result and `heddle drive` carry a `model-fallback` notice naming the
+failed run and the change. Feature-scoped `status` and `orient` repeat it.
+The next round uses the confirmed schedule. Other slots, including a custom
+milestone with a Claude secondary, fail on quota exhaustion. Other failures
+such as `antigravity-api-error` and `model-substituted` stop the run with a
+remedy from the gate failure guide. The gate log
 keeps a redacted record of every tool call the reviewer made. Heddle marks the
 processes of each launch and stops any that outlive it, including those of a
 crashed earlier run; a process it cannot identify or stop is a warning and

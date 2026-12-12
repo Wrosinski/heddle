@@ -23,8 +23,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.tiering_helpers import ASTRA_XHIGH, OPUS, entry
 from tests.tiering_helpers import FABLE as FABLE
-from tests.tiering_helpers import entry
 from tests.tiering_review_helpers import V7_FEATURE, current_host, review_content
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +37,13 @@ CEILING = 250_000
 MARKER = "HEDDLE_AGENT_SESSION"
 DATA_DIR = Path.home() / ".gemini" / "antigravity-cli"
 CONVERSATION = "c0ffee00-0000-4000-8000-000000000001"
-ROLES = ("spec-review", "milestone-review", "behavior-review", "complexity-review")
+ROLES = (
+    "spec-review",
+    "milestone-review",
+    "behavior-review",
+    "complexity-review",
+    "peer-review-sequential",
+)
 WRAPPER_TAG = "</USER_REQUEST>"
 SPEC = "spec-review"
 
@@ -1337,6 +1343,200 @@ def test_quota_refusal_is_recorded_without_review_credit(tmp_path, monkeypatch, 
     assert_hard_failure(state_path, agy, "antigravity-quota", "AC-11")
     assert summary_for(state_path)["agy_version"]["reported"] == OTHER_VERSION
     assert "AgyVersionWarning:" in gate_log(state_path)
+
+
+def _quota_notice(result, run_id):
+    (note,) = [row for row in result.diagnostics if row.code == "model-fallback"]
+    assert all(
+        word in note.message for word in ("Gemini quota", "Neon", "Opus", run_id)
+    )
+    return note
+
+
+@pytest.mark.parametrize("secondary", [None, ASTRA_XHIGH], ids=["light", "full"])
+def test_neon_quota_moves_only_the_milestone_primary_to_opus(
+    tmp_path, monkeypatch, agy, secondary
+):
+    from heddle.contracts import operations as ops
+    from heddle.runtime.application import execute
+
+    role = "milestone-review"
+    _, path = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="implement",
+        overrides={role: entry(role, primary=NEON, secondary=secondary)},
+    )
+    agy.scenario([init_event(), quota_line("RESOURCE_EXHAUSTED", False), {"$exit": 3}])
+    result = run_gate(role)
+    assert result.ok, result.to_envelope()
+    failed, accepted = gate_rows(path)
+    assert failed["failure_reason"] == "antigravity-quota"
+    assert result.data["fallback_from"]["run_id"] == failed["run_id"]
+    assert failed["reviewer_slot"] == accepted["reviewer_slot"] == "primary"
+    assert failed["round_number"] == accepted["round_number"] == 1
+    assert {k: accepted["execution_config"][k] for k in OPUS} == OPUS
+    note = _quota_notice(result, failed["run_id"])
+    assert "m1" in note.message
+    status = execute(ops.Status(feature=V7_FEATURE))
+    assert note in status.diagnostics
+    row = next(
+        r
+        for r in status.data["review_closure"]["assignments"]
+        if r["role"] == role and r["scope"] == "m1"
+    )
+    assert row["calls_completed"] == 1
+    assert row["missing_slots"] == (["secondary"] if secondary else [])
+    if secondary:
+        assert any(secondary["model"] in a.command for a in status.next_actions)
+    cached = run_gate(role, OPUS)
+    assert cached.ok and cached.data["cached"]
+    assert note in cached.diagnostics
+    assert cached.data["run_id"] == accepted["run_id"]
+    assert len(agy.claude_calls()) == len(agy.launches()) == 1
+    if not secondary:
+        from tests.tiering_review_helpers import dispose, disposition
+
+        assert dispose(
+            path, [disposition(accepted["run_id"], "@coverage", status="settled")]
+        ).ok
+        opened = execute(
+            ops.ReviewRoundOpen(
+                feature=V7_FEATURE,
+                expect_revision=yaml.safe_load(path.read_text())["revision"],
+                payload={
+                    "schema": "heddle.review-round-input/v1",
+                    "role": role,
+                    "scope": "m1",
+                    "purpose": "verification",
+                    "reason": "Recheck the changed implementation",
+                },
+            )
+        )
+        assert opened.ok, opened.to_envelope()
+        preview = execute(ops.ShowPrompt(role, feature=V7_FEATURE))
+        assert preview.data["execution"]["model"] == NEON["model"]
+
+
+def test_neon_quota_in_full_batch_keeps_astra_and_retries_only_opus(
+    tmp_path, monkeypatch, agy
+):
+    from heddle.contracts import operations as ops
+    from heddle.gate import entry as engine
+    from heddle.runtime.application import execute
+    from tests.concurrent_review_helpers import canonical_outcome
+
+    role = "milestone-review"
+    _, path = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="implement",
+        overrides={role: entry(role, primary=NEON, secondary=ASTRA_XHIGH)},
+    )
+    run = engine.run_gate_for_runtime
+
+    def controlled(gate_type, context, *, feature, **kwargs):
+        if context.reviewer_slot == "secondary":
+            return canonical_outcome(gate_type, context, feature)
+        return run(gate_type, context, feature=feature, **kwargs)
+
+    monkeypatch.setattr(engine, "run_gate_for_runtime", controlled)
+    agy.scenario([init_event(), quota_line("RESOURCE_EXHAUSTED", False), {"$exit": 3}])
+    (agy.root / "reviews.json").write_text("{}")
+    result = execute(ops.RunGates(feature=V7_FEATURE))
+    assert not result.ok
+    failed, astra, opus = gate_rows(path)
+    assert astra["reviewer_slot"] == "secondary" and astra["cli"] == "codex"
+    assert opus["reviewer_slot"] == "primary" and opus["cli"] == "claude"
+    assert opus["verdict"]["status"] == "error"
+    note = _quota_notice(result, failed["run_id"])
+    (retry,) = result.next_actions
+    assert "--cli claude --model claude-opus-5-5" in retry.command
+    (agy.root / "reviews.json").write_text(json.dumps(agy.reviews))
+    retried = execute(retry.action.operation)
+    assert retried.ok and note in retried.diagnostics
+    assert len(agy.launches()) == 1 and len(agy.claude_calls()) == 2
+
+
+@pytest.mark.parametrize("primary_fails", [False, True])
+def test_neon_quota_skips_peer_secondary_without_repeating_or_crediting_opus(
+    tmp_path, monkeypatch, agy, primary_fails
+):
+    from heddle.contracts import operations as ops
+    from heddle.runtime.application import execute
+    from tests.tiering_review_helpers import dispose, disposition, review_status
+
+    role = "peer-review-sequential"
+    _, path = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="peer-review",
+        overrides={role: entry(role, primary=OPUS, secondary=NEON)},
+    )
+    agy.scenario([init_event(), quota_line("RESOURCE_EXHAUSTED", False), {"$exit": 3}])
+    if primary_fails:
+        (agy.root / "reviews.json").write_text("{}")
+    result = execute(ops.RunGates(feature=V7_FEATURE))
+    assert result.ok != primary_fails, result.to_envelope()
+    assert len(agy.claude_calls()) == len(agy.launches()) == 1
+    primary, secondary = gate_rows(path)
+    assert primary["execution_config"]["model"] == OPUS["model"]
+    assert secondary["failure_reason"] == "antigravity-quota"
+    member = batch_member(result, "secondary")
+    assert member["fallback"]["status"] == "quota-skipped"
+    assert member["fallback"]["run_id"] is None
+    assert member["next_actions"] == []
+    note = _quota_notice(result, secondary["run_id"])
+    assert "skipped" in note.message
+    assert note in execute(ops.Orient(feature=V7_FEATURE)).diagnostics
+    row = review_status(path, role=role)
+    if primary_fails:
+        assert row["missing_slots"] == ["primary"] and row["calls_completed"] == 0
+        assert any(OPUS["model"] in a.command for a in result.next_actions)
+        assert all(NEON["model"] not in a.command for a in result.next_actions)
+    else:
+        assert row["missing_slots"] == [] and row["calls_completed"] == 1
+        assert dispose(
+            path, [disposition(primary["run_id"], "@coverage", status="settled")]
+        ).ok
+        assert review_status(path, role=role)["next_step"] == "closed"
+
+
+def test_neon_quota_before_peer_primary_still_requires_opus(tmp_path, monkeypatch, agy):
+    from tests.tiering_review_helpers import review_status
+
+    role = "peer-review-sequential"
+    _, path = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="peer-review",
+        overrides={role: entry(role, primary=OPUS, secondary=NEON)},
+    )
+    agy.scenario([init_event(), quota_line("RESOURCE_EXHAUSTED", False), {"$exit": 3}])
+    result = run_gate(role)
+    assert result.ok and result.data["status"] == "quota-skipped"
+    _quota_notice(result, gate_rows(path)[0]["run_id"])
+    assert review_status(path, role=role)["missing_slots"] == ["primary"]
+    assert not agy.claude_calls()
+    assert not run_gate(role).ok
+    assert run_gate(role, OPUS).ok
+    assert len(agy.claude_calls()) == len(agy.launches()) == 1
+
+
+def test_neon_api_failure_keeps_milestone_on_neon(tmp_path, monkeypatch, agy):
+    role = "milestone-review"
+    _, path = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="implement",
+        overrides={role: entry(role, primary=NEON)},
+    )
+    agy.scenario([init_event(), quota_line("UNAVAILABLE", True), {"$exit": 3}])
+    result = run_gate(role)
+    assert not result.ok
+    assert gate_rows(path)[0]["failure_reason"] == "antigravity-api-error"
+    assert not agy.claude_calls()
+    assert not any(note.code == "model-fallback" for note in result.diagnostics)
 
 
 PEER = ("behavior-review", "complexity-review")

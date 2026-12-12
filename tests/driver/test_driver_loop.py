@@ -1504,6 +1504,42 @@ def _stub_drive_sessions(monkeypatch) -> dict[str, list]:
     return seen
 
 
+def test_drive_reports_neon_quota_when_it_continues_after_peer_review(
+    run_cli, tmp_path, monkeypatch
+):
+    from heddle.contracts import operations as ops
+    from heddle.contracts.result import NextAction
+    from heddle.driver import loop
+    from tests.gate.test_antigravity_runner import init_event, install_agy, quota_line
+    from tests.tiering_helpers import NEON, OPUS, entry
+    from tests.tiering_review_helpers import V7_FEATURE, current_host
+
+    role = "peer-review-sequential"
+    agy = install_agy(tmp_path, monkeypatch)
+    current_host(
+        tmp_path,
+        monkeypatch,
+        stage="peer-review",
+        overrides={role: entry(role, primary=OPUS, secondary=NEON)},
+    )
+    agy.scenario([init_event(), quota_line("RESOURCE_EXHAUSTED", False), {"$exit": 3}])
+    _stub_drive_sessions(monkeypatch)
+
+    def bounded_drive(_config, snapshot, _problem):
+        if snapshot.state.gates:
+            assert loop._required_gate_lanes(snapshot) == {"claude"}
+            return loop._success(snapshot, "until-reached")
+        command = ops.CommandAction(ops.RunGates(feature=V7_FEATURE))
+        return NextAction(command, "Run both peer slots"), None
+
+    monkeypatch.setattr(loop, "_next_command", bounded_drive)
+    code, out, err = run_cli(["drive", "--feature", V7_FEATURE])
+    assert code == 0, (out, err)
+    assert "until-reached" in out and out.count("Gemini quota") == 1
+    assert "Neon" in out and "Opus" in out and "skipped" in out
+    assert len(agy.claude_calls()) == len(agy.launches()) == 1
+
+
 AC19_DRIVE_PATHS = (
     ("antigravity-quota", "run-gate"),
     ("antigravity-api-error", "run-gates"),

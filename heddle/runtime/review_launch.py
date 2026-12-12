@@ -143,19 +143,20 @@ def launch_set(
             )
             continue
         current = core.launch_round(state, assignment)
+        active = core.serving_slots(state, assignment, current)
         missing = (
             set(row["missing_slots"])
             if assignment.rounds
-            else {slot.name for slot in current.slots}
+            else {slot.name for slot in active}
         )
-        for position, slot in enumerate(current.slots):
+        for position, slot in enumerate(active):
             if slot.name not in missing:
                 excluded.append(
                     LaunchExclusion(operation.gate, scope, slot.name, "slot-recorded")
                 )
                 continue
             # The reviewer serving this round, model fallback included.
-            reviewer = core.serving_reviewer(state, assignment, current, slot)
+            reviewer = slot.reviewer
             try:
                 resolve_invocation(
                     snapshot,

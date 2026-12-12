@@ -97,7 +97,7 @@ from heddle.kernel.source_manifest import (
     evidence_reference,
     normalize_paths,
 )
-from heddle.kernel.state import StateFile, parse_state_document
+from heddle.kernel.state import GateRun, StateFile, parse_state_document
 from heddle.kernel.verification import VerificationFreshness
 from heddle.runtime.clock import utc_now_minutes
 from heddle.runtime.diagnostics import (
@@ -118,6 +118,33 @@ from heddle.runtime.state_store import (
     read_state_document,
 )
 from heddle.runtime.write_args import parse_write_args, usage_failure
+
+
+def quota_note(assignment: ReviewAssignment, failed: GateRun) -> Diagnostic:
+    if failed.reviewer_slot == "primary":
+        review = f"milestone {assignment.scope}"
+        action = "Opus replaces Neon as the primary reviewer"
+    else:
+        review = "sequential peer review"
+        action = "The Neon secondary is skipped and only the Opus primary is required"
+    return Diagnostic(
+        Severity.ADVISORY,
+        "model-fallback",
+        f"Gemini quota exhausted during {review}, round {failed.round_number} "
+        f"(run {failed.run_id}). {action}.",
+    )
+
+
+def quota_notes(state: StateFile) -> tuple[Diagnostic, ...]:
+    """Reconstruct notices from recorded failures, including interrupted launches."""
+    notes = []
+    for assignment in state.review_assignments.assignments:
+        runs = core.assignment_runs(state, assignment)
+        for row in assignment.rounds:
+            failure = core.neon_quota_failure(runs, assignment, row)
+            if failure is not None:
+                notes.append(quota_note(assignment, failure))
+    return tuple(notes)
 
 
 def _slot_refusal(
@@ -175,10 +202,11 @@ def resolve_invocation(
         raise core.invalid("no current or retained milestone duty needs this review")
     assignment = core.assignment_for(state, gate_type.name, scope)
     row = core.launch_round(state, assignment)
-    slot = next(
+    active = core.serving_slots(state, assignment, row)
+    selected = next(
         (
             s
-            for s in row.slots
+            for s in active
             if (
                 overrides.cli is None
                 and s.name == "primary"
@@ -187,11 +215,20 @@ def resolve_invocation(
         ),
         None,
     )
-    if slot is None:
-        raise _slot_refusal(state, gate_type.name, row, overrides.cli)
+    if selected is None:
+        if overrides.cli == "antigravity" and active != row.slots:
+            failure = core.neon_quota_failure(
+                core.assignment_runs(state, assignment), assignment, row
+            )
+            if failure is not None:
+                raise core.invalid(quota_note(assignment, failure).message)
+        raise _slot_refusal(
+            state, gate_type.name, replace(row, slots=active), overrides.cli
+        )
     # After the frozen reviewer fails for a provider reason in this round, its
     # model fallback serves the slot, and explicit axes must name the fallback.
-    reviewer = core.serving_reviewer(state, assignment, row, slot)
+    slot = next(s for s in row.slots if s.name == selected.name)
+    reviewer = selected.reviewer
     # A named model other than the slot's own is a new selection, so the
     # naming rule's remedy outranks the generic tuple mismatch below. Routed
     # slot commands name the confirmed tuple itself; that selects nothing new.
@@ -200,7 +237,7 @@ def resolve_invocation(
         reviewer.model,
     }:
         refusal = model_selection_refusal(
-            slot.reviewer.cli, overrides.model, effort_axis="--reasoning-effort"
+            reviewer.cli, overrides.model, effort_axis="--reasoning-effort"
         )
         if refusal is not None:
             raise KernelError(code="usage", message=refusal[0], hint=refusal[1])
@@ -550,10 +587,11 @@ def validate_retained_access(
             round_ = assignment.rounds[row.round_number - 1]
             slot = next(s for s in round_.slots if s.name == row.reviewer_slot)
             invocation = capture.invocation
-            reviewers = (
-                slot.reviewer,
-                core.serving_reviewer(state, assignment, round_, slot),
-            )
+            reviewers = [slot.reviewer] + [
+                s.reviewer
+                for s in core.serving_slots(state, assignment, round_)
+                if s.name == slot.name
+            ]
             if (invocation.feature, invocation.gate, invocation.scope) != (
                 access.feature,
                 assignment.role,
@@ -2477,8 +2515,9 @@ def next_action(snapshot: FeatureSnapshot, row: dict[str, Any]) -> NextAction:
         assignment = core.assignment_for(snapshot.state, row["role"], row["scope"])
         current = core.launch_round(snapshot.state, assignment)
         missing = row["missing_slots"] or ["primary"]
-        slot = next(s for s in current.slots if s.name in missing)
-        reviewer = core.serving_reviewer(snapshot.state, assignment, current, slot)
+        active = core.serving_slots(snapshot.state, assignment, current)
+        slot = next(s for s in active if s.name in missing)
+        reviewer = slot.reviewer
         return NextAction(
             ops.CommandAction(
                 ops.RunGate(row["role"], feature=snapshot.feature, **asdict(reviewer))

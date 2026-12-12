@@ -45,9 +45,8 @@ authority for the installed version.
   `antigravity-input-too-large`, which names the size, the ceiling and the
   policy amendment that moves the slot to another lane.
   `antigravity-quota` and `antigravity-api-error` are the lane's other new
-  failure reasons, each with a gate failure guide entry. Neither is retried or
-  rerun on another model. A review in which `agy` compacted its context is
-  credited, as on the Claude and Codex lanes.
+  failure reasons, each with a gate failure guide entry. A review in which
+  `agy` compacted its context is credited, as on the Claude and Codex lanes.
 - Every review launch records its context window in the gate summary's new
   `context` field and in the gate log: the compaction threshold in effect,
   whether the lane reports compaction, each compaction with its context size
@@ -71,6 +70,11 @@ authority for the installed version.
   reviewer through `agy`. Full keeps Astra as the first-round secondary on
   each milestone. Light adds Neon to the first round of sequential peer
   review alongside Opus. Existing confirmed policies are unchanged.
+- If Neon exhausts Gemini quota, Opus takes the milestone primary for that
+  round. Full keeps its scheduled Astra review. Sequential peer review with
+  an Opus primary skips the Neon secondary and requires only Opus. Heddle
+  records the failed attempt and reports the change in the gate result,
+  `drive`, `status` and `orient`. Other provider errors still fail the run.
 - New Codex review recommendations, all Codex gate defaults and the opt-in
   concept review use `gpt-6.3-astra` at the existing reasoning efforts. Confirmed
   policies keep their recorded models. This repository's Codex explorers also

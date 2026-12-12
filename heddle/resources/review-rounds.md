@@ -9,6 +9,12 @@ no decrease for spec, plan and scaffolding reviews. A confirmed `upper-limit`
 adds a round-limit stop; a round past it needs the owner's continuation and
 allowance.
 
+Always tell the user when a `model-fallback` notice reports Gemini quota
+exhaustion. Name the affected milestone and round where Opus replaced Neon,
+or say that sequential peer review skipped Neon and required only Opus.
+Report this even when the review succeeds. The next round follows the
+confirmed schedule.
+
 Open another verification round when the latest round's findings, or a change
 since that round, need a reviewer to look again. Weigh what changed, the
 severity of the findings it touches and whether rerun proof covers it. A

@@ -58,7 +58,7 @@ class FailureReason(StrEnum):
     REVIEWED_SOURCE_UNAVAILABLE = "reviewed-source-unavailable"
     REFUSAL = "model-refusal"
     MODEL_SUBSTITUTED = "model-substituted"
-    # The Antigravity lane's hard failures (none falls back or retries).
+    # The runner fails without retry. A recorded quota error can change the round.
     ANTIGRAVITY_QUOTA = "antigravity-quota"
     ANTIGRAVITY_API_ERROR = "antigravity-api-error"
     ANTIGRAVITY_CONTEXT_COMPACTED = "antigravity-context-compacted"

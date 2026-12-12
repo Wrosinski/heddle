@@ -31,7 +31,7 @@ or was refused: follow its `error` and the matching entry below.
 
 Claude Code's own refusal fallback is switched off for every gate and drive
 session, so a refusal fails the call instead of finishing on another model.
-Heddle's single model fallback replaces it: when a slot's reviewer on
+When a slot's reviewer on
 `claude-fable-5-2` fails for a provider reason, the same command reruns that
 slot once on `claude-opus-5-5` at `xhigh`. Provider reasons are
 `model-refusal`, `model-substituted`, `unsupported-model`,
@@ -386,9 +386,9 @@ separate native stop-resolution and round-open route afterward.
 
 **Status:** emitted
 
-**Evidence:** The Antigravity stream carries an `AGY_ERROR:` line that reports quota or resource exhaustion, such as status `RESOURCE_EXHAUSTED`. The gate log's `AgyOutcome:` line quotes it. The run is a hard failure: nothing is retained for interpretation, retried, or rerun on another model.
+**Evidence:** The Antigravity stream carries an `AGY_ERROR:` line that reports quota or resource exhaustion, such as status `RESOURCE_EXHAUSTED`. The gate log's `AgyOutcome:` line quotes it. The failed run earns no review credit.
 
-**Remedy:** Wait for the account's Antigravity quota to reset, or raise it, then rerun the same gate. Do not move the slot to another lane or model without an explicit policy change.
+**Remedy:** For the default Neon milestone primary, Heddle reruns the slot on `claude-opus-5-5` at `xhigh` and keeps any scheduled Astra secondary. For a Neon secondary in sequential peer review with the default Opus primary, Heddle reports `quota-skipped` and requires only Opus. Follow readiness for any outstanding work. Always tell the user which review changed and why, even when Opus succeeded. These exceptions last one round. For other selections, wait for quota to reset or raise it before retrying.
 
 ## `antigravity-api-error`
 

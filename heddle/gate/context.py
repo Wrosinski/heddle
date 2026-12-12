@@ -127,15 +127,15 @@ def build_context_from_snapshot(
     from heddle.kernel.review_assignments import (
         assignment_for,
         launch_round,
+        serving_slots,
         verification_targets,
     )
 
     assignment = assignment_for(snapshot.state, gate_type.name, scope)
     assignment_round = launch_round(snapshot.state, assignment)
     targets = verification_targets(snapshot.state, assignment, assignment_round)
-    reviewer_slot = next(
-        (s.name for s in assignment_round.slots if s.reviewer.cli == cli), None
-    )
+    active = serving_slots(snapshot.state, assignment, assignment_round)
+    reviewer_slot = next((s.name for s in active if s.reviewer.cli == cli), None)
     assignment_context = json.dumps(
         {
             "assignment_id": assignment.id,

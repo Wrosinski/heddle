@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -51,7 +51,7 @@ from heddle.contracts.review_assignments import (
     parse_review_attempt,
     review_attempt_document,
 )
-from heddle.kernel.feature_policy import secondary_serves
+from heddle.kernel.feature_policy import NEON_REVIEWER, OPUS_REVIEWER, secondary_serves
 from heddle.kernel.project_config import KernelError
 from heddle.kernel.review_closure import assess_review_closure
 from heddle.kernel.source_manifest import decode_evidence_reference, normalize_paths
@@ -1223,16 +1223,63 @@ def round_reviewer(
     return reviewer
 
 
-def serving_reviewer(
-    state: StateFile,
+def neon_quota_failure(
+    runs: Iterable[GateRun], assignment: ReviewAssignment, row: AssignmentRound
+) -> GateRun | None:
+    """Find the quota event that changes this round's required reviewers."""
+    reviewers = {slot.name: slot.reviewer for slot in row.slots}
+    if assignment.role == "milestone-review" and not any(
+        reviewer.cli == OPUS_REVIEWER.cli for reviewer in reviewers.values()
+    ):
+        target = "primary"
+    elif (
+        assignment.role == "peer-review-sequential"
+        and reviewers.get("primary") == OPUS_REVIEWER
+    ):
+        target = "secondary"
+    else:
+        return None
+    if reviewers.get(target) != NEON_REVIEWER:
+        return None
+    failure = None
+    for run in runs:
+        if (
+            run.assignment_id == assignment.id
+            and run.round_number == row.number
+            and run.reviewer_slot == target
+            and _executed_by(run.execution_config or {}, NEON_REVIEWER)
+        ):
+            if run.verdict.get("status") != "error":
+                # Preserve a Neon review completed under the old retry rule.
+                return None
+            if run.failure_reason == "antigravity-quota":
+                failure = run
+    return failure
+
+
+def _serving_slots(
+    runs: Sequence[GateRun],
     assignment: ReviewAssignment,
     row: AssignmentRound,
-    slot: ReviewerSlot,
-) -> Reviewer:
-    """The reviewer that runs ``slot`` next in ``row``, model fallback included."""
-    return round_reviewer(
-        assignment_runs(state, assignment), assignment.id, row.number, slot
-    )
+) -> tuple[ReviewerSlot, ...]:
+    failure = neon_quota_failure(runs, assignment, row)
+    slots = []
+    for slot in row.slots:
+        if failure is not None and slot.name == failure.reviewer_slot:
+            if slot.name == "secondary":
+                continue  # Opus is already required. No second review is credited.
+            reviewer = OPUS_REVIEWER
+        else:
+            reviewer = round_reviewer(runs, assignment.id, row.number, slot)
+        slots.append(ReviewerSlot(slot.name, reviewer))
+    return tuple(slots)
+
+
+def serving_slots(
+    state: StateFile, assignment: ReviewAssignment, row: AssignmentRound
+) -> tuple[ReviewerSlot, ...]:
+    """Project the active duties without rewriting the frozen round or policy."""
+    return _serving_slots(assignment_runs(state, assignment), assignment, row)
 
 
 def assignment_runs(state: StateFile, assignment: ReviewAssignment) -> list[GateRun]:
@@ -1281,20 +1328,11 @@ def inspection_identity(
     del origin
     run = source_run(state, run_id)
     frozen = _frozen_reviewer(state, run)
-    if frozen is not None:
-        fallback = model_fallback(frozen.cli, frozen.model)
-        if fallback is not None and _executed_by(
-            run.execution_config or {}, Reviewer(frozen.cli, *fallback)
-        ):
-            return json.dumps(
-                {
-                    "cli": frozen.cli,
-                    "model": frozen.model,
-                    "reasoning_effort": frozen.reasoning_effort,
-                },
-                sort_keys=True,
-            )
-    return reviewer_identity(run)
+    if frozen is None:
+        return reviewer_identity(run)
+    # validate_assignments checks each run against the frozen slot and the
+    # fallbacks authorized by earlier events. Both speak for the same slot.
+    return json.dumps(asdict(frozen), sort_keys=True)
 
 
 def originating_reviewer_exhausted(
@@ -1503,6 +1541,7 @@ def closure_facts(
         and (d.evidence_basis == current_basis or d.evidence_basis in equivalent_bases)
     }
     rounds = []
+    runs = assignment_runs(state, assignment)
     for row in assignment.rounds:
         accepted = tuple(s for s in sources if s.round_number == row.number)
         rounds.append(
@@ -1510,7 +1549,7 @@ def closure_facts(
                 row.number,
                 row.purpose,
                 row.scope_identity,
-                tuple(slot.name for slot in row.slots),
+                tuple(slot.name for slot in _serving_slots(runs, assignment, row)),
                 tuple(s.reviewer_slot for s in accepted),
                 sum(s.new_important for s in accepted),
                 row.before_open,
@@ -1816,6 +1855,11 @@ def validate_assignments(state: StateFile) -> None:
                     attempt.outcome, EngineFailure
                 ):
                     raise invalid("gate event outcome differs from its review attempt")
+                if run.failure_reason == "antigravity-quota" and (
+                    not isinstance(attempt.outcome, EngineFailure)
+                    or attempt.outcome.reason != run.failure_reason
+                ):
+                    raise invalid("quota failure differs from its review attempt")
             run_assignment = assignments.get(run.assignment_id or "")
             if run_assignment is None or (
                 run_assignment.role,
@@ -1834,11 +1878,10 @@ def validate_assignments(state: StateFile) -> None:
             execution = run.execution_config or {}
             if slot is None or not (
                 _executed_by(execution, slot.reviewer)
-                or _executed_by(
-                    execution,
-                    round_reviewer(
-                        fact.runs[:index], run_assignment.id, row.number, slot
-                    ),
+                or any(
+                    active.name == slot.name
+                    and _executed_by(execution, active.reviewer)
+                    for active in _serving_slots(fact.runs[:index], run_assignment, row)
                 )
             ):
                 raise invalid("gate execution differs from frozen reviewer slot")

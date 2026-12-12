@@ -121,9 +121,9 @@ attempt is capped at 500 turns and 50 USD. Gate runs end after
 
 Claude Code's refusal fallback is switched off for every Claude launch, so a
 refusal fails the call with `model-refusal` and a model switch that still
-appears fails it with `model-substituted`. Heddle's one model fallback, in the
-[gate-execution contract](../../heddle/contracts/gate_execution.py), replaces
-it: when a slot's `claude-fable-5-2` reviewer fails for a provider reason, the
+appears fails it with `model-substituted`. Under the
+[gate-execution contract](../../heddle/contracts/gate_execution.py),
+when a slot's `claude-fable-5-2` reviewer fails for a provider reason, the
 same command reruns the slot once on `claude-opus-5-5` at `xhigh`, and that
 reviewer serves the slot for the rest of the round. One gate command can
 therefore hold two runs, each with its own timeouts. Both runs are recorded as
@@ -134,6 +134,14 @@ later rounds. Drive phase sessions follow the same rule: a failed Fable
 session (refusal, model switch, watchdog kill, non-zero exit or error result)
 is recorded naming both models, and the next phase session of that drive runs
 on the fallback.
+
+The [round resolver](../../heddle/kernel/review_assignments.py) also uses
+recorded `antigravity-quota` failures on Neon. Opus takes the milestone
+primary for the rest of that round, preserving any scheduled Astra secondary.
+When Opus is the primary for sequential peer review, the same quota failure
+on the Neon secondary leaves Opus as the sole required reviewer. The failed
+Neon call earns no credit. The frozen policy still governs later rounds.
+Gate results, drive, status and orient report the switch with the run ID.
 
 The [policy resolver](../../heddle/kernel/feature_policy.py) and
 [role catalog](../../heddle/contracts/gates.py) own these rules.

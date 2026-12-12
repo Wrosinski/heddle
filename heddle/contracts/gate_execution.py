@@ -36,8 +36,8 @@ SANDBOX_DOMAIN_ERROR = (
 # Heddle's explicit model fallback (owner ruling, 2026-11-10). A Claude call on
 # a key model that fails for a provider reason is run again on the value
 # (model, reasoning effort), and recorded as that model. Claude Code's own
-# refusal fallback is switched off for every launch, so this table is the
-# only place a review or drive session changes model.
+# refusal fallback is switched off for every launch. The Neon quota rule
+# depends on the review role and slot, so it lives in review_assignments.
 MODEL_FALLBACKS: Mapping[tuple[str, str], tuple[str, str]] = MappingProxyType(
     {("claude", "claude-fable-5-2"): ("claude-opus-5-5", "xhigh")}
 )

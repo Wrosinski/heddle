@@ -17,6 +17,7 @@ from heddle.contracts import decisions as kinds
 from heddle.contracts import operations as ops
 from heddle.contracts.gate_execution import GATE_CLI_BINARIES, model_fallback
 from heddle.contracts.result import (
+    Diagnostic,
     ExitCode,
     HeddleResult,
     NextAction,
@@ -97,6 +98,19 @@ class _SessionStep:
 
 
 def run_loop(config: ProjectConfig, slug: str, *, until: str | None) -> HeddleResult:
+    """Keep fallback notices even when the drive continues past the review."""
+    notices: list[Diagnostic] = []
+    result = _run_loop(config, slug, until=until, notices=notices)
+    if not notices:
+        return result
+    return replace(
+        result, diagnostics=tuple(dict.fromkeys((*notices, *result.diagnostics)))
+    )
+
+
+def _run_loop(
+    config: ProjectConfig, slug: str, *, until: str | None, notices: list[Diagnostic]
+) -> HeddleResult:
     if until is not None and until not in STAGES:
         return driver_results.usage(
             f"unknown --until stage {until!r}", "choose a canonical stage"
@@ -219,6 +233,9 @@ def run_loop(config: ProjectConfig, slug: str, *, until: str | None) -> HeddleRe
 
             assert isinstance(action, ops.CommandAction)
             result = application.execute(action.operation)
+            notices.extend(
+                note for note in result.diagnostics if note.code == "model-fallback"
+            )
             exit_code = result.exit_code
 
             if isinstance(action.operation, ops.RunGates) and not result.ok:
@@ -485,6 +502,8 @@ def _fallback_row(fallback: object) -> str:
     """A batch member's model-fallback rerun, for the convergence summary."""
     if not isinstance(fallback, dict):
         return ""
+    if fallback.get("status") == "quota-skipped":
+        return ". Gemini quota exhausted. Only the Opus primary is required"
     if not fallback.get("ok"):
         error = fallback.get("error") or {}
         return f"; model fallback failed: {error.get('message') or 'no result'}"
@@ -644,8 +663,7 @@ def _required_gate_lanes(snap: FeatureSnapshot) -> frozenset[str]:
             continue
         current = assignment.rounds[-1]
         lanes.update(
-            core.serving_reviewer(state, assignment, current, slot).cli
-            for slot in current.slots
+            slot.reviewer.cli for slot in core.serving_slots(state, assignment, current)
         )
     return frozenset(lanes)
 

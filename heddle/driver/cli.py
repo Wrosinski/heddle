@@ -90,11 +90,11 @@ def _print(result: HeddleResult, json_mode: bool) -> None:
         # commands, as observed at a real pending-decisions pause.
         for action in result.next_actions:
             _write_stdout(f"  next: {action.command} — {action.reason}")
-        for diagnostic in result.diagnostics:
-            _write_stdout(f"  note: {diagnostic.code}: {diagnostic.message}")
     else:
         data = result.data or {}
         _write_stdout(f"drive [{data.get('feature')}] {data.get('status')}")
+    for diagnostic in result.diagnostics:
+        _write_stdout(f"  note: {diagnostic.code}: {diagnostic.message}")
 
 
 def _write_stdout(line: str) -> None:

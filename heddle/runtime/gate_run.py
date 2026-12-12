@@ -686,6 +686,18 @@ def _prepare_member(
         )
         for message in prepared.diagnostics
     )
+    # A resumed command can be the first time the operator sees the switch.
+    if policy.assignment.rounds:
+        from heddle.kernel import review_assignments as core
+        from heddle.runtime.review_assignments import quota_note
+
+        failure = core.neon_quota_failure(
+            core.assignment_runs(snapshot.state, policy.assignment),
+            policy.assignment,
+            policy.assignment.rounds[-1],
+        )
+        if failure is not None:
+            preparation_diagnostics += (quota_note(policy.assignment, failure),)
     candidates = tuple(
         run
         for fact in snapshot.state.gates
@@ -1564,6 +1576,10 @@ def _batch_member_actions(
             retained,
             cached=member.reuse == "recovered",
         ).next_actions
+    if member.fallback is not None and member.fallback.ok:
+        if (member.fallback.data or {}).get("status") == "retained":
+            return member.fallback.next_actions
+        return ()
     if member.publication == "recorded":
         return ()
     reason = (
@@ -1579,7 +1595,7 @@ def _retry_operation(
 ) -> RunGate:
     """A member's retry command on the reviewer now serving its slot.
 
-    A recorded Fable provider failure moves the round to the model fallback
+    A qualifying recorded failure moves the round to the model fallback
     whether or not the batch reached the fallback rerun.
     """
     from heddle.kernel import review_assignments as core
@@ -1598,13 +1614,11 @@ def _retry_operation(
     if assignment is None or number is None or not 0 < number <= len(assignment.rounds):
         return member.parsed
     row = assignment.rounds[number - 1]
-    slot = next((s for s in row.slots if s.name == prepared.reviewer_slot), None)
+    active = core.serving_slots(state, assignment, row)
+    slot = next((s for s in active if s.name == prepared.reviewer_slot), None)
     if slot is None:
         return member.parsed
-    reviewer = core.serving_reviewer(state, assignment, row, slot)
-    return replace(
-        member.parsed, model=reviewer.model, reasoning_effort=reviewer.reasoning_effort
-    )
+    return replace(member.parsed, **asdict(slot.reviewer))
 
 
 def _batch_member_summary(
@@ -2128,39 +2142,61 @@ def _run_locked(
 def _model_fallback(
     member: _BatchMember, held_lock_path: Path | None
 ) -> HeddleResult | None:
-    """Rerun a slot whose reviewer just failed on that reviewer's model fallback.
+    """Apply the round's fallback after recording the failed review.
 
-    The failed run is already recorded. When the round's reviewer, derived
-    from that record, is now a different model, the slot runs once more on
-    it under the same locks; the fallback run is recorded as its own model.
-    A fallback that is due but cannot start fails loudly instead.
+    A replacement runs once under the same locks and records its own model.
+    A skipped secondary leaves its primary responsible for the review.
     """
+    from heddle.kernel import review_assignments as core
+
     execution = member.invocation.exec_config
-    if member.run_id is None or model_fallback(execution.cli, execution.model) is None:
+    quota = (
+        isinstance(member.completion, GateEngineFailure)
+        and member.completion.reason == FailureReason.ANTIGRAVITY_QUOTA
+    )
+    if member.run_id is None or (
+        not quota and model_fallback(execution.cli, execution.model) is None
+    ):
         return None
-    # Heddle chooses this rerun's model, so the caller's explicit model axes,
-    # which named the failed reviewer, do not apply; the CLI keeps the slot.
-    parsed = replace(member.parsed, model=None, reasoning_effort=None)
-    current = resolve_snapshot_from_cwd(parsed.feature, writable=True)
+    current = resolve_snapshot_from_cwd(member.parsed.feature, writable=True)
     if isinstance(current, ResolveFeatureFailure):
         return _fallback_not_started(member, None, current.error)
-    failed = next(
-        (
-            run
-            for fact in current.snapshot.state.gates
-            for run in fact.runs
-            if run.run_id == member.run_id
-        ),
-        None,
-    )
-    if failed is None or failed.failure_reason not in FALLBACK_FAILURE_REASONS:
+    state = current.snapshot.state
+    assignment = core.assignment_for(state, member.parsed.gate, member.scope)
+    runs = core.assignment_runs(state, assignment)
+    failed = next((run for run in runs if run.run_id == member.run_id), None)
+    if failed is None or failed.round_number is None:
         return None
+    row = assignment.rounds[failed.round_number - 1]
+    if quota:
+        if core.neon_quota_failure(runs, assignment, row) != failed:
+            return None
+        if failed.reviewer_slot == "secondary":
+            # The primary runs through its own normal path, exactly once.
+            skipped = HeddleResult.success(
+                {
+                    "feature": current.feature,
+                    "gate": assignment.role,
+                    "reviewer_slot": "secondary",
+                    "status": "quota-skipped",
+                    "revision": state.revision,
+                },
+                next_actions=_steering_next_actions(current.feature),
+            )
+            return _noting_fallback(skipped, assignment, failed)
+    elif failed.failure_reason not in FALLBACK_FAILURE_REASONS:
+        return None
+    # The replacement can use a different CLI. Bind it to the original slot.
+    active = core.serving_slots(state, assignment, row)
+    reviewer = next(s.reviewer for s in active if s.name == failed.reviewer_slot)
+    parsed = replace(member.parsed, **asdict(reviewer))
     try:
         invocation = _resolve_invocation(
             current.snapshot, current.config, member.gate_type, parsed
         )
     except KernelError as error:
-        return _fallback_not_started(member, failed, error)
+        blocked = _fallback_not_started(member, failed, error)
+        return _noting_fallback(blocked, assignment, failed) if quota else blocked
     if invocation.exec_config == execution:
         return None
     result = _run_locked(
@@ -2169,7 +2205,7 @@ def _model_fallback(
         invocation=invocation,
         held_lock_path=held_lock_path,
     )
-    return _noting_fallback(result, member.parsed.gate, failed)
+    return _noting_fallback(result, assignment, failed)
 
 
 def _fallback_not_started(
@@ -2192,8 +2228,12 @@ def _fallback_not_started(
     )
 
 
-def _noting_fallback(result: HeddleResult, gate: str, failed: GateRun) -> HeddleResult:
+def _noting_fallback(
+    result: HeddleResult, assignment: ReviewAssignment, failed: GateRun
+) -> HeddleResult:
     """Name the failed run a fallback replaced, in the fallback's own envelope."""
+    from heddle.runtime.review_assignments import quota_note
+
     execution = dict(failed.execution_config or {})
     origin = {
         "run_id": failed.run_id,
@@ -2203,14 +2243,19 @@ def _noting_fallback(result: HeddleResult, gate: str, failed: GateRun) -> Heddle
         "failure_reason": failed.failure_reason,
     }
     failed_on = f"{execution.get('model')} at {execution.get('reasoning_effort')}"
-    note = Diagnostic(
-        severity=Severity.ADVISORY,
-        code="model-fallback",
-        message=(
-            f"{gate} on {failed_on} failed with {failed.failure_reason} "
-            f"(run {failed.run_id}); Heddle reran the slot on its model fallback"
-        ),
+    note = (
+        quota_note(assignment, failed)
+        if failed.failure_reason == FailureReason.ANTIGRAVITY_QUOTA
+        else Diagnostic(
+            severity=Severity.ADVISORY,
+            code="model-fallback",
+            message=(
+                f"{assignment.role} on {failed_on} failed with {failed.failure_reason} "
+                f"(run {failed.run_id}). Heddle reran the slot on its model fallback"
+            ),
+        )
     )
+    diagnostics = tuple(dict.fromkeys((note, *result.diagnostics)))
     if result.error is not None:
         error = result.error
         return replace(
@@ -2222,12 +2267,12 @@ def _noting_fallback(result: HeddleResult, gate: str, failed: GateRun) -> Heddle
                 error.hint,
                 {**error.details, "fallback_from": origin},
             ),
-            diagnostics=(note, *result.diagnostics),
+            diagnostics=diagnostics,
         )
     return replace(
         result,
         data={**(result.data or {}), "fallback_from": origin},
-        diagnostics=(note, *result.diagnostics),
+        diagnostics=diagnostics,
     )
 
 
@@ -2363,7 +2408,11 @@ def _retained_reuse(
     resolved: ResolvedSnapshotContext, parsed: RunGate
 ) -> HeddleResult | None:
     """A completed slot awaiting interpretation cannot purchase another response."""
-    from heddle.kernel.review_assignments import pending_retained, retained_responses
+    from heddle.kernel.review_assignments import (
+        pending_retained,
+        retained_responses,
+        serving_slots,
+    )
     from heddle.runtime.review_assignments import retained_response_result
 
     snapshot = resolved.snapshot
@@ -2375,13 +2424,14 @@ def _retained_reuse(
             for a in snapshot.state.review_assignments.assignments
             if a.id == retained.assignment_id
         )
-        slot = next(
-            s
-            for s in assignment.rounds[retained.round_number - 1].slots
-            if s.name == retained.reviewer_slot
-        )
+        round_ = assignment.rounds[retained.round_number - 1]
+        active = serving_slots(snapshot.state, assignment, round_)
         if assignment.role == parsed.gate and (
-            parsed.cli is None or parsed.cli == slot.reviewer.cli
+            parsed.cli is None
+            or any(
+                parsed.cli == s.reviewer.cli and s.name == retained.reviewer_slot
+                for s in active
+            )
         ):
             return retained_response_result(
                 resolved.config, snapshot, retained, cached=True
@@ -2555,12 +2605,13 @@ def _review_attempt(
     cached: bool,
 ) -> int | HeddleResult:
     """Admit the selected slot in the explicit current assignment round."""
-    from heddle.kernel.review_assignments import launch_round
+    from heddle.kernel.review_assignments import launch_round, serving_slots
 
     current = launch_round(state, policy.assignment)
     if cached:
         return current.number
-    slot = next(s.name for s in current.slots if s.reviewer.cli == cli)
+    active = serving_slots(state, policy.assignment, current)
+    slot = next(s.name for s in active if s.reviewer.cli == cli)
     if state.review_assignments.attempts:
         accepted_slot = any(
             attempt.assignment_id == policy.assignment.id
@@ -3238,6 +3289,8 @@ def _present_preparation_diagnostics(
 ) -> None:
     """Surface advisory preparation facts before any provider dispatch."""
     for diagnostic in diagnostics:
+        if diagnostic.code != _LAUNCH_ADVICE_CODE:
+            continue
         print(
             f"note: {diagnostic.code}: {diagnostic.message}",
             file=sys.stderr,
