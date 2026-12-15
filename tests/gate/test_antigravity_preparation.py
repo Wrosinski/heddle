@@ -514,8 +514,8 @@ def test_ac10_lane_block_names_forbidden_tools_and_paths_and_bans_heddle(
     It names forbidden tools and paths, says not to run heddle whatever host
     rules say, and says to read captured input with read_file only. The
     ``reviews/`` rule draws the run temp directory boundary: this run's chunk
-    index and chunks may be read, and every other ``reviews/`` path, sibling
-    and earlier review output included, stays forbidden. One line says a
+    index, chunks and named optional reports may be read. Other paths, sibling
+    and earlier review output included, stay forbidden. One line says a
     ``report`` finding needs its decision content, by the output schema's own
     field names, since a review without it cannot record.
     """
@@ -547,6 +547,7 @@ def test_ac10_lane_block_names_forbidden_tools_and_paths_and_bans_heddle(
         "index" in line.lower() and "chunk" in line.lower() for line in read_rule
     ), "FAIL AC-10: the read_file rule does not name the chunk index and the chunks"
     reviews_rule = " ".join(line for line in lines if "reviews/" in line).lower()
+    assert "you may read this run's indexed optional reports" in reviews_rule
     assert re.search(r"\b(?:this|the current) run\b", reviews_rule) and all(
         word in reviews_rule for word in ("index", "chunk")
     ), "FAIL AC-10: the reviews/ rule does not allow this run's chunk index and chunks"
