@@ -19,7 +19,7 @@ from typing import Literal
 
 from heddle.gate.cli import GateArgs
 from heddle.gate.input_navigation import optional_report_files
-from heddle.gate.results import bind_review_invocation, canonical_json
+from heddle.gate.results import ReviewInvocation, canonical_json
 from heddle.gate.types import GateContext, PreparedGateRun
 from heddle.io.process import (
     LAUNCH_TOKEN_ENV,
@@ -110,24 +110,29 @@ def _output_basename(
     *,
     include_cli: bool = True,
 ) -> str:
+    return gate_output_basename(
+        ctx.gate_type.name,
+        ctx.milestone if ctx.gate_type.milestone_output_naming else None,
+        args.cli if include_cli else None,
+    )
+
+
+def gate_output_basename(gate: str, milestone: str | None, cli: str | None) -> str:
     """Feature-prefix-free artifact basename: ``<gate>[-m<N>][.<cli>]``.
     Native artifacts live inside the feature's own ``reviews/`` directory,
     so the feature prefix would be redundant there — matching the shape the
     fixture corpus pins."""
-    if ctx.gate_type.name in IMPL_REVIEW_GATES:
-        name = "impl-review"
-    else:
-        name = ctx.gate_type.name
-    if ctx.gate_type.milestone_output_naming and ctx.milestone:
+    name = "impl-review" if gate in IMPL_REVIEW_GATES else gate
+    if milestone:
         # Kernel milestone ids already carry the "m"; legacy
         # frontmatter carried the bare number ("2"). Normalize so neither
         # source yields "-mm2".
-        token = str(ctx.milestone)
+        token = str(milestone)
         if not token.startswith("m"):
             token = f"m{token}"
         name = f"{name}-{token}"
-    if include_cli and args.cli != "claude":
-        name = f"{name}.{args.cli}"
+    if cli and cli != "claude":
+        name = f"{name}.{cli}"
     return name
 
 
@@ -386,10 +391,26 @@ def cleanup_temp_dir(paths: GatePaths) -> None:
     shutil.rmtree(paths.temp_dir, ignore_errors=True)
 
 
-def report_attempt_binding(prepared: PreparedGateRun) -> str:
-    """Match a pending failure only to its own prepared launch, never as credit."""
-    invocation = bind_review_invocation(prepared, prepared.feature)
-    return hashlib.sha256(canonical_json(asdict(invocation))).hexdigest()
+class OptionalReportError(Exception):
+    """A failure confined to the private report inputs."""
+
+
+@contextmanager
+def optional_report_operation() -> Iterator[None]:
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        raise OptionalReportError(str(error)) from error
+
+
+def write_report_marker(
+    directory: Path,
+    invocation: ReviewInvocation,
+    publication: dict[str, str | int] | None = None,
+) -> None:
+    """Preserve the launch's own identity even when later inputs have changed."""
+    data = {"invocation": asdict(invocation), "publication": publication}
+    atomic_write_text(directory / REPORTS_PENDING, canonical_json(data).decode())
 
 
 def _report_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]]:
@@ -410,6 +431,13 @@ def publish_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> Non
 
 def verify_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
     """Compare every piece and pointer with its frozen source, including unread ones."""
+    if prepared.optional_root_offset is None:
+        return
+    with optional_report_operation():
+        _verify_report_files(paths, prepared)
+
+
+def _verify_report_files(paths: GatePaths, prepared: PreparedGateRun) -> None:
     if paths.temp_dir.is_symlink():
         raise OSError("the attempt directory was replaced by a link")
     directory = os.open(
@@ -444,6 +472,17 @@ def discard_optional_reports(temp_dir: Path) -> None:
         shutil.rmtree(directory)
 
 
+def remaining_optional_reports(temp_dir: Path) -> Iterator[Path]:
+    """Inventory the flat private copies if cleanup failed. Never traverse links."""
+    directory = temp_dir / REPORTS_DIR
+    if temp_dir.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        return
+    for path in directory.iterdir():
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            yield path
+
+
 def cleanup_previous_artifacts(paths: GatePaths) -> None:
     for candidate in (paths.previous_output, paths.previous_summary):
         if candidate is None:
@@ -470,10 +509,18 @@ def publish_review_result(
     *,
     workspace: Path,
     kind: Literal["review", "capture"] = "review",
+    report_invocation: ReviewInvocation | None = None,
 ) -> tuple[GatePaths, tuple[str, ...]]:
     """Publish immutable review/capture JSON; views never own acceptance."""
     output, published_view, warnings = publish_review_artifact(
-        paths.output, canonical, view, workspace=workspace, kind=kind
+        paths.output,
+        canonical,
+        view,
+        workspace=workspace,
+        kind=kind,
+        report_attempt=(paths.temp_dir, report_invocation)
+        if report_invocation
+        else None,
     )
     # Publication is the first durable evidence of the original integrity
     # check. An interruption before this point must leave the marker intact.
@@ -505,6 +552,7 @@ def publish_review_artifact(
     *,
     workspace: Path,
     kind: Literal["review", "capture"] = "review",
+    report_attempt: tuple[Path, ReviewInvocation] | None = None,
 ) -> tuple[Path, Path | None, tuple[str, ...]]:
     """One create-only publisher for runner and native interpretation artifacts."""
     parent = output.parent
@@ -545,6 +593,19 @@ def publish_review_artifact(
                     stream.write(payload)
                     stream.flush()
                     os.fsync(stream.fileno())
+            if report_attempt is not None:
+                # The create-only link will share this identity. A prior or
+                # later attempt with identical bytes cannot satisfy this marker.
+                info = os.stat(staged[0], dir_fd=directory, follow_symlinks=False)
+                write_report_marker(
+                    *report_attempt,
+                    {
+                        "kind": kind,
+                        "sha256": digest,
+                        "device": info.st_dev,
+                        "inode": info.st_ino,
+                    },
+                )
             try:
                 os.link(
                     staged[0],

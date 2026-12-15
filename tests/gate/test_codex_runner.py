@@ -218,6 +218,7 @@ def test_codex_large_input_real_process_reads_capture_and_tamper_refuses(
         ),
         transport=PromptTransport(system=None, stdin=text),
         diff_text="",
+        optional_root_offset=None,
     )
     shim = tmp_path / "local-provider"
     shim.write_text(
@@ -447,6 +448,7 @@ def _run_codex_stream(
         transport=PromptTransport(system=None, stdin="review"),
         diff_text="",
         assignment_id="assignment",
+        optional_root_offset=None,
     )
     args = GateArgs(
         gate_name="spec-review",

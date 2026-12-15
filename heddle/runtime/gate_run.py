@@ -622,6 +622,8 @@ def _prepare_member(
     *,
     held_lock_path: Path | None = None,
 ) -> _BatchMember | HeddleResult:
+    from heddle.runtime.review_assignments import build_review_context
+
     snapshot, config = resolved.snapshot, resolved.config
     captures: dict[str, ObservedPath] = {}
     milestone_id = (
@@ -638,7 +640,7 @@ def _prepare_member(
         expected_lock_path = entry.gate_lock_path_for_runtime(lock_context, invocation)
         if expected_lock_path != held_lock_path:
             raise _GateLockDrift(lock_context)
-    context = entry.build_gate_context(
+    context = build_review_context(
         snapshot,
         config,
         gate_type,
@@ -2544,8 +2546,10 @@ def _capture_preparation(
     assert capture is not None
 
     def prepare() -> PreparedGateRun:
+        from heddle.runtime.review_assignments import build_review_context
+
         try:
-            context = entry.build_gate_context(
+            context = build_review_context(
                 resolved.snapshot,
                 resolved.config,
                 gate_type,

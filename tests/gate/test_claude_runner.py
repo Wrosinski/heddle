@@ -118,6 +118,7 @@ def test_every_claude_gate_runs_commands_under_auto_mode(
         transport=SimpleNamespace(system="constraint"),
         output_contract=SimpleNamespace(schema_json="{}"),
         assignment_id=None,
+        optional_root_offset=None,
     )
     args = GateArgs(
         gate_name=gate_name,
@@ -191,6 +192,7 @@ def test_claude_records_each_compaction_and_the_peak_context(
         transport=SimpleNamespace(system="constraint"),
         output_contract=SimpleNamespace(schema_json="{}"),
         assignment_id=None,
+        optional_root_offset=None,
     )
     args = GateArgs(
         gate_name="spec-review",
@@ -326,6 +328,7 @@ def test_a_refused_assigned_review_fails_instead_of_awaiting_interpretation(
         transport=SimpleNamespace(system="constraint"),
         output_contract=SimpleNamespace(schema_json="{}"),
         assignment_id="assignment",
+        optional_root_offset=None,
     )
     args = GateArgs(
         gate_name="spec-review",
@@ -506,6 +509,7 @@ def _run_claude_stream(
         transport=SimpleNamespace(system="constraint"),
         output_contract=SimpleNamespace(schema_json="{}"),
         assignment_id="assignment",
+        optional_root_offset=None,
     )
     args = GateArgs(
         gate_name="spec-review",

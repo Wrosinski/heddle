@@ -55,6 +55,7 @@ from heddle.gate.preparation import input_contract_for, reviewed_test_subject
 from heddle.gate.registry import GATES
 from heddle.gate.types import (
     FailureReason,
+    GateContext,
     GateInvocationOverrides,
     GateType,
     ResolvedGateInvocation,
@@ -1803,6 +1804,37 @@ class _Qualification:
             for item in self.snapshot.state.review_assignments.dispositions
             if item.run_id in source_ids
         }
+
+
+def build_review_context(
+    snapshot: FeatureSnapshot,
+    config: ProjectConfig,
+    gate_type: GateType,
+    *,
+    cli: str,
+    milestone_id: str | None,
+    source_observations: dict[str, ObservedPath],
+) -> GateContext:
+    """Freeze current prior duties for preview, launch and capture replay."""
+    context = entry.build_gate_context(
+        snapshot,
+        config,
+        gate_type,
+        cli=cli,
+        milestone_id=milestone_id,
+        source_observations=source_observations,
+    )
+    if context.review_assignment is not None and context.prior_review_artifacts:
+        # A disposition may have lost its evidence since the round opened.
+        # Closure sees the whole assignment, including any current-round peer.
+        prior = {artifact.run_id for artifact in context.prior_review_artifacts}
+        closure = _Qualification(
+            config, snapshot, source_observations=source_observations
+        ).assess(context.review_assignment)
+        context.current_open_references = tuple(
+            ref for ref in closure.open_refs if ref[0] in prior
+        )
+    return context
 
 
 def _snapshot_with_state(

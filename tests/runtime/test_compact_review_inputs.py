@@ -1365,3 +1365,40 @@ def test_unfinished_codex_peer_command_denies_otherwise_valid_retrieval(tmp_path
     assert len(mixed["events"]) == 2
     with pytest.raises(AssertionError):
         check_retrieval(dict(report, dispatch=mixed))
+
+
+def test_ac2_recheck_coverage_when_plan_changes_after_round_open(tmp_path, monkeypatch):
+    """The assignment's earlier snapshot cannot hide a subsequently stale duty."""
+    from tests.gate.test_compact_review_ledger import ledger_data
+    from tests.tiering_helpers import ASTRA, entry
+    from tests.tiering_review_helpers import current_host, open_round
+
+    _, path = current_host(
+        tmp_path, monkeypatch, stage=ROLE, overrides={ROLE: entry(ROLE)}
+    )
+    body = review_content(ROLE)
+    mapping = body["details"]["ac_mapping"][0]
+    mapping["evidence"]["explanation"] = "Replay obeys the reservation journal."
+    calls = provider_transport(monkeypatch, body)
+    first = execute(ops.RunGate(ROLE, feature=V7_FEATURE, **ASTRA))
+    assert first.ok and first.data["accepted"], first.to_envelope()
+    run = first.data["run_id"]
+    assert dispose(path, [disposition(run, "@coverage")]).ok
+    assert open_round(path, role=ROLE).ok
+    assert review_status(path, role=ROLE)["open_refs"] == []
+    with (path.parent / "plan.md").open("a") as out:
+        out.write("\nChange replay to issue two receipts.\n")
+    assert review_status(path, role=ROLE)["open_refs"] == [[run, "@coverage"]]
+    shown = execute(ops.ShowPrompt(ROLE, feature=V7_FEATURE, **ASTRA))
+    assert shown.ok, shown.to_envelope()
+    body.clear()
+    body.update(answer([(run, "@coverage")]))
+    result = execute(ops.RunGate(ROLE, feature=V7_FEATURE, **ASTRA))
+    assert result.ok and result.data["accepted"], result.to_envelope()
+    assert len(calls) == 2
+    assert shown.data["run_identity"] == gate_runs(path)[-1]["input_hash"]
+    history = ledger_data(calls[-1][1])
+    assert history["before_open"] == []
+    assert history["required_prior_references"] == [[run, "@coverage"]]
+    (only,) = history["reports"]
+    assert only["run_id"] == run and only["coverage"]["ac_mapping"] == [mapping]

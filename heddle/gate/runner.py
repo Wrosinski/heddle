@@ -20,21 +20,24 @@ from heddle.gate.io import (
     REPORTS_DIR,
     REPORTS_PENDING,
     GatePaths,
+    OptionalReportError,
     append_log,
     build_gate_paths,
     cleanup_previous_artifacts,
     cleanup_temp_dir,
     discard_optional_reports,
+    optional_report_operation,
     publish_optional_reports,
     publish_review_result,
     redact_text,
-    report_attempt_binding,
     rotate_existing_artifacts,
     verify_optional_reports,
+    write_report_marker,
 )
 from heddle.gate.preparation import prepared_validation_error
 from heddle.gate.results import (
     TruncatedReviewError,
+    bind_review_invocation,
     bind_review_result,
     decode_review_content,
     read_bounded,
@@ -79,29 +82,30 @@ def _launch_input(
     if offset is None:
         yield prepared
         return
-    root = paths.temp_dir / REPORTS_DIR
-    text = bind_optional_root(prepared.transport.stdin, offset, str(root))
-    route = prepared.antigravity_route
-    if route is not None:
-        # Refresh the mandatory chunks' digests after binding the fixed-width root.
-        bound = route_antigravity_capture(text)
-        if (bound.kind, bound.size) != (route.kind, route.size):
-            raise ValueError("the bound input differs from its preflight route")
-        route = bound
-    transport = replace(prepared.transport, stdin=text)
-    # Keep the attempt identifiable until a durable result or capture exists,
-    # even if the worker dies after checking and removing its private inputs.
-    pending = paths.temp_dir / REPORTS_PENDING
-    with pending.open("x", encoding="ascii") as marker:
-        marker.write(report_attempt_binding(prepared))
-    root.mkdir(mode=0o700)
+    with optional_report_operation():
+        root = paths.temp_dir / REPORTS_DIR
+        text = bind_optional_root(prepared.transport.stdin, offset, str(root))
+        route = prepared.antigravity_route
+        if route is not None:
+            # Refresh the mandatory chunks' digests after binding the fixed-width root.
+            bound = route_antigravity_capture(text)
+            if (bound.kind, bound.size) != (route.kind, route.size):
+                raise ValueError("the bound input differs from its preflight route")
+            route = bound
+        transport = replace(prepared.transport, stdin=text)
+        write_report_marker(
+            paths.temp_dir, bind_review_invocation(prepared, prepared.feature)
+        )
+        root.mkdir(mode=0o700)
     try:
-        publish_optional_reports(paths, prepared)
+        with optional_report_operation():
+            publish_optional_reports(paths, prepared)
         verify_optional_reports(paths, prepared)
         yield replace(prepared, transport=transport, antigravity_route=route)
         verify_optional_reports(paths, prepared)
     finally:
-        discard_optional_reports(paths.temp_dir)
+        with optional_report_operation():
+            discard_optional_reports(paths.temp_dir)
 
 
 class GateRunner:
@@ -186,9 +190,7 @@ class GateRunner:
                 with _launch_input(paths, prepared) as launch:
                     paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
                     execution = self._execute(paths, launch.transport.stdin, launch)
-            except (OSError, ValueError) as error:
-                if prepared.optional_root_offset is None:
-                    raise
+            except OptionalReportError as error:
                 return self._failure_exit(
                     ctx=resolved_ctx,
                     paths=paths,
@@ -331,6 +333,9 @@ class GateRunner:
                 canonical,
                 view,
                 workspace=ctx.workspace_dir or ctx.repo_root / "plans" / ctx.feature,
+                report_invocation=result.invocation
+                if prepared.optional_root_offset is not None
+                else None,
             )
         except OSError as error:
             append_log(paths.log, f"CanonicalPublicationError: {error}")
@@ -410,6 +415,9 @@ class GateRunner:
                 capture_view(capture),
                 workspace=ctx.workspace_dir or ctx.repo_root / "plans" / ctx.feature,
                 kind="capture",
+                report_invocation=capture.invocation
+                if prepared.optional_root_offset is not None
+                else None,
             )
         except (OSError, ValueError) as error:
             append_log(paths.log, f"CaptureStorageError: {error}")

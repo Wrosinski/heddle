@@ -893,3 +893,217 @@ def test_ac8_interrupted_publication_preserves_the_original_attempt(
         is None
     )
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cli", LANES)
+def test_ac7_missing_private_piece_at_spawn_prevents_launch(tmp_path, monkeypatch, cli):
+    """The adapter has finished staging, including Antigravity's transport."""
+    from heddle.gate.runners import claude, codex
+
+    ctx = one_report(tmp_path)
+    prepared = prepare(ctx, cli)
+    calls = providers(
+        monkeypatch, tmp_path, lambda *_: answer(ctx.required_prior_references)
+    )
+    adapter = {"claude": claude, "codex": codex, "antigravity": agy}[cli]
+    monitor = adapter.run_monitored
+    removed = []
+
+    def lose_piece(cmd, raw_out, cfg, *, before_spawn=None, **kwargs):
+        refs = index((raw_out.parent / "prompt.md").read_text())
+        entry = refs["entries"][0]
+        piece = report_paths(tmp_path / refs["root"], entry)[0]
+        piece.unlink()
+        removed.append((entry["run_id"], piece.name))
+        if before_spawn is not None:
+            before_spawn()
+        return monitor(cmd, raw_out, cfg, before_spawn=lambda: None, **kwargs)
+
+    monkeypatch.setattr(adapter, "run_monitored", lose_piece)
+    outcome = run(ctx, prepared)
+    assert len(removed) == 1
+    assert len(calls) == 0, "A damaged private input reached the provider"
+    assert isinstance(outcome, GateEngineFailure)
+    assert any(identifier in outcome.reason for identifier in removed[0])
+    assert "retry" in outcome.reason.lower()
+
+
+def test_ac7_codex_prompt_error_keeps_its_own_cause(tmp_path, monkeypatch):
+    from heddle.gate import runner
+
+    ctx = one_report(tmp_path)
+    calls = providers(
+        monkeypatch, tmp_path, lambda *_: answer(ctx.required_prior_references)
+    )
+    reason = "captured Codex prompt changed"
+
+    def changed(*args, **kwargs):
+        raise ValueError(reason)
+
+    monkeypatch.setattr(runner, "execute_codex", changed)
+    outcome = run(ctx, prepare(ctx, "codex"))
+    assert not calls and isinstance(outcome, GateEngineFailure)
+    assert outcome.reason == "execution-failure"
+    (log,) = [
+        ctx.workspace_dir / item.path
+        for item in outcome.artifacts
+        if item.role == "log"
+    ]
+    assert f"InternalError: {reason}" in log.read_text()
+    assert "optional report integrity failure" not in log.read_text().lower()
+
+
+def test_ac7_ac8_failed_removal_keeps_response_and_accounts_for_files(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    ctx = one_report(tmp_path)
+    body = answer(ctx.required_prior_references)
+    body["summary"] = "The returned review verified warehouse receipt 74291."
+    calls = providers(monkeypatch, tmp_path, lambda *_: body)
+    blocked = []
+    remove = shutil.rmtree
+
+    def refuse_once(path, *args, **kwargs):
+        if (
+            calls
+            and not blocked
+            and Path(path) == tmp_path / index(calls[0][1])["root"]
+        ):
+            blocked.append(Path(path))
+            raise PermissionError("private inputs cannot be removed")
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", refuse_once)
+    outcome = run(ctx, prepare(ctx, "codex"))
+    assert len(calls) == len(blocked) == 1
+    recorded = {
+        ctx.workspace_dir / item.path: item.sha256 for item in outcome.artifacts
+    }
+    assert any(body["summary"].encode() in path.read_bytes() for path in recorded)
+    for path in blocked[0].rglob("*"):
+        if path.is_file():
+            assert (
+                recorded.get(path) == hashlib.sha256(path.read_bytes()).hexdigest()
+            ), path
+
+
+def test_ac8_recovery_ignores_other_gate_during_marker_removal(tmp_path, monkeypatch):
+    from heddle.gate import entry, io
+
+    ctx = one_report(tmp_path)
+    prepared = prepare(ctx, "codex")
+    other = (
+        ctx.workspace_dir
+        / "reviews"
+        / "spec-review.codex.tmp.other123"
+        / io.REPORTS_PENDING
+    )
+    other.parent.mkdir(parents=True)
+    other.write_text("0" * 64)
+    read = entry.read_contained_utf8_artifact
+
+    def concurrent(workspace, *, relative_path, **kwargs):
+        if workspace / relative_path == other:
+            other.unlink()
+        return read(workspace, relative_path=relative_path, **kwargs)
+
+    monkeypatch.setattr(entry, "read_contained_utf8_artifact", concurrent)
+    assert (
+        entry.unverified_review_failure(
+            ctx.workspace_dir, prepared=prepared, recorded_paths=set()
+        )
+        is None
+    )
+    assert other.exists()
+
+
+def test_ac8_interrupted_attempt_remains_visible_after_plan_edit(tmp_path, monkeypatch):
+    import shutil
+
+    from heddle.gate import entry, io, runner
+
+    ctx = one_report(tmp_path)
+    prepared = prepare(ctx, "codex")
+    body = answer(ctx.required_prior_references)
+    calls = providers(monkeypatch, tmp_path, lambda *_: body)
+    execute = runner.GateRunner._execute
+
+    def interrupt(*args, **kwargs):
+        execute(*args, **kwargs)
+        shutil.rmtree(tmp_path / index(calls[0][1])["root"])
+        raise SystemExit("response without private inputs")
+
+    monkeypatch.setattr(runner.GateRunner, "_execute", interrupt)
+    with pytest.raises(SystemExit, match="response without"):
+        run(ctx, prepared)
+    ctx.plan_path.write_text(ctx.plan_content + "\nReject duplicate receipts.\n")
+    fresh = prepare(replace(ctx, plan_content=ctx.plan_path.read_text()), "codex")
+    assert fresh.input_hash != prepared.input_hash
+    assert (
+        entry.unverified_review_failure(
+            ctx.workspace_dir,
+            prepared=replace(fresh, reviewer_slot="secondary"),
+            recorded_paths=set(),
+        )
+        is None
+    )
+    failure = entry.unverified_review_failure(
+        ctx.workspace_dir, prepared=fresh, recorded_paths=set()
+    )
+    assert isinstance(failure, GateEngineFailure)
+    assert "retry" in failure.reason.lower() and len(calls) == 1
+    files = [ctx.workspace_dir / item.path for item in failure.artifacts]
+    assert any(body["summary"].encode() in path.read_bytes() for path in files)
+    (marker,) = [path for path in files if path.name == io.REPORTS_PENDING]
+    assert marker.parent.name in failure.reason
+    assert prepared.input_hash in marker.read_text()
+    assert failure.interrupted_invocation.input_hash == prepared.input_hash
+
+
+@pytest.mark.parametrize("channel", ["valid", "retained"])
+def test_ac8_durable_completion_precludes_duplicate_interruption(
+    tmp_path, monkeypatch, channel
+):
+    from heddle.gate import entry, io
+
+    ctx = one_report(tmp_path)
+    prepared = prepare(ctx, "codex")
+    body = answer(ctx.required_prior_references)
+    if channel == "retained":
+        body["extra_note"] = "Read the original response"
+    calls = providers(monkeypatch, tmp_path, lambda *_: body)
+    publish = io.publish_review_artifact
+
+    def interrupt(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise SystemExit("after durable publication")
+
+    monkeypatch.setattr(io, "publish_review_artifact", interrupt)
+    with pytest.raises(SystemExit, match="after durable"):
+        run(ctx, prepared)
+    outcomes = [
+        item
+        for scan in (entry.unrecorded_review_captures, entry.unrecorded_review_results)
+        for item in scan(
+            ctx.workspace_dir,
+            feature=ctx.feature,
+            gate=ROLE,
+            cli="codex",
+            recorded_paths=set(),
+        )
+    ]
+    assert len(outcomes) == len(calls) == 1
+    assert isinstance(
+        outcomes[0],
+        GateUsableReviewCapture if channel == "retained" else GateCanonicalReview,
+    )
+    assert (
+        entry.unverified_review_failure(
+            ctx.workspace_dir,
+            prepared=prepared,
+            recorded_paths={outcomes[0].artifact.path},
+        )
+        is None
+    )

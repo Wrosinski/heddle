@@ -29,6 +29,7 @@ from heddle.gate.registry import GATES
 from heddle.gate.types import GateContext, GateInvocationOverrides, GateType
 from heddle.kernel.model import is_terminal
 from heddle.kernel.project_config import KernelError, load_project_config_from_cwd
+from heddle.kernel.source_manifest import ObservedPath
 from heddle.runtime.cli_args import parse_gate_options
 from heddle.runtime.diagnostics import envelope_diagnostics, kernel_error_result
 from heddle.runtime.feature_context import (
@@ -208,15 +209,20 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
             )
         else:
             from heddle.runtime.readiness import select_review_milestone
+            from heddle.runtime.review_assignments import build_review_context
 
-            context = entry.build_gate_context(
+            captures: dict[str, ObservedPath] = {}
+            context = build_review_context(
                 snapshot,
                 config,
                 gate_type,
                 cli=cli,
-                milestone_id=select_review_milestone(config, snapshot, gate_type.name)
+                milestone_id=select_review_milestone(
+                    config, snapshot, gate_type.name, source_observations=captures
+                )
                 if gate_type.requires_milestone
                 else None,
+                source_observations=captures,
             )
             prepared = entry.prepare_gate_run(
                 context,
@@ -246,7 +252,9 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
         if snapshot is not None and snapshot.state.feature_policy is not None:
             from heddle.runtime.review_assignments import projection
 
-            policy_data = projection(config, snapshot)
+            policy_data = projection(
+                config, snapshot, source_observations=context.source_observations
+            )
     except (KernelError, OSError, UnicodeDecodeError) as error:
         typed_error = (
             error

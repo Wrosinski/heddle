@@ -42,6 +42,7 @@ from heddle.gate.io import (
     append_log,
     finish_launch,
     redact_bytes,
+    verify_optional_reports,
     write_launch_record,
 )
 from heddle.gate.prompt import OPTIONAL_REPORT_ACCESS
@@ -629,6 +630,7 @@ def _launch(
                 "a transport file changed after it was written, so agy was not "
                 f"launched: {'; '.join(changed)}"
             )
+        verify_optional_reports(paths, prepared)
 
     try:
         monitor = run_monitored(

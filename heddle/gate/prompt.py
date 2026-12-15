@@ -743,7 +743,7 @@ def build_rerun_ledger(ctx: GateContext) -> RerunLedger:
         or ctx.assignment_round.number == 1
         or not ctx.prior_review_artifacts
     ):
-        return RerunLedger(_legacy_ledger(ctx))
+        return _legacy_ledger(ctx)
 
     history = json.loads(ctx.document_review_context)
     latest: dict[tuple[str, str], dict[str, Any]] = {}
@@ -755,10 +755,16 @@ def build_rerun_ledger(ctx: GateContext) -> RerunLedger:
     history["required_prior_references"] = ctx.required_prior_references
     history["decisions"] = ctx.prior_decisions
 
-    # The frozen open set includes undisposed concerns and stale resolutions.
-    # Verification targets also include settled concerns, so they cannot tell
-    # us which historical evidence still supports outstanding work.
+    # Keep evidence for both the round's original duties and any reopened
+    # since. Bind changes in closure to the prompt even when the evidence
+    # itself is identical. Verification targets can include settled concerns.
     duties = set(ctx.assignment_round.before_open)
+    if (
+        ctx.current_open_references is not None
+        and set(ctx.current_open_references) != duties
+    ):
+        history["current_open_references"] = ctx.current_open_references
+        duties.update(ctx.current_open_references)
     duties.update(
         ref
         for ref, row in latest.items()
@@ -824,10 +830,10 @@ def build_rerun_ledger(ctx: GateContext) -> RerunLedger:
     return RerunLedger(text, len(section.encode()), tuple(entries))
 
 
-def _legacy_ledger(ctx: GateContext) -> str:
+def _legacy_ledger(ctx: GateContext) -> RerunLedger:
     """Preserve first-round and non-assignment delivery, including replay."""
     if ctx.document_review_round == 1:
-        return "\n".join(
+        text = "\n".join(
             (
                 "Native document-review assignment context:\n"
                 + ctx.document_review_context,
@@ -845,10 +851,18 @@ def _legacy_ledger(ctx: GateContext) -> str:
                 _decision_ground(ctx),
             )
         )
+        return RerunLedger(text)
     if ctx.prior_completed_runs < 1:
-        return _decision_ground(ctx)
+        return RerunLedger(_decision_ground(ctx))
+    heading = "Disposition Rerun Ledger (operator-generated; authoritative)"
+    if ctx.document_review_context:
+        heading = (
+            "Native document-review assignment context:\n"
+            + ctx.document_review_context
+            + "\n"
+            + heading
+        )
     lines = [
-        "Disposition Rerun Ledger (operator-generated; authoritative)",
         "===== BEGIN DISPOSITION RERUN LEDGER =====",
         f"This is completed review {ctx.prior_completed_runs + 1} of this "
         "gate for this scope — a DISPOSITION RERUN, not fresh discovery.",
@@ -868,12 +882,6 @@ def _legacy_ledger(ctx: GateContext) -> str:
         "fixes changed; everything else already had its full review in "
         "the prior rounds.",
     ]
-    if ctx.document_review_context:
-        lines.insert(
-            0,
-            "Native document-review assignment context:\n"
-            + ctx.document_review_context,
-        )
     if ctx.required_prior_references is not None:
         lines.append(
             "- Explicitly account in prior_dispositions for EVERY required "
@@ -898,7 +906,8 @@ def _legacy_ledger(ctx: GateContext) -> str:
         lines.append("Prior review artifacts: none in the captured input.")
     lines.extend(_decision_sections(ctx))
     lines.append("===== END DISPOSITION RERUN LEDGER =====")
-    return "\n".join(lines)
+    section = "\n".join(lines)
+    return RerunLedger(heading + "\n" + section, len(section.encode()))
 
 
 def _decision_ground(ctx: GateContext) -> str:

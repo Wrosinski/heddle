@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -26,8 +27,10 @@ from heddle.gate.diff import (
 from heddle.gate.results import (
     ReviewResult,
     bind_review_result,
+    decode_review_invocation,
     decode_review_result,
     serialize_review_result,
+    strict_json,
 )
 
 # The runtime compares a publication with the binding its launch's preparation
@@ -113,6 +116,46 @@ def unrecorded_review_captures(
     return tuple(outcomes)
 
 
+def _published_attempt(
+    workspace: Path, directory: Path, invocation: ReviewInvocation, publication: object
+) -> bool:
+    """Distinguish a crash after the create-only link from an incomplete attempt.
+
+    The ordinary publication scanners alone decide whether to reuse the result.
+    """
+    from heddle.gate.retained import MAX_CAPTURE_BYTES, decode_capture
+
+    if not isinstance(publication, dict):
+        return False
+    kind, digest = publication.get("kind"), publication.get("sha256")
+    if (
+        kind not in ("capture", "review")
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
+        return False
+    stem = directory.name.partition(".tmp.")[0]
+    path = directory.parent / f"{stem}.{digest}.{kind}.json"
+    try:
+        info = path.lstat()
+        if (info.st_dev, info.st_ino) != (
+            publication.get("device"),
+            publication.get("inode"),
+        ):
+            return False
+        _, text = read_contained_utf8_artifact(
+            workspace,
+            produced_path=path,
+            maximum=MAX_CAPTURE_BYTES if kind == "capture" else MAX_GATE_ARTIFACT_BYTES,
+        )
+        if artifact_identity(text) != digest:
+            return False
+        decode = decode_capture if kind == "capture" else decode_review_result
+        return decode(text.encode()).invocation == invocation
+    except (OSError, KernelError, ValueError):
+        return False
+
+
 def unverified_review_failure(
     workspace: Path, *, prepared: PreparedGateRun, recorded_paths: set[str]
 ) -> GateEngineFailure | None:
@@ -125,31 +168,69 @@ def unverified_review_failure(
     from heddle.gate.io import (
         REPORTS_PENDING,
         discard_optional_reports,
-        report_attempt_binding,
+        gate_output_basename,
+        remaining_optional_reports,
         temporary_artifacts,
         unredacted_stream,
     )
 
-    if prepared.optional_root_offset is None:
-        return None
-    expected = report_attempt_binding(prepared)
-    for marker in sorted((workspace / "reviews").glob(f"*.tmp.*/{REPORTS_PENDING}")):
+    # Other roles are running under independent locks and may clear their
+    # markers concurrently. Only inspect the role this caller locked.
+    basename = gate_output_basename(
+        prepared.gate,
+        None if prepared.scope == "feature" else prepared.scope,
+        prepared.invocation.exec_config.cli,
+    )
+    for marker in sorted(
+        (workspace / "reviews").glob(f"{basename}.tmp.*/{REPORTS_PENDING}")
+    ):
         relative = marker.relative_to(workspace).as_posix()
         if relative in recorded_paths:
             continue
-        _, binding = read_contained_utf8_artifact(
-            workspace, relative_path=relative, maximum=len(expected)
-        )
-        if binding != expected:
+        _, text = read_contained_utf8_artifact(workspace, relative_path=relative)
+        try:
+            binding = strict_json(text.encode())
+            if not isinstance(binding.get("invocation"), dict):
+                raise ValueError("missing launch invocation")
+            invocation = decode_review_invocation(binding["invocation"])
+        except ValueError as error:
+            raise _artifact_error(
+                f"invalid report attempt {relative}: {error}"
+            ) from error
+        if (
+            invocation.feature != prepared.feature
+            or invocation.gate != prepared.gate
+            or invocation.scope != prepared.scope
+            or invocation.execution.cli != prepared.invocation.exec_config.cli
+        ):
             continue
         directory = marker.parent
+        if _published_attempt(
+            workspace, directory, invocation, binding.get("publication")
+        ):
+            with suppress(OSError):
+                marker.unlink()
+            continue
+        if (
+            invocation.assignment_id != prepared.assignment_id
+            or invocation.round_number != prepared.round_number
+            or invocation.reviewer_slot != prepared.reviewer_slot
+        ):
+            continue
         scratch = temporary_artifacts(directory)
         if unredacted_stream(scratch["raw_out"]):
             del scratch["raw_out"]
+        warnings: tuple[str, ...] = ()
+        try:
+            discard_optional_reports(directory)
+        except OSError as error:
+            warnings = (
+                f"could not discard private reports for {directory.name}: {error}",
+            )
+        paths = (marker, *scratch.values(), *remaining_optional_reports(directory))
         artifacts = _inventory_artifacts(
-            workspace, [(path, "temporary") for path in (marker, *scratch.values())]
+            workspace, [(path, "temporary") for path in paths]
         )
-        discard_optional_reports(directory)
         return GateEngineFailure(
             gate_exit=1,
             reason=(
@@ -158,8 +239,9 @@ def unverified_review_failure(
                 "preserved attempt and retry from verified inputs."
             ),
             rerun_recommended=None,
-            structure_warnings=(),
+            structure_warnings=warnings,
             artifacts=artifacts,
+            interrupted_invocation=invocation,
         )
     return None
 
@@ -1087,9 +1169,13 @@ def _emitted_gate_artifacts(
         if raw:
             candidates.append((Path(raw), role))
     if produced.prompt:
-        from heddle.gate.io import REPORTS_PENDING
+        from heddle.gate.io import REPORTS_PENDING, remaining_optional_reports
 
-        candidates.append((Path(produced.prompt).parent / REPORTS_PENDING, "temporary"))
+        directory = Path(produced.prompt).parent
+        candidates.append((directory / REPORTS_PENDING, "temporary"))
+        candidates.extend(
+            (path, "temporary") for path in remaining_optional_reports(directory)
+        )
     return _inventory_artifacts(workspace, candidates)
 
 

@@ -13,7 +13,7 @@ from heddle.gate.input_navigation import (
     NAVIGATION_POLICY,
     navigation_index,
 )
-from heddle.gate.io import GatePaths, append_log
+from heddle.gate.io import GatePaths, append_log, verify_optional_reports
 from heddle.gate.results import (
     MAX_STREAM_BYTES,
     TruncatedReviewError,
@@ -190,6 +190,7 @@ def execute_codex(
         config,
         stdin_source=stdin_source,
         env=gate_agent_env(),
+        before_spawn=lambda: verify_optional_reports(paths, prepared),
     )
     if stdin_source != paths.prompt:
         _validate_prompt_capture(paths, prepared)

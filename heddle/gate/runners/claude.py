@@ -11,7 +11,7 @@ from heddle.contracts.limits import (
     GATE_BASH_MAX_TIMEOUT_S,
 )
 from heddle.gate.cli import GateArgs
-from heddle.gate.io import GatePaths, append_log
+from heddle.gate.io import GatePaths, append_log, verify_optional_reports
 from heddle.gate.results import (
     MAX_EVENT_BYTES,
     MAX_REVIEW_BYTES,
@@ -191,6 +191,7 @@ def execute_claude(
         config,
         stdin_source=paths.prompt,
         activity_filter=_claude_meaningful_activity,
+        before_spawn=lambda: verify_optional_reports(paths, prepared),
     )
     failure_reason: FailureReason | None
     response_warning = None
