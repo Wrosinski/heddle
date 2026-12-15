@@ -10,11 +10,15 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Literal
 
 CODEX_INLINE_LIMIT = 1_048_576
+# Reserve the same number of ASCII characters and bytes for every launch.
+# The random attempt directory never participates in logical input identity.
+OPTIONAL_ROOT = "run-local-reports".ljust(1024)
 # agy delivers at most 192,000 bytes of its wrapped message (a 15-byte header,
 # the content and a trailer of about 400 bytes). Content up to this many UTF-8
 # bytes is sent inline with margin to spare.
@@ -102,6 +106,35 @@ def navigation_index(text: str, diff_text: str) -> bytes:
         )
         + "\n"
     ).encode("ascii")
+
+
+def optional_report_locator(number: int) -> str:
+    """The one-based manifest order determines every filename, never report data."""
+    return f"report-{number}.json"
+
+
+def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]]:
+    """Expose one report in independently readable pieces plus its own index."""
+    pieces = []
+    for part, chunk in enumerate(_chunk_plan(raw), start=1):
+        name = f"report-{number}-{part}.txt"
+        pieces.append({"path": name, "sha256": chunk.sha256})
+        yield name, raw[chunk.start : chunk.end]
+    index = json.dumps({"pieces": pieces}, separators=(",", ":"))
+    yield optional_report_locator(number), index.encode("ascii")
+
+
+def bind_optional_root(text: str, offset: int | None, directory: str) -> str:
+    """Bind the generated JSON field alone. Quoted data can contain any marker."""
+    reserved = json.dumps(OPTIONAL_ROOT)
+    if offset is None or not text.startswith(reserved, offset):
+        raise ValueError("the prepared report directory binding is missing")
+    # Keep both the Codex character count and the Antigravity byte count.
+    # Escape wrapper tags even if they occur in a checkout directory name.
+    root = json.dumps(directory, ensure_ascii=True).replace("<", r"\u003c")
+    if len(root) > len(reserved):
+        raise ValueError("the encoded report directory exceeds the reserved space")
+    return text[:offset] + root.ljust(len(reserved)) + text[offset + len(reserved) :]
 
 
 def _sections(captured: bytes, diff: bytes) -> list[tuple[int, int, str, str | None]]:

@@ -422,6 +422,9 @@ class PreparedGateRun:
     # transport.stdin alone; None on every other lane. A pure function of the
     # capture, so the capture's identities cover it.
     antigravity_route: CaptureRoute | None = None
+    # Character offset of the opening JSON quote reserved for the private
+    # report root. Only this span of the logical stdin is bound at launch.
+    optional_root_offset: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "runtime_sections", tuple(self.runtime_sections))

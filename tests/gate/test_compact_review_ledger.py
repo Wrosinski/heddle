@@ -395,9 +395,8 @@ def check_workload(reports, rows):
 
 
 def compact(ctx):
-    """m1 activation seam. Exercise the candidate before m2 connects it."""
-    render = getattr(prompt, "build_compact_ledger", prompt.build_rerun_ledger)
-    return render(ctx)
+    """Read the same history the gate supplies to every CLI."""
+    return prompt.build_rerun_ledger(ctx).text
 
 
 def ledger_data(text):

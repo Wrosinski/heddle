@@ -3,6 +3,9 @@ from __future__ import annotations
 import os
 import shutil
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from heddle.contracts.gate_execution import GATE_CLI_BINARIES
@@ -12,14 +15,22 @@ from heddle.gate.findings import (
     structured_findings,
     structured_verdict,
 )
+from heddle.gate.input_navigation import bind_optional_root, route_antigravity_capture
 from heddle.gate.io import (
+    REPORTS_DIR,
+    REPORTS_PENDING,
     GatePaths,
     append_log,
     build_gate_paths,
     cleanup_previous_artifacts,
     cleanup_temp_dir,
+    discard_optional_reports,
+    publish_optional_reports,
     publish_review_result,
+    redact_text,
+    report_attempt_binding,
     rotate_existing_artifacts,
+    verify_optional_reports,
 )
 from heddle.gate.preparation import prepared_validation_error
 from heddle.gate.results import (
@@ -57,6 +68,40 @@ from heddle.kernel.project_config import (
     KernelError,
     load_project_config,
 )
+
+
+@contextmanager
+def _launch_input(
+    paths: GatePaths, prepared: PreparedGateRun
+) -> Iterator[PreparedGateRun]:
+    """Only the physical transport sees the private path. Keep the logical capture."""
+    offset = prepared.optional_root_offset
+    if offset is None:
+        yield prepared
+        return
+    root = paths.temp_dir / REPORTS_DIR
+    text = bind_optional_root(prepared.transport.stdin, offset, str(root))
+    route = prepared.antigravity_route
+    if route is not None:
+        # Refresh the mandatory chunks' digests after binding the fixed-width root.
+        bound = route_antigravity_capture(text)
+        if (bound.kind, bound.size) != (route.kind, route.size):
+            raise ValueError("the bound input differs from its preflight route")
+        route = bound
+    transport = replace(prepared.transport, stdin=text)
+    # Keep the attempt identifiable until a durable result or capture exists,
+    # even if the worker dies after checking and removing its private inputs.
+    pending = paths.temp_dir / REPORTS_PENDING
+    with pending.open("x", encoding="ascii") as marker:
+        marker.write(report_attempt_binding(prepared))
+    root.mkdir(mode=0o700)
+    try:
+        publish_optional_reports(paths, prepared)
+        verify_optional_reports(paths, prepared)
+        yield replace(prepared, transport=transport, antigravity_route=route)
+        verify_optional_reports(paths, prepared)
+    finally:
+        discard_optional_reports(paths.temp_dir)
 
 
 class GateRunner:
@@ -118,7 +163,6 @@ class GateRunner:
                 append_log(paths.log, f"CleanupWarning: {warning}")
             self._log_start(resolved_ctx, paths, diff)
             prompt_text = prepared.transport.stdin
-            paths.prompt.write_text(prompt_text)
             append_log(paths.log, f"Prompt:    {paths.prompt}")
             if "AUTHORITATIVE INPUT RESOLUTION OVERRIDE FOR CODEX" in prompt_text:
                 append_log(paths.log, "CodexEmbedMilestoneContext: 1")
@@ -137,7 +181,29 @@ class GateRunner:
                     cleanup_temp=True,
                 )
 
-            execution = self._execute(paths, prompt_text, prepared)
+            execution = None
+            try:
+                with _launch_input(paths, prepared) as launch:
+                    paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
+                    execution = self._execute(paths, launch.transport.stdin, launch)
+            except (OSError, ValueError) as error:
+                if prepared.optional_root_offset is None:
+                    raise
+                return self._failure_exit(
+                    ctx=resolved_ctx,
+                    paths=paths,
+                    diff=diff,
+                    overlap=overlap,
+                    preflight_result=preflight_result,
+                    reason=(
+                        f"{FailureReason.EXECUTION_FAILURE.value}: optional report "
+                        f"integrity failure for {paths.temp_dir.name}: "
+                        f"{redact_text(str(error))}. "
+                        "Retry from verified inputs."
+                    ),
+                    execution=execution,
+                    rotate_output=False,
+                )
             if execution.failure_reason is not None:
                 return self._failure_exit(
                     ctx=resolved_ctx,
@@ -355,7 +421,9 @@ class GateRunner:
                 preflight_result=preflight_result,
                 reason=FailureReason.CAPTURE_STORAGE.value,
                 execution=execution,
-                validation=ValidationResult(False, [str(error)]),
+                validation=ValidationResult(
+                    False, [str(error)], [redact_text(str(error))]
+                ),
                 rotate_output=False,
                 preserve_artifacts=True,
             )
@@ -488,6 +556,12 @@ class GateRunner:
         write_summary(paths.summary, summary)
         if log_status:
             append_log(paths.log, f"Status:    failure ({reason})")
+        if execution is not None and (
+            reason == execution.failure_reason or reason == FailureReason.EMPTY_OUTPUT
+        ):
+            # A classified provider failure is final for this physical call.
+            # In particular, entry may retry truncated output immediately.
+            (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
         if cleanup_temp:
             cleanup_temp_dir(paths)
         return summary, 1

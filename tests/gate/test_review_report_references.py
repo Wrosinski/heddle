@@ -337,6 +337,13 @@ def test_ac8_survivor_frozen_capture_recreates_reports(tmp_path, monkeypatch):
     result = run(ctx, prepared)
     assert isinstance(result, GateUsableReviewCapture), result
     decoded = decode_capture(serialize_capture(result.capture))
+    # A syntactically valid but byte-different copy must not be silently
+    # normalized when a v1 capture is published.
+    (source,) = decoded.validation.prior_reviews
+    changed = replace(source, content=source.content + " ")
+    validation = replace(decoded.validation, prior_reviews=(changed,))
+    with pytest.raises(ValueError, match=source.run_id):
+        serialize_capture(replace(decoded, validation=validation))
     assert (
         decoded.validation.prior_reviews[0].content
         == ctx.prior_review_artifacts[0].content
@@ -844,3 +851,45 @@ def test_ac5_survivor_retention_limit_includes_complete_reports(tmp_path, monkey
     assert results.decode_review_result(exact) == ctx.prior_review_artifacts[0].result
     with pytest.raises(ValueError, match="8388608-byte size limit"):
         results.decode_review_result(exact + b" ")
+
+
+@pytest.mark.parametrize("channel", ["valid", "retained"])
+def test_ac8_interrupted_publication_preserves_the_original_attempt(
+    tmp_path, monkeypatch, channel
+):
+    """Stop after copy verification but before a result or capture is durable."""
+    from heddle.gate import entry, runner
+
+    ctx = one_report(tmp_path)
+    prepared = prepare(ctx, "codex")
+    body = answer(ctx.required_prior_references)
+    if channel == "retained":
+        body["extra_note"] = "Read the original response"
+    calls = providers(monkeypatch, tmp_path, lambda *_: body)
+
+    def interrupt(*args, **kwargs):
+        raise SystemExit("before publication")
+
+    monkeypatch.setattr(runner, "publish_review_result", interrupt)
+    with pytest.raises(SystemExit, match="before publication"):
+        run(ctx, prepared)
+    assert len(calls) == 1
+    root = tmp_path / index(calls[0][1])["root"]
+    assert not root.exists()
+    failure = entry.unverified_review_failure(
+        ctx.workspace_dir, prepared=prepared, recorded_paths=set()
+    )
+    assert isinstance(failure, GateEngineFailure)
+    assert root.parent.name in failure.reason and "retry" in failure.reason.lower()
+    files = {item.path for item in failure.artifacts}
+    assert any(
+        body["summary"].encode() in (ctx.workspace_dir / item).read_bytes()
+        for item in files
+    )
+    assert (
+        entry.unverified_review_failure(
+            ctx.workspace_dir, prepared=prepared, recorded_paths=files
+        )
+        is None
+    )
+    assert len(calls) == 1

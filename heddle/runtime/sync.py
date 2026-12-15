@@ -146,9 +146,10 @@ def render_session_entry() -> str:
         "3. Run `heddle kickoff` only when `orient` routes there.\n\n"
         "A review session, which Heddle marks with `HEDDLE_AGENT_SESSION=gate`, "
         "is not a feature-work session: Heddle runs and records the review "
-        "itself, so never run `heddle` in one. A reviewer also stays out of the "
-        "feature's `reviews/` directory, which holds the other reviews; Heddle "
-        "does not credit a review that opens, lists or searches it.\n\n"
+        "itself, so never run `heddle` in one. Under the feature's `reviews/` "
+        "directory, read only the inputs Heddle names for this run, including "
+        "indexed optional reports. Never list or search the tree or open sibling "
+        "outputs, archives or files from other attempts.\n\n"
     )
 
 

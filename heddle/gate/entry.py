@@ -113,6 +113,57 @@ def unrecorded_review_captures(
     return tuple(outcomes)
 
 
+def unverified_review_failure(
+    workspace: Path, *, prepared: PreparedGateRun, recorded_paths: set[str]
+) -> GateEngineFailure | None:
+    """Under the gate lock, recover a crashed attempt only as a failed run.
+
+    The marker identifies an attempt without a known durable publication.
+    Indexing it with the responses makes the next retry independent of them.
+    Never check regenerated copies on behalf of an earlier launch.
+    """
+    from heddle.gate.io import (
+        REPORTS_PENDING,
+        discard_optional_reports,
+        report_attempt_binding,
+        temporary_artifacts,
+        unredacted_stream,
+    )
+
+    if prepared.optional_root_offset is None:
+        return None
+    expected = report_attempt_binding(prepared)
+    for marker in sorted((workspace / "reviews").glob(f"*.tmp.*/{REPORTS_PENDING}")):
+        relative = marker.relative_to(workspace).as_posix()
+        if relative in recorded_paths:
+            continue
+        _, binding = read_contained_utf8_artifact(
+            workspace, relative_path=relative, maximum=len(expected)
+        )
+        if binding != expected:
+            continue
+        directory = marker.parent
+        scratch = temporary_artifacts(directory)
+        if unredacted_stream(scratch["raw_out"]):
+            del scratch["raw_out"]
+        artifacts = _inventory_artifacts(
+            workspace, [(path, "temporary") for path in (marker, *scratch.values())]
+        )
+        discard_optional_reports(directory)
+        return GateEngineFailure(
+            gate_exit=1,
+            reason=(
+                "execution-failure: cannot establish completion and optional report "
+                f"integrity for interrupted attempt {directory.name}. Inspect the "
+                "preserved attempt and retry from verified inputs."
+            ),
+            rerun_recommended=None,
+            structure_warnings=(),
+            artifacts=artifacts,
+        )
+    return None
+
+
 def unrecorded_review_results(
     workspace: Path,
     *,
@@ -1035,6 +1086,16 @@ def _emitted_gate_artifacts(
     ):
         if raw:
             candidates.append((Path(raw), role))
+    if produced.prompt:
+        from heddle.gate.io import REPORTS_PENDING
+
+        candidates.append((Path(produced.prompt).parent / REPORTS_PENDING, "temporary"))
+    return _inventory_artifacts(workspace, candidates)
+
+
+def _inventory_artifacts(
+    workspace: Path, candidates: list[tuple[Path, str]]
+) -> tuple[ArtifactRef, ...]:
     inventory: list[ArtifactRef] = []
     by_path: dict[str, ArtifactRef] = {}
     for path, role in candidates:
@@ -1057,13 +1118,15 @@ def _emitted_gate_artifacts(
         try:
             with os.fdopen(descriptor, "rb") as stream:
                 descriptor = -1
-                content = stream.read()
+                digest = hashlib.sha256()
+                while block := stream.read(1024 * 1024):
+                    digest.update(block)
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
         reference = ArtifactRef(
             relative,
-            hashlib.sha256(content).hexdigest(),
+            digest.hexdigest(),
             cast(Any, role),
             mode=stat.S_IMODE(metadata.st_mode),
         )

@@ -13,12 +13,14 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from heddle.gate.cli import GateArgs
-from heddle.gate.types import GateContext
+from heddle.gate.input_navigation import optional_report_files
+from heddle.gate.results import bind_review_invocation, canonical_json
+from heddle.gate.types import GateContext, PreparedGateRun
 from heddle.io.process import (
     LAUNCH_TOKEN_ENV,
     ProcessIdentity,
@@ -94,6 +96,8 @@ class SummaryEmitter:
 IMPL_REVIEW_GATES = {"peer-review-sequential"}
 STALE_TEMP_DIR_MAX_AGE_SECONDS = 48 * 60 * 60
 _REVIEWS_TEMP_IGNORE_ENTRIES = ("*.tmp.*/", ".*.tmp")
+REPORTS_PENDING = "reports.pending"
+REPORTS_DIR = "reports"
 
 
 def build_output_name(ctx: GateContext, args: GateArgs) -> str:
@@ -265,11 +269,29 @@ def _ensure_lock_ignore(ignore: Path) -> None:
                 ) from error
 
 
+def temporary_artifacts(temp_dir: Path) -> dict[str, Path]:
+    """Known scratch files eligible for inventory, including after a worker crash."""
+    return {
+        "prompt": temp_dir / "prompt.md",
+        "raw_out": temp_dir / "raw.out",
+        "last_message": temp_dir / "last-message.txt",
+        "json_message": temp_dir / "json-message.txt",
+        "filtered_jsonl": temp_dir / "events.jsonl",
+        "command_output": temp_dir / "command-output.txt",
+    }
+
+
 def build_gate_paths(
     ctx: GateContext, args: GateArgs, *, truncate_log: bool = True
 ) -> GatePaths:
     artifact_dir, output_name = gate_artifact_location(ctx, args)
     artifact_dir.mkdir(parents=True, exist_ok=True)
+    if ctx.workspace_dir is not None and artifact_dir.is_symlink():
+        raise KernelError(
+            code="workspace-invalid",
+            message="the review directory cannot be a symbolic link",
+            hint="restore the feature's own reviews directory and retry",
+        )
     for entry in _REVIEWS_TEMP_IGNORE_ENTRIES:
         _ensure_ignore_entry(artifact_dir / ".gitignore", entry)
     # The recovery pass runs first and alone decides which launch directories
@@ -291,12 +313,7 @@ def build_gate_paths(
     summary = output.with_suffix(".gate-summary.json")
     previous_output = _backup_path(output, ".prev.md")
     previous_summary = _backup_path(summary, ".prev.gate-summary.json")
-    prompt = temp_dir / "prompt.md"
-    raw_out = temp_dir / "raw.out"
-    last_message = temp_dir / "last-message.txt"
-    json_message = temp_dir / "json-message.txt"
-    filtered_jsonl = temp_dir / "events.jsonl"
-    command_output = temp_dir / "command-output.txt"
+    scratch = temporary_artifacts(temp_dir)
 
     if truncate_log:
         log.write_text("")
@@ -305,12 +322,12 @@ def build_gate_paths(
         output=output,
         log=log,
         summary=summary,
-        prompt=prompt,
-        raw_out=raw_out,
-        last_message=last_message,
-        json_message=json_message,
-        filtered_jsonl=filtered_jsonl,
-        command_output=command_output,
+        prompt=scratch["prompt"],
+        raw_out=scratch["raw_out"],
+        last_message=scratch["last_message"],
+        json_message=scratch["json_message"],
+        filtered_jsonl=scratch["filtered_jsonl"],
+        command_output=scratch["command_output"],
         temp_dir=temp_dir,
         previous_output=previous_output,
         previous_summary=previous_summary,
@@ -369,6 +386,64 @@ def cleanup_temp_dir(paths: GatePaths) -> None:
     shutil.rmtree(paths.temp_dir, ignore_errors=True)
 
 
+def report_attempt_binding(prepared: PreparedGateRun) -> str:
+    """Match a pending failure only to its own prepared launch, never as credit."""
+    invocation = bind_review_invocation(prepared, prepared.feature)
+    return hashlib.sha256(canonical_json(asdict(invocation))).hexdigest()
+
+
+def _report_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]]:
+    for number, report in enumerate(prepared.prior_reviews, start=1):
+        for name, data in optional_report_files(number, report.content.encode()):
+            yield report.run_id, name, data
+
+
+def publish_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
+    """Write only generated filenames in this attempt's newly created directory."""
+    for source, name, data in _report_files(prepared):
+        try:
+            with (paths.temp_dir / REPORTS_DIR / name).open("xb") as stream:
+                stream.write(data)
+        except OSError as error:
+            raise OSError(f"{source} ({name}): {error}") from error
+
+
+def verify_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
+    """Compare every piece and pointer with its frozen source, including unread ones."""
+    if paths.temp_dir.is_symlink():
+        raise OSError("the attempt directory was replaced by a link")
+    directory = os.open(
+        paths.temp_dir / REPORTS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        for source, name, data in _report_files(prepared):
+            try:
+                fd = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                )
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise OSError("expected a private regular file")
+                    if stream.read(len(data) + 1) != data:
+                        raise OSError("bytes differ from the frozen source")
+            except OSError as error:
+                raise OSError(f"{source} ({name}): {error}") from error
+    finally:
+        os.close(directory)
+
+
+def discard_optional_reports(temp_dir: Path) -> None:
+    """Leave response artifacts intact, even if an input was replaced by a link."""
+    if temp_dir.is_symlink():
+        raise OSError("the attempt directory was replaced by a link")
+    directory = temp_dir / REPORTS_DIR
+    if directory.is_symlink():
+        directory.unlink()
+    elif directory.exists():
+        shutil.rmtree(directory)
+
+
 def cleanup_previous_artifacts(paths: GatePaths) -> None:
     for candidate in (paths.previous_output, paths.previous_summary):
         if candidate is None:
@@ -400,6 +475,13 @@ def publish_review_result(
     output, published_view, warnings = publish_review_artifact(
         paths.output, canonical, view, workspace=workspace, kind=kind
     )
+    # Publication is the first durable evidence of the original integrity
+    # check. An interruption before this point must leave the marker intact.
+    try:
+        (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
+    except OSError as error:
+        # The result is durable. Inventory the marker with its other scratch.
+        warnings += (f"could not clear the report attempt marker: {error}",)
     views = (
         (*paths.published_views, published_view)
         if published_view is not None
@@ -587,7 +669,11 @@ def cleanup_stale_temp_dirs(
     cutoff = (time.time() if now is None else now) - STALE_TEMP_DIR_MAX_AGE_SECONDS
     removed = 0
     for candidate in plans_dir.glob("*.tmp.*"):
-        if not candidate.is_dir() or candidate.name in retained:
+        if (
+            not candidate.is_dir()
+            or candidate.name in retained
+            or (candidate / REPORTS_PENDING).exists()
+        ):
             continue
         try:
             if candidate.stat().st_mtime >= cutoff:

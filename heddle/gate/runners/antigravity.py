@@ -44,6 +44,7 @@ from heddle.gate.io import (
     redact_bytes,
     write_launch_record,
 )
+from heddle.gate.prompt import OPTIONAL_REPORT_ACCESS
 from heddle.gate.results import (
     MAX_EVENT_BYTES,
     MAX_REVIEW_BYTES,
@@ -190,6 +191,9 @@ def _pointer(index: Path) -> str:
             "index order: a chunk left unread fails the review. Your "
             "instructions continue in those chunks; follow them once every "
             "chunk is read.",
+            OPTIONAL_REPORT_ACCESS,
+            "Use only `view_file` for those reports. They cannot substitute for "
+            "mandatory chunks.",
             "",
         )
     )
