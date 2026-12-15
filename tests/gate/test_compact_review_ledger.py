@@ -844,3 +844,53 @@ def test_ac2_ac3_native_reinspection_and_closure(tmp_path, monkeypatch):
     ).ok
     assert not outstanding() and review_status(path, role=ROLE)["closed"]
     assert data["reports"][1]["coverage"]["ac_mapping"] == [mapping]
+
+
+@pytest.mark.parametrize("reason", ["retained", "undisposed", "stale"])
+def test_ac2_open_coverage_keeps_evidence(tmp_path, monkeypatch, reason):
+    from heddle.contracts import operations as ops
+    from heddle.gate import entry as engine
+    from heddle.runtime.application import execute
+    from heddle.runtime.feature_context import resolve_snapshot_from_cwd
+    from tests.tiering_helpers import ASTRA, entry
+    from tests.tiering_review_helpers import (
+        V7_FEATURE,
+        current_host,
+        dispose,
+        open_round,
+        provider_transport,
+        review_status,
+    )
+    from tests.tiering_review_helpers import (
+        disposition as record,
+    )
+
+    _, path = current_host(
+        tmp_path, monkeypatch, stage=ROLE, overrides={ROLE: entry(ROLE)}
+    )
+    body = review_content(ROLE, findings=[finding("P-1", classification="implement")])
+    mapping = body["details"]["ac_mapping"][0]
+    mapping["evidence"]["explanation"] = "The reservation survived queue replay."
+    provider_transport(monkeypatch, body)
+    first = execute(ops.RunGate(ROLE, feature=V7_FEATURE, **ASTRA))
+    assert first.ok and first.data["accepted"], first.to_envelope()
+    run = first.data["run_id"]
+    rows = [record(run, "P-1")]
+    if reason != "undisposed":
+        status = "retained" if reason == "retained" else "addressed"
+        rows.append(record(run, "@coverage", status=status, requires_inspection=False))
+    assert dispose(path, rows).ok
+    if reason == "stale":
+        assert review_status(path, role=ROLE)["closed"]
+        with (path.parent / "plan.md").open("a") as plan:
+            plan.write("\nAdd a receipt check after replay.\n")
+    assert [run, "@coverage"] in review_status(path, role=ROLE)["open_refs"]
+    assert open_round(path, role=ROLE).ok
+    frame = resolve_snapshot_from_cwd(V7_FEATURE)
+    ctx = engine.build_gate_context(
+        frame.snapshot, frame.config, GATES[ROLE], cli="codex"
+    )
+    assert (run, "@coverage") in ctx.assignment_round.before_open
+    (report,) = ledger_data(compact(ctx))["reports"]
+    assert report["run_id"] == run
+    assert report["coverage"]["ac_mapping"] == [mapping]

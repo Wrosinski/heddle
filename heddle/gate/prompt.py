@@ -632,7 +632,7 @@ def _compact_report(
         return {**origin, "full_report_required": True}
 
     del report["summary"], report["observations"]
-    # Inspection is assigned to an origin, without a narrower assessment ID.
+    # Duties are assigned to origins, without a narrower assessment ID.
     # Even a successful row or a linked disposition can be the disputed proof.
     if preserve_evidence:
         return {**origin, **report, "coverage": coverage}
@@ -676,27 +676,31 @@ def build_compact_ledger(ctx: GateContext) -> str:
     history["required_prior_references"] = ctx.required_prior_references
     history["decisions"] = ctx.prior_decisions
 
-    # Targets include settled concerns from the preceding round. Only the
-    # frozen open set and the current lead facts describe outstanding work.
+    # The frozen open set includes undisposed concerns and stale resolutions.
+    # Verification targets also include settled concerns, so they cannot tell
+    # us which historical evidence still supports outstanding work.
     duties = set(ctx.assignment_round.before_open)
-    inspections = {
+    duties.update(
         ref
         for ref, row in latest.items()
-        if row["requires_inspection"] and (row["status"] == "retained" or ref in duties)
-    }
-    inspection_runs = {run_id for run_id, _ in inspections}
-    duties.update(ctx.required_prior_references or ())
-    duties.update(inspections)
+        if row["status"] in {"retained", "awaiting-decision"}
+    )
     duties.update(
         (decision["origin_run_id"], decision["origin_finding_id"])
         for decision in ctx.prior_decisions
         if decision["status"] == "pending"
     )
+    evidence_runs = {run_id for run_id, _ in duties}
+    evidence_runs.update(
+        row["review_run_id"]
+        for ref, row in latest.items()
+        if ref in duties and row["evidence_kind"] == "review"
+    )
     reports = []
     complete = []
     for artifact in ctx.prior_review_artifacts:
         report = _compact_report(
-            artifact, duties, preserve_evidence=artifact.run_id in inspection_runs
+            artifact, duties, preserve_evidence=artifact.run_id in evidence_runs
         )
         reports.append(report)
         if report.get("full_report_required"):
