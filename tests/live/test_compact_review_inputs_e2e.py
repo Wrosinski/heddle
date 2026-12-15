@@ -59,7 +59,7 @@ from tests.tiering_review_helpers import (
 pytestmark = [pytest.mark.live, pytest.mark.e2e]
 REVIEWERS = {"claude": FABLE, "codex": ASTRA_XHIGH, "antigravity": NEON}
 BIN = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
-STAGES = ("implement-exit", "post-review")
+STAGES = ("implement-exit", "implement-exit-recheck", "post-review")
 
 
 def prepare_lookup(tmp_path, monkeypatch, cli):
@@ -80,7 +80,9 @@ def prepare_lookup(tmp_path, monkeypatch, cli):
             "\n## Verification evidence\n\n"
             "The two discovery reviewers recorded independent receipt checks. "
             "Verify their recorded observations using the report locators in the "
-            "runtime manifest. For each original @coverage disposition quote its "
+            "runtime manifest. Read each piece separately using the full path "
+            "from the manifest root and the locator. "
+            "For each original @coverage disposition quote its "
             "receipt codes once each, in order, and the inline control once. "
             "In each disposition's evidence.references include the exact relative "
             "locator from that report's index entry. Name the pieces read in "
@@ -434,7 +436,9 @@ def named_reports(paths, command, cwd, files):
     }
 
 
-def access_trace(cli, raw, root, files, cwd, expected=None, *, locators=()):
+def access_trace(
+    cli, raw, root, files, cwd, expected=None, *, locators=(), piece_digests=None
+):
     """Keep terminal read observations apart from a provider's size summary."""
     trace = []
     accessed = set()
@@ -507,8 +511,19 @@ def access_trace(cli, raw, root, files, cwd, expected=None, *, locators=()):
         violations += int(forbidden)
         named = named_reports(paths, command, start, files)
         reads = set()
+        matched = set()
         if success and shown and not forbidden:
-            for run_id in named:
+            # Some Codex events omit cwd. Keep byte evidence separate from
+            # path evidence. Only a simple cat of one unique piece qualifies.
+            if cli == "codex" and not named and piece_digests:
+                candidates = [p for p in files if command == f"cat {p.name}"]
+                if len(candidates) == 1:
+                    piece = candidates[0]
+                    if piece not in locators and hashlib.sha256(
+                        shown.encode()
+                    ).digest() == piece_digests.get(piece):
+                        matched.add(files[piece])
+            for run_id in named | matched:
                 if any(
                     code in shown and code not in command
                     for code in (expected or {}).get(run_id, ())
@@ -532,6 +547,7 @@ def access_trace(cli, raw, root, files, cwd, expected=None, *, locators=()):
                 tool=name,
                 succeeded=success,
                 named=sorted(named),
+                matched_by_content=sorted(matched),
                 report_ids=sorted(reads),
                 out_of_scope=forbidden,
             )
@@ -667,6 +683,7 @@ def guard(
                         cwd,
                         expected,
                         locators={root / r["locator"] for r in entries},
+                        piece_digests=snapshots,
                     )
                 )
 

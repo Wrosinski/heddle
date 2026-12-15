@@ -40,7 +40,13 @@ REVIEWERS = {"codex": ASTRA_XHIGH, "claude": FABLE, "antigravity": NEON}
 @pytest.fixture(scope="module")
 def stage_directory():
     root = Path(os.environ["HEDDLE_COMPACT_EVIDENCE"]).resolve(strict=True)
-    assert root.name in {"m2", "m3", "implement-exit", "post-review"}
+    assert root.name in {
+        "m2",
+        "m3",
+        "implement-exit",
+        "implement-exit-recheck",
+        "post-review",
+    }
     assert root.is_dir() and root.is_absolute() and not root.stat().st_mode & 0o077
     dest = root / "installed"
     dest.mkdir(mode=0o700)

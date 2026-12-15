@@ -1196,6 +1196,7 @@ def _synthetic_dispatch(tmp_path, monkeypatch, cli):
 
 
 def test_live_retrieval_requires_evidence_and_respects_scope(tmp_path):
+    import hashlib
     import json
 
     import pytest
@@ -1268,9 +1269,42 @@ def test_live_retrieval_requires_evidence_and_respects_scope(tmp_path):
         return dict(
             intact=True,
             **live.access_trace(
-                cli, raw, root, files, tmp_path, expected, locators={locator}
+                cli,
+                raw,
+                root,
+                files,
+                tmp_path,
+                expected,
+                locators={locator},
+                piece_digests={
+                    key: hashlib.sha256(body.encode()).digest() for key in files
+                },
             ),
         )
+
+    # A Codex command event may omit the working directory. Only an exact
+    # match to a uniquely named private piece can then establish the read.
+    body = f"receipt {code}\n"
+    bare = "/usr/bin/zsh -lc 'cat piece-1'"
+    complete = observe("codex", command=bare, output=body)
+    assert complete["accessed"] == ["source"]
+    live.check_retrieval(dict(report, dispatch=complete))
+    for failure in (
+        observe("codex", command=bare, output=body, ok=False),
+        observe("codex", command=bare, output=body, pending=True),
+        observe("codex", command=bare, output=code),
+        observe("codex", command=bare, output=body + "extra"),
+        observe("codex", command="cat index.json", output=body),
+        observe("codex", command="cat ../foreign/piece-1", output=body),
+        observe("codex", command="cat piece-*", output=body),
+        observe("codex", command="cat unrelated", output=body),
+        observe("codex", command=f"echo {code}", output=body),
+    ):
+        assert not failure["accessed"]
+    duplicate = root / "elsewhere" / piece.name
+    files[duplicate] = "peer"
+    assert not observe("codex", command=bare, output=body)["accessed"]
+    del files[duplicate]
 
     for cli in ("claude", "codex", "antigravity"):
         success = observe(cli)
