@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from dataclasses import asdict, replace
 
 import pytest
@@ -422,6 +423,16 @@ def check_history(text, ids, expected, latest, targets):
     assert [r["run_id"] for r in reports if r["coverage"]] == list(ids)
     assert sorted(map(tuple, data["required_prior_references"])) == sorted(targets)
     for row, original in zip(reports, expected, strict=True):
+        # The four authored plan reports all have one successful mapping.
+        # Its supporting trace may move. Narrative evidence, the covered AC,
+        # milestones, dependencies and verification all remain required.
+        issued = deepcopy(original["details"])
+        actual = deepcopy(row["coverage"])
+        (mapping,) = issued["ac_mapping"]
+        assert mapping["ac_id"] == "AC-1" and mapping["assessment"] == "covered"
+        mapping.pop("evidence")
+        actual["ac_mapping"][0].pop("evidence", None)
+        assert actual == issued
         assert row["findings"] == original["findings"]
         assert row["verdict"] == original["verdict"]
         assert row["limitations"] == original["limitations"]
@@ -494,6 +505,29 @@ def test_ac2_quoted_data_decision_origin_gaps_and_retained_links(tmp_path):
     assert len(data["lead_dispositions"]) == 1
     assert data["lead_dispositions"][0]["requires_inspection"]
     assert last["coverage"]["ac_mapping"] == c["details"]["ac_mapping"]
+
+    prepared = prepare(ctx, "codex")
+    candidate = review_content(ROLE)
+    candidate["prior_dispositions"] = [
+        disposition(finding_ref(RUNS[1], "P-1"), action="addressed"),
+        disposition(
+            finding_ref(RUNS[0], "P-1"),
+            action="awaiting_decision",
+            decision_id="D7",
+            decision_origin=finding_ref(RUNS[0], "P-1"),
+        ),
+    ]
+
+    def validate():
+        decoded = decode_review_content(
+            canonical_json(candidate), review_output_contract(ROLE)
+        )
+        validate_review(decoded, prepared)
+
+    validate()
+    candidate["prior_dispositions"][1]["decision_origin"] = finding_ref(RUNS[1], "P-1")
+    with pytest.raises(ValueError, match="decision origin"):
+        validate()
 
 
 def unclassified(root, extra=0):
@@ -655,3 +689,158 @@ def test_ac3_survivor_frozen_validation_and_inspection_are_distinct():
         )
         assert status.open_refs == expected
         assert status.closed == (not expected)
+
+
+def test_ac2_shared_comparison_rejects_lost_obligations(tmp_path):
+    """Remove a required fact at a time from the actual calibrated history."""
+    reports, rows = history()
+    text = compact(context(tmp_path, reports, rows))
+    expected = [json.loads(r.content)["content"] for r in reports]
+
+    def check(value):
+        rendered = "===== BEGIN COMPACT REVIEW HISTORY =====\n" + json.dumps(value)
+        check_history(rendered, RUNS, expected, rows[24:], origins(RUNS)[-3:])
+
+    control = ledger_data(text)
+    control["reports"][-1]["coverage"]["ac_mapping"][0].pop("evidence", None)
+    check(control)
+    for remove in (
+        lambda d: d["reports"][-1]["coverage"].pop("ac_mapping"),
+        lambda d: d["reports"][0]["coverage"]["dimensions"][0].pop("evidence"),
+        lambda d: d["reports"][-1]["coverage"]["ac_mapping"][0].pop("milestones"),
+        lambda d: d["reports"][-1]["coverage"]["ac_mapping"][0].pop("assessment"),
+        lambda d: d["reports"][0]["findings"].pop(),
+        lambda d: d["reports"][1].pop("verdict"),
+        lambda d: d["reports"][2]["regressions"].pop(),
+        lambda d: d["reports"][3]["limitations"].pop(),
+        lambda d: d["reports"][2]["prior_dispositions"].pop(),
+        lambda d: d["lead_dispositions"].pop(),
+        lambda d: d["required_prior_references"].pop(),
+    ):
+        changed = ledger_data(text)
+        remove(changed)
+        with pytest.raises((AssertionError, KeyError)):
+            check(changed)
+
+
+def test_ac2_ac3_native_reinspection_and_closure(tmp_path, monkeypatch):
+    """Same local ID in two accepted runs. Only the second still owes review."""
+    from heddle.contracts import operations as ops
+    from heddle.gate import entry as engine
+    from heddle.runtime.application import execute
+    from heddle.runtime.feature_context import resolve_snapshot_from_cwd
+    from tests.tiering_helpers import ASTRA, entry
+    from tests.tiering_review_helpers import (
+        V7_FEATURE,
+        current_host,
+        dispose,
+        open_round,
+        provider_transport,
+        review_status,
+    )
+    from tests.tiering_review_helpers import (
+        disposition as record,
+    )
+
+    _, path = current_host(
+        tmp_path, monkeypatch, stage=ROLE, overrides={ROLE: entry(ROLE, limit=3)}
+    )
+    body = review_content(ROLE, findings=[finding("P-1", classification="implement")])
+    calls = provider_transport(monkeypatch, body)
+
+    def launch():
+        result = execute(ops.RunGate(ROLE, feature=V7_FEATURE, **ASTRA))
+        assert result.ok and result.data["accepted"], result.to_envelope()
+        return result.data["run_id"]
+
+    def outstanding():
+        return {tuple(ref) for ref in review_status(path, role=ROLE)["open_refs"]}
+
+    first = launch()
+    identifiers = ("P-1", "@coverage")
+    assert dispose(path, [record(first, item) for item in identifiers]).ok
+    assert not outstanding()
+    assert open_round(path, role=ROLE).ok
+    body["regressions"] = [dict(finding_id="P-1", evidence=evidence())]
+    body["prior_dispositions"] = [
+        disposition(finding_ref(first, item), action="addressed")
+        for item in identifiers
+    ]
+    mapping = body["details"]["ac_mapping"][0]
+    mapping["evidence"]["explanation"] = "Inspect transfers at the reservation boundary"
+    second = launch()
+    expected = {(second, item) for item in identifiers}
+    assert outstanding() == expected
+    assert dispose(
+        path,
+        [
+            record(
+                second,
+                item,
+                status="retained",
+                requires_inspection=True,
+                reason="Reinspect the covered AC-1 mapping and the receipt failure",
+            )
+            for item in identifiers
+        ],
+    ).ok
+    assert open_round(path, role=ROLE).ok
+
+    frame = resolve_snapshot_from_cwd(V7_FEATURE)
+    ctx = engine.build_gate_context(
+        frame.snapshot, frame.config, GATES[ROLE], cli="codex"
+    )
+    prepared = engine.prepare_gate_run(
+        ctx,
+        gate_type=GATES[ROLE],
+        exec_config=GateExecutionConfig(**ASTRA, sandbox="danger-full-access"),
+    )
+    data = ledger_data(compact(ctx))
+    assert {tuple(row) for row in data["required_prior_references"]} == expected
+    assert set(prepared.required_prior_references) == expected
+    assert [row["run_id"] for row in data["reports"]] == [first, second]
+    assert [row["findings"][0]["id"] for row in data["reports"]] == ["P-1", "P-1"]
+    assert "evidence" not in data["reports"][0]["coverage"]["ac_mapping"][0]
+
+    body.clear()
+    body.update(review_content(ROLE))
+    rows = [
+        disposition(finding_ref(second, item), action="addressed")
+        for item in identifiers
+    ]
+
+    def validate(items):
+        decoded = decode_review_content(
+            canonical_json(dict(body, prior_dispositions=items)),
+            review_output_contract(ROLE),
+        )
+        validate_review(decoded, prepared)
+
+    with pytest.raises(ValueError, match="verification target"):
+        validate(rows[:1])
+    with pytest.raises(ValueError, match="accounting"):
+        validate(
+            [*rows, disposition(finding_ref("invented", "P-1"), action="addressed")]
+        )
+    validate(rows)
+    body["prior_dispositions"] = rows
+    third = launch()
+    assert len(calls) == 3
+    assert outstanding() == expected | {(third, "@coverage")}
+    invalid = dispose(
+        path, [record(second, "P-1", evidence_kind="review", review_run_id=first)]
+    )
+    assert not invalid.ok and "review-not-qualifying" in str(invalid.to_envelope())
+    assert outstanding() == expected | {(third, "@coverage")}
+    assert dispose(
+        path,
+        [
+            *[
+                record(second, item, evidence_kind="review", review_run_id=third)
+                for item in identifiers
+            ],
+            record(third, "@coverage"),
+        ],
+    ).ok
+    assert not outstanding() and review_status(path, role=ROLE)["closed"]
+    assert data["reports"][1]["coverage"]["ac_mapping"] == [mapping]
