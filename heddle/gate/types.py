@@ -58,7 +58,7 @@ class FailureReason(StrEnum):
     REVIEWED_SOURCE_UNAVAILABLE = "reviewed-source-unavailable"
     REFUSAL = "model-refusal"
     MODEL_SUBSTITUTED = "model-substituted"
-    # The runner fails without retry. A recorded quota error can change the round.
+    ANTIGRAVITY_INPUT_TOO_LARGE = "antigravity-input-too-large"
     ANTIGRAVITY_QUOTA = "antigravity-quota"
     ANTIGRAVITY_API_ERROR = "antigravity-api-error"
     ANTIGRAVITY_CONTEXT_COMPACTED = "antigravity-context-compacted"

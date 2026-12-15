@@ -19,6 +19,7 @@ from typing import Any, cast
 from heddle.contracts import operations as ops
 from heddle.contracts.gate_execution import (
     FALLBACK_FAILURE_REASONS,
+    NEON_FALLBACK_REASONS,
     model_fallback,
     model_selection_refusal,
 )
@@ -689,15 +690,15 @@ def _prepare_member(
     # A resumed command can be the first time the operator sees the switch.
     if policy.assignment.rounds:
         from heddle.kernel import review_assignments as core
-        from heddle.runtime.review_assignments import quota_note
+        from heddle.runtime.review_assignments import neon_fallback_note
 
-        failure = core.neon_quota_failure(
+        failure = core.neon_fallback_failure(
             core.assignment_runs(snapshot.state, policy.assignment),
             policy.assignment,
             policy.assignment.rounds[-1],
         )
         if failure is not None:
-            preparation_diagnostics += (quota_note(policy.assignment, failure),)
+            preparation_diagnostics += (neon_fallback_note(policy.assignment, failure),)
     candidates = tuple(
         run
         for fact in snapshot.state.gates
@@ -2150,12 +2151,12 @@ def _model_fallback(
     from heddle.kernel import review_assignments as core
 
     execution = member.invocation.exec_config
-    quota = (
+    neon_failure = (
         isinstance(member.completion, GateEngineFailure)
-        and member.completion.reason == FailureReason.ANTIGRAVITY_QUOTA
+        and member.completion.reason in NEON_FALLBACK_REASONS
     )
     if member.run_id is None or (
-        not quota and model_fallback(execution.cli, execution.model) is None
+        not neon_failure and model_fallback(execution.cli, execution.model) is None
     ):
         return None
     current = resolve_snapshot_from_cwd(member.parsed.feature, writable=True)
@@ -2168,8 +2169,8 @@ def _model_fallback(
     if failed is None or failed.round_number is None:
         return None
     row = assignment.rounds[failed.round_number - 1]
-    if quota:
-        if core.neon_quota_failure(runs, assignment, row) != failed:
+    if neon_failure:
+        if core.neon_fallback_failure(runs, assignment, row) != failed:
             return None
         if failed.reviewer_slot == "secondary":
             # The primary runs through its own normal path, exactly once.
@@ -2196,7 +2197,9 @@ def _model_fallback(
         )
     except KernelError as error:
         blocked = _fallback_not_started(member, failed, error)
-        return _noting_fallback(blocked, assignment, failed) if quota else blocked
+        return (
+            _noting_fallback(blocked, assignment, failed) if neon_failure else blocked
+        )
     if invocation.exec_config == execution:
         return None
     result = _run_locked(
@@ -2232,7 +2235,7 @@ def _noting_fallback(
     result: HeddleResult, assignment: ReviewAssignment, failed: GateRun
 ) -> HeddleResult:
     """Name the failed run a fallback replaced, in the fallback's own envelope."""
-    from heddle.runtime.review_assignments import quota_note
+    from heddle.runtime.review_assignments import neon_fallback_note
 
     execution = dict(failed.execution_config or {})
     origin = {
@@ -2244,8 +2247,8 @@ def _noting_fallback(
     }
     failed_on = f"{execution.get('model')} at {execution.get('reasoning_effort')}"
     note = (
-        quota_note(assignment, failed)
-        if failed.failure_reason == FailureReason.ANTIGRAVITY_QUOTA
+        neon_fallback_note(assignment, failed)
+        if failed.failure_reason in NEON_FALLBACK_REASONS
         else Diagnostic(
             severity=Severity.ADVISORY,
             code="model-fallback",

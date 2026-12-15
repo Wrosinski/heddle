@@ -35,6 +35,7 @@ from heddle.gate.results import (
 from heddle.gate.results import bind_review_invocation as bind_review_invocation
 from heddle.gate.types import (
     DiffResult,
+    FailureReason,
     FindingsInfo,
     GateCanonicalReview,
     GateContext,
@@ -781,6 +782,17 @@ def run_gate_for_runtime(
             code="workspace-invalid",
             message="gate execution requires a prepared invocation",
             hint="prepare the selected gate again",
+        )
+    route = prepared.antigravity_route
+    if route is not None and route.kind == "refused":
+        return GateEngineFailure(
+            gate_exit=1,
+            reason=FailureReason.ANTIGRAVITY_INPUT_TOO_LARGE,
+            rerun_recommended=False,
+            structure_warnings=(
+                f"Input of {route.size:,} UTF-8 bytes exceeds the "
+                f"{route.ceiling:,}-byte Antigravity limit. Gemini was not launched.",
+            ),
         )
     args = GateArgs(
         gate_name=gate_type.name,

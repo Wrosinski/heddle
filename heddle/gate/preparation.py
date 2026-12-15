@@ -79,6 +79,7 @@ from heddle.io.source import (
 )
 from heddle.kernel.managed_regions import authored_plan, authored_plan_observation
 from heddle.kernel.project_config import KernelError
+from heddle.kernel.review_assignments import neon_milestone_primary
 from heddle.kernel.review_equivalence import equivalence_identity
 from heddle.kernel.source_manifest import (
     EvidenceComponent,
@@ -531,7 +532,15 @@ def _prepare_variant(
         # Test the original assembled length once: the inline boundary stays put.
         stdin = NAVIGATION_POLICY + "\n\n" + stdin
     route = lane.route_capture(stdin) if lane.route_capture is not None else None
-    if route is not None and route.kind == "refused":
+    if (
+        route is not None
+        and route.kind == "refused"
+        and not (
+            context.reviewer_slot == "primary"
+            and context.assignment_round is not None
+            and neon_milestone_primary(gate_type.name, context.assignment_round)
+        )
+    ):
         raise _antigravity_input_too_large(context, gate_type, route)
     transport = PromptTransport(system=captured.prompt.transport.system, stdin=stdin)
     effective_digest = hashlib.sha256(

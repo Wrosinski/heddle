@@ -285,10 +285,10 @@ def _read_surface(
             exit_codes=_READ_SURFACE_EXITS,
             diagnostics=resolved.diagnostics,
         )
-    from heddle.runtime.review_assignments import quota_notes
+    from heddle.runtime.review_assignments import neon_fallback_notes
 
     snapshot = resolved.snapshot
-    notices = quota_notes(snapshot.state)
+    notices = neon_fallback_notes(snapshot.state)
     if is_terminal(snapshot.state):
         from heddle.runtime.completion import completion_result
 

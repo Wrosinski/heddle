@@ -22,7 +22,11 @@ from heddle.contracts.feature_policy import (
     ReviewResolution,
     ReviewRound,
 )
-from heddle.contracts.gate_execution import FALLBACK_FAILURE_REASONS, model_fallback
+from heddle.contracts.gate_execution import (
+    FALLBACK_FAILURE_REASONS,
+    NEON_FALLBACK_REASONS,
+    model_fallback,
+)
 from heddle.contracts.review_assignments import (
     DISPOSITION_STATUSES,
     EVIDENCE_KINDS,
@@ -1223,20 +1227,28 @@ def round_reviewer(
     return reviewer
 
 
-def neon_quota_failure(
+def neon_milestone_primary(role: str, row: AssignmentRound) -> bool:
+    return (
+        role == "milestone-review"
+        and any(s.name == "primary" and s.reviewer == NEON_REVIEWER for s in row.slots)
+        and all(s.reviewer.cli != OPUS_REVIEWER.cli for s in row.slots)
+    )
+
+
+def neon_fallback_failure(
     runs: Iterable[GateRun], assignment: ReviewAssignment, row: AssignmentRound
 ) -> GateRun | None:
-    """Find the quota event that changes this round's required reviewers."""
+    """Find the failure that changes this round's required reviewers."""
     reviewers = {slot.name: slot.reviewer for slot in row.slots}
-    if assignment.role == "milestone-review" and not any(
-        reviewer.cli == OPUS_REVIEWER.cli for reviewer in reviewers.values()
-    ):
+    if neon_milestone_primary(assignment.role, row):
         target = "primary"
+        reasons = NEON_FALLBACK_REASONS
     elif (
         assignment.role == "peer-review-sequential"
         and reviewers.get("primary") == OPUS_REVIEWER
     ):
         target = "secondary"
+        reasons = frozenset({"antigravity-quota"})
     else:
         return None
     if reviewers.get(target) != NEON_REVIEWER:
@@ -1252,7 +1264,7 @@ def neon_quota_failure(
             if run.verdict.get("status") != "error":
                 # Preserve a Neon review completed under the old retry rule.
                 return None
-            if run.failure_reason == "antigravity-quota":
+            if run.failure_reason in reasons:
                 failure = run
     return failure
 
@@ -1262,7 +1274,7 @@ def _serving_slots(
     assignment: ReviewAssignment,
     row: AssignmentRound,
 ) -> tuple[ReviewerSlot, ...]:
-    failure = neon_quota_failure(runs, assignment, row)
+    failure = neon_fallback_failure(runs, assignment, row)
     slots = []
     for slot in row.slots:
         if failure is not None and slot.name == failure.reviewer_slot:
@@ -1855,11 +1867,11 @@ def validate_assignments(state: StateFile) -> None:
                     attempt.outcome, EngineFailure
                 ):
                     raise invalid("gate event outcome differs from its review attempt")
-                if run.failure_reason == "antigravity-quota" and (
+                if run.failure_reason in NEON_FALLBACK_REASONS and (
                     not isinstance(attempt.outcome, EngineFailure)
                     or attempt.outcome.reason != run.failure_reason
                 ):
-                    raise invalid("quota failure differs from its review attempt")
+                    raise invalid("Neon failure differs from its review attempt")
             run_assignment = assignments.get(run.assignment_id or "")
             if run_assignment is None or (
                 run_assignment.role,

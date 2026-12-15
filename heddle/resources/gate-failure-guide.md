@@ -382,6 +382,14 @@ separate native stop-resolution and round-open route afterward.
 
 **Remedy:** A completed current response with truncated content uses retained interpretation above. If provider completion was not established, inspect the archived attempt and log, repair the interruption, and retry only within the existing authority and limit.
 
+## `antigravity-input-too-large`
+
+**Status:** emitted
+
+**Evidence:** The frozen review exceeds the Antigravity input limit. Heddle records a pre-launch refusal for the default Neon milestone primary when the round has no other Claude reviewer. Gemini receives no call and earns no credit.
+
+**Remedy:** Heddle sends the full review to Opus 5.5 at `xhigh` for that round and keeps the scheduled secondary. Follow readiness to resume an interrupted launch. Other assignments retain the preflight refusal.
+
 ## `antigravity-quota`
 
 **Status:** emitted

@@ -340,10 +340,13 @@ and holds nothing `agy` could strip or misread. Otherwise it writes the input
 as chunk files with an index, and the reviewer must read every chunk whole
 with `view_file`; a chunk left unread fails the review as
 `antigravity-incomplete-coverage`. Input above the lane's 250,000-byte ceiling
-is refused before any launch with `antigravity-input-too-large`, which names
-the size, the ceiling and the policy amendment that moves the slot to another
-lane. A `heddle run-gates` batch holding such a slot is refused whole, and
-`heddle drive` stops there. C0 control characters other than tab and line
+is refused before launching Gemini with `antigravity-input-too-large`.
+For the default Neon milestone primary with no other Claude reviewer in
+that round, Heddle records the refusal and sends the full review to
+`claude-opus-5-5` at `xhigh`. Any scheduled Astra review stays in place.
+Other oversized assignments still stop the entire batch before launch.
+A policy amendment changes future rounds only.
+C0 control characters other than tab and line
 endings, such as U+0007, may reach the reviewer altered.
 
 When `agy` reports `antigravity-quota` for the default Neon reviewer,

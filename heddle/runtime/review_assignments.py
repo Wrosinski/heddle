@@ -120,7 +120,12 @@ from heddle.runtime.state_store import (
 from heddle.runtime.write_args import parse_write_args, usage_failure
 
 
-def quota_note(assignment: ReviewAssignment, failed: GateRun) -> Diagnostic:
+def neon_fallback_note(assignment: ReviewAssignment, failed: GateRun) -> Diagnostic:
+    cause = (
+        "Gemini input exceeded the Antigravity limit before launch"
+        if failed.failure_reason == "antigravity-input-too-large"
+        else "Gemini quota exhausted"
+    )
     if failed.reviewer_slot == "primary":
         review = f"milestone {assignment.scope}"
         action = "Opus replaces Neon as the primary reviewer"
@@ -130,20 +135,20 @@ def quota_note(assignment: ReviewAssignment, failed: GateRun) -> Diagnostic:
     return Diagnostic(
         Severity.ADVISORY,
         "model-fallback",
-        f"Gemini quota exhausted during {review}, round {failed.round_number} "
+        f"{cause} during {review}, round {failed.round_number} "
         f"(run {failed.run_id}). {action}.",
     )
 
 
-def quota_notes(state: StateFile) -> tuple[Diagnostic, ...]:
+def neon_fallback_notes(state: StateFile) -> tuple[Diagnostic, ...]:
     """Reconstruct notices from recorded failures, including interrupted launches."""
     notes = []
     for assignment in state.review_assignments.assignments:
         runs = core.assignment_runs(state, assignment)
         for row in assignment.rounds:
-            failure = core.neon_quota_failure(runs, assignment, row)
+            failure = core.neon_fallback_failure(runs, assignment, row)
             if failure is not None:
-                notes.append(quota_note(assignment, failure))
+                notes.append(neon_fallback_note(assignment, failure))
     return tuple(notes)
 
 
@@ -217,11 +222,11 @@ def resolve_invocation(
     )
     if selected is None:
         if overrides.cli == "antigravity" and active != row.slots:
-            failure = core.neon_quota_failure(
+            failure = core.neon_fallback_failure(
                 core.assignment_runs(state, assignment), assignment, row
             )
             if failure is not None:
-                raise core.invalid(quota_note(assignment, failure).message)
+                raise core.invalid(neon_fallback_note(assignment, failure).message)
         raise _slot_refusal(
             state, gate_type.name, replace(row, slots=active), overrides.cli
         )

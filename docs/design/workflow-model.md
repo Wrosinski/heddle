@@ -136,9 +136,11 @@ is recorded naming both models, and the next phase session of that drive runs
 on the fallback.
 
 The [round resolver](../../heddle/kernel/review_assignments.py) also uses
-recorded `antigravity-quota` failures on Neon. Opus takes the milestone
-primary for the rest of that round, preserving any scheduled Astra secondary.
-When Opus is the primary for sequential peer review, the same quota failure
+recorded Neon failures. When the default milestone primary exceeds the
+Antigravity input limit before launch or exhausts quota, Opus takes its
+place for the rest of the round if no other Claude reviewer is scheduled.
+Any Astra secondary remains required.
+When Opus is the primary for sequential peer review, a quota failure
 on the Neon secondary leaves Opus as the sole required reviewer. The failed
 Neon call earns no credit. The frozen policy still governs later rounds.
 Gate results, drive, status and orient report the switch with the run ID.

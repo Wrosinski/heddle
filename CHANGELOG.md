@@ -41,9 +41,10 @@ authority for the installed version.
   reviewer must read whole; an unread chunk fails the review as
   `antigravity-incomplete-coverage`, and C0 control characters other than tab
   and line endings may reach the reviewer altered. Input above the lane's
-  250,000-byte ceiling is refused before any launch with
-  `antigravity-input-too-large`, which names the size, the ceiling and the
-  policy amendment that moves the slot to another lane.
+  250,000-byte ceiling is refused before launching Gemini with
+  `antigravity-input-too-large`. For the default Neon milestone primary
+  with no other Claude reviewer in the round, Opus 5.5 at `xhigh` takes
+  the full review in that round. Any scheduled Astra secondary stays in place.
   `antigravity-quota` and `antigravity-api-error` are the lane's other new
   failure reasons, each with a gate failure guide entry. A review in which
   `agy` compacted its context is credited, as on the Claude and Codex lanes.

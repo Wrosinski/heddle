@@ -485,14 +485,15 @@ from pathlib import Path
 
 ROOT = Path(sys.argv[0]).resolve().parent.parent
 argv = sys.argv[1:]
-sys.stdin.read()
+input_bytes = len(sys.stdin.buffer.read())
 try:
     schema = json.loads(argv[argv.index("--json-schema") + 1])
     role = schema["properties"]["role"]["enum"][0]
 except (ValueError, KeyError, IndexError, TypeError):
     role = "spec-review"
 with open(ROOT / "claude.jsonl", "a", encoding="utf-8") as handle:
-    handle.write(json.dumps({"pid": os.getpid(), "role": role}) + "\n")
+    call = {"pid": os.getpid(), "role": role, "input_bytes": input_bytes}
+    handle.write(json.dumps(call) + "\n")
 review = json.loads((ROOT / "reviews.json").read_text(encoding="utf-8"))[role]
 print(json.dumps({
     "type": "result",
@@ -1361,7 +1362,7 @@ def test_neon_quota_moves_only_the_milestone_primary_to_opus(
     from heddle.runtime.application import execute
 
     role = "milestone-review"
-    _, path = current_host(
+    host, path = current_host(
         tmp_path,
         monkeypatch,
         stage="implement",
@@ -1416,6 +1417,32 @@ def test_neon_quota_moves_only_the_milestone_primary_to_opus(
         assert opened.ok, opened.to_envelope()
         preview = execute(ops.ShowPrompt(role, feature=V7_FEATURE))
         assert preview.data["execution"]["model"] == NEON["model"]
+
+        from tests.gate.test_antigravity_preparation import fit_capture
+        from tests.structured_review_helpers import disposition as prior
+        from tests.structured_review_helpers import finding_ref
+
+        agy.reviews[role]["prior_dispositions"] = [
+            prior(finding_ref(accepted["run_id"], "@coverage"), action="addressed")
+        ]
+        (agy.root / "reviews.json").write_text(json.dumps(agy.reviews))
+        fit_capture(host, role, 431_544, lambda: run_gate(role))
+        verification = run_gate(role)
+        assert verification.ok, verification.to_envelope()
+        refused, verified = gate_rows(path)[2:]
+        assert refused["failure_reason"] == "antigravity-input-too-large"
+        assert refused["round_number"] == verified["round_number"] == 2
+        assert verified["reviewer_slot"] == "primary"
+        assert {k: verified["execution_config"][k] for k in OPUS} == OPUS
+        assert verification.data["fallback_from"]["run_id"] == refused["run_id"]
+        assert len(agy.launches()) == 1 and len(agy.claude_calls()) == 2
+        assert agy.claude_calls()[-1]["input_bytes"] > CEILING
+        notice = next(
+            d for d in verification.diagnostics if refused["run_id"] in d.message
+        )
+        assert "input" in notice.message and "Opus" in notice.message
+        assert "quota" not in notice.message
+        assert notice in execute(ops.Status(feature=V7_FEATURE)).diagnostics
 
 
 def test_neon_quota_in_full_batch_keeps_astra_and_retries_only_opus(

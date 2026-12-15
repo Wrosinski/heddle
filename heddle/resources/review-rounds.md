@@ -10,8 +10,9 @@ adds a round-limit stop; a round past it needs the owner's continuation and
 allowance.
 
 Always tell the user when a `model-fallback` notice reports Gemini quota
-exhaustion. Name the affected milestone and round where Opus replaced Neon,
-or say that sequential peer review skipped Neon and required only Opus.
+exhaustion or a pre-launch input limit. Name the affected milestone and
+round where Opus replaced Neon, or say that sequential peer review skipped
+Neon and required only Opus.
 Report this even when the review succeeds. The next round follows the
 confirmed schedule.
 
