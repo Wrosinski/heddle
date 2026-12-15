@@ -33,6 +33,12 @@ round runs. A retained inspection duty closes on a later report from a reviewer
 that may inspect it; when your own inspection is enough, re-record the row
 without the duty and say why in its reason.
 
+A round freezes its reviewers when it opens. A policy amendment moves an open
+round that no reviewer has started onto the amended reviewers; confirming the
+current policy again does the same for a round opened before an amendment. A
+round with any recorded attempt keeps its reviewers, and the amendment applies
+from the next round.
+
 Under `heddle drive`, a session opens a round it judges necessary itself with
 `heddle review round-open`, limited to purpose `verification` without a scope
 change, and the driver runs it before the stage moves on. Other rounds and scope

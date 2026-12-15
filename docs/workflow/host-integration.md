@@ -342,7 +342,8 @@ with `view_file`; a chunk left unread fails the review as
 `antigravity-incomplete-coverage`. Input above the lane's 250,000-byte ceiling
 is refused before any launch with `antigravity-input-too-large`, which names
 the size, the ceiling and the policy amendment that moves the slot to another
-lane. A `heddle run-gates` batch holding such a slot is refused whole, and
+lane. The amendment also moves an open round that no reviewer has started, so
+a refused verification round can run on the new lane. A `heddle run-gates` batch holding such a slot is refused whole, and
 `heddle drive` stops there. C0 control characters other than tab and line
 endings, such as U+0007, may reach the reviewer altered.
 

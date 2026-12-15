@@ -29,7 +29,10 @@ from heddle.kernel.project_config import (
     feature_state_path,
     load_project_config_from_cwd,
 )
-from heddle.kernel.review_assignments import secondary_window_refusal
+from heddle.kernel.review_assignments import (
+    secondary_window_refusal,
+    unstarted_round_rebinds,
+)
 from heddle.kernel.state import parse_state_document
 from heddle.runtime import intake
 from heddle.runtime.clock import utc_now_minutes
@@ -75,8 +78,9 @@ def _transform(
     wire = intake.policy_document(policy)
     previous = result.get("feature_policy")
     # Parsed, so either spelling of window 1 on either side is the same policy.
+    # An exact retry still moves a round no reviewer has started onto it.
     if previous is not None and parse_policy(previous) == policy:
-        return result
+        return _rebind_unstarted_rounds(config, operation.slug, result)
     # An exact retry is not a new selection; every row of a new revision is.
     for row in policy.entries:
         _validate_new_selection(row)
@@ -104,7 +108,20 @@ def _transform(
     history = result.setdefault("policy_history", [previous] if previous else [])
     history.append(wire)
     result["feature_policy"] = wire
-    return result
+    return _rebind_unstarted_rounds(config, operation.slug, result)
+
+
+def _rebind_unstarted_rounds(
+    config: ProjectConfig, slug: str, document: dict[str, Any]
+) -> dict[str, Any]:
+    """Give each open round no reviewer has started the confirmed slots."""
+    if "review_assignments" not in document:
+        return document
+    state = parse_state_document(document, source=feature_state_path(config, slug))
+    stored = {row["id"]: row for row in document["review_assignments"]["assignments"]}
+    for assignment_id, row in unstarted_round_rebinds(state):
+        stored[assignment_id]["rounds"][row.number - 1] = ops.decoded_payload(row)
+    return document
 
 
 def _validate_new_selection(row: GatePolicy) -> None:

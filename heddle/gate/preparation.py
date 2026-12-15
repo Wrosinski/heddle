@@ -605,8 +605,8 @@ def _antigravity_input_too_large(
         ),
         hint=(
             f"amend the feature policy (heddle feature policy {context.feature} "
-            f"--from-file <policy>) so the next round's {gate_type.name} slot "
-            "uses another lane"
+            f"--from-file <policy>) so the {gate_type.name} slot uses another "
+            "lane; the amendment also moves an open round no reviewer has started"
         ),
     )
 
