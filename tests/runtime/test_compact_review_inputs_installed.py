@@ -1,4 +1,4 @@
-"""D1 installed plan reruns. Only the three external CLI binaries are doubled."""
+"""Installed plan reruns. Only the three external CLI binaries are doubled."""
 
 from __future__ import annotations
 
@@ -495,7 +495,7 @@ def test_ac1_to_ac9_installed_third_round(
 
 
 def verify_journey(case, tmp_path, cli, report):
-    """D1. Real admissions, publication, history delivery, replay and closure."""
+    """Real admissions, publication, history delivery, replay and closure."""
     (case.root / ".heddle.yaml").write_text(
         "agents: {claude: true, codex: true, antigravity: true}\n"
         "autopilot:\n  test_command: python3 tests/check.py\n"

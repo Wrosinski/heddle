@@ -1,4 +1,4 @@
-"""Fast public checks for AC-1, AC-3 through AC-5 and AC-7 through AC-9.
+"""Fast public checks for AC-1 through AC-5 and AC-7 through AC-9.
 
 Disposable hosts. The physical CLI transports are replaced before execution.
 The markers written by the doubles are visible to the parent after fork.
@@ -275,7 +275,7 @@ def test_ac7_peer_record_survives_private_publication_failure(
             adapter, "run_monitored", counted(lane, adapter.run_monitored)
         )
 
-    # m2 fault-injection seam at the actual private file publication boundary.
+    # Inject the fault at the private file publication boundary.
     publish = getattr(runner, "publish_optional_reports", None)
     assert publish is not None, "FAIL AC-7: no private publication boundary"
 
@@ -750,8 +750,9 @@ def test_ac7_concurrent_copies_stay_independent(tmp_path, monkeypatch):
     assert gate_runs(state)[-1]["reviewer_slot"] == SECONDARY
 
 
+@pytest.mark.parametrize("change", ["unchanged", "edited"])
 def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, change
 ):
     """A dead worker leaves no normal return, capture, or error publication."""
     import multiprocessing
@@ -774,7 +775,8 @@ def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
         marker.write_text(str(paths.raw_out))
         os._exit(73)
 
-    assert "delivery" in preview()
+    launch = preview()
+    assert "delivery" in launch
     with monkeypatch.context() as faults:
         provider_transport(faults, dict(body, extra_note="Unverified receipt"))
         faults.setattr(runner.GateRunner, "_execute", crash)
@@ -791,6 +793,10 @@ def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
     before = raw.read_bytes()
     assert gate_runs(state) == rows
     assert not list(raw.parent.glob("*.capture.json"))
+    if change == "edited":
+        with (state.parent / "plan.md").open("a") as out:
+            out.write("\nRequire two witnesses for each receipt.\n")
+        assert preview()["run_identity"] != launch["run_identity"]
     calls = provider_transport(monkeypatch, body)
     recovery = run_slot(ROLE, PRIMARY)
     assert not recovery.ok and not calls
@@ -803,6 +809,7 @@ def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
 
     (interrupted,) = gate_runs(state)[2:]
     assert interrupted["verdict"]["status"] == "error"
+    assert interrupted["input_hash"] == launch["run_identity"]
     failed_id = interrupted["run_id"]
     attempt = read(state)["review_assignments"]["attempts"][-1]
     assert attempt["attempt_id"] == failed_id

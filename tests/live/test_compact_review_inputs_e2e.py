@@ -1,4 +1,4 @@
-"""D2/D3. One real plan verification per CLI and approved stage.
+"""One real plan verification per CLI and approved stage.
 
 The only real provider call is the second-round primary. Two invented
 first-round reports are admitted through Heddle with in-process transports.

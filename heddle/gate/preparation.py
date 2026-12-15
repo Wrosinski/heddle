@@ -145,6 +145,9 @@ class _LaneCapabilities:
     lane_block: str | None = None
     route_capture: Callable[[str], CaptureRoute] | None = None
 
+    def needs_navigation(self, text: str) -> bool:
+        return self.navigation_limit is not None and len(text) > self.navigation_limit
+
 
 _NO_LANE_CAPABILITIES = _LaneCapabilities()
 # One row per lane; adding a lane is a row. A lane without a row takes none of
@@ -179,6 +182,14 @@ _LANE_CAPABILITIES: Mapping[str, _LaneCapabilities] = MappingProxyType(
 def _lane_capabilities(cli: str) -> _LaneCapabilities:
     """The one resolver of a lane's preparation decisions."""
     return _LANE_CAPABILITIES.get(cli, _NO_LANE_CAPABILITIES)
+
+
+def delivery_route(prepared: PreparedGateRun) -> str:
+    """Report the prepared route before binding the private directory."""
+    if prepared.antigravity_route is not None:
+        return prepared.antigravity_route.kind
+    lane = _lane_capabilities(prepared.invocation.exec_config.cli)
+    return "indexed" if lane.needs_navigation(prepared.transport.stdin) else "stdin"
 
 
 def encode_gate_manifest(records: tuple[tuple[str, bytes], ...]) -> bytes:
@@ -532,7 +543,7 @@ def _prepare_variant(
         for section in (captured.prompt.transport.stdin, *runtime_sections)
         if section
     ).strip()
-    if lane.navigation_limit is not None and len(stdin) > lane.navigation_limit:
+    if lane.needs_navigation(stdin):
         # This changes review behavior, unlike the transport-only wrapper.
         # Test the original assembled length once: the inline boundary stays put.
         stdin = NAVIGATION_POLICY + "\n\n" + stdin

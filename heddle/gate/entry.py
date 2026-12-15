@@ -12,6 +12,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from heddle.contracts.gate_execution import VALID_OVERRIDE_AXES
 from heddle.contracts.review_assignments import ArtifactRef
 
 # The runtime reaches baseline availability and the re-point through this seam.
@@ -173,6 +174,7 @@ def unverified_review_failure(
         temporary_artifacts,
         unredacted_stream,
     )
+    from heddle.kernel.source_manifest import decode_source_evidence
 
     # Other roles are running under independent locks and may clear their
     # markers concurrently. Only inspect the role this caller locked.
@@ -217,6 +219,17 @@ def unverified_review_failure(
             or invocation.reviewer_slot != prepared.reviewer_slot
         ):
             continue
+        axes = binding.get("overridden_axes")
+        manifest = binding.get("basis_manifest")
+        if (
+            not isinstance(axes, list)
+            or not all(
+                isinstance(axis, str) and axis in VALID_OVERRIDE_AXES for axis in axes
+            )
+            or not isinstance(manifest, str)
+        ):
+            raise _artifact_error(f"invalid report attempt launch evidence: {relative}")
+        basis = decode_source_evidence(manifest.encode())
         scratch = temporary_artifacts(directory)
         if unredacted_stream(scratch["raw_out"]):
             del scratch["raw_out"]
@@ -242,6 +255,8 @@ def unverified_review_failure(
             structure_warnings=warnings,
             artifacts=artifacts,
             interrupted_invocation=invocation,
+            interrupted_basis_manifest=basis,
+            interrupted_explicit_axes=frozenset(axes),
         )
     return None
 

@@ -19,7 +19,7 @@ from typing import Literal
 
 from heddle.gate.cli import GateArgs
 from heddle.gate.input_navigation import optional_report_files
-from heddle.gate.results import ReviewInvocation, canonical_json
+from heddle.gate.results import bind_review_invocation, canonical_json
 from heddle.gate.types import GateContext, PreparedGateRun
 from heddle.io.process import (
     LAUNCH_TOKEN_ENV,
@@ -36,6 +36,7 @@ from heddle.kernel.locking import (
     exclusive_descriptor_lock,
 )
 from heddle.kernel.project_config import KernelError
+from heddle.kernel.source_manifest import encode_source_evidence
 
 
 @dataclass(frozen=True)
@@ -405,11 +406,19 @@ def optional_report_operation() -> Iterator[None]:
 
 def write_report_marker(
     directory: Path,
-    invocation: ReviewInvocation,
+    prepared: PreparedGateRun,
     publication: dict[str, str | int] | None = None,
 ) -> None:
     """Preserve the launch's own identity even when later inputs have changed."""
-    data = {"invocation": asdict(invocation), "publication": publication}
+    manifest = prepared.reviewer_basis_manifest
+    data = {
+        "invocation": asdict(bind_review_invocation(prepared, prepared.feature)),
+        "overridden_axes": sorted(prepared.invocation.explicit_axes),
+        "basis_manifest": encode_source_evidence(manifest).decode()
+        if manifest
+        else None,
+        "publication": publication,
+    }
     atomic_write_text(directory / REPORTS_PENDING, canonical_json(data).decode())
 
 
@@ -509,7 +518,7 @@ def publish_review_result(
     *,
     workspace: Path,
     kind: Literal["review", "capture"] = "review",
-    report_invocation: ReviewInvocation | None = None,
+    prepared: PreparedGateRun | None = None,
 ) -> tuple[GatePaths, tuple[str, ...]]:
     """Publish immutable review/capture JSON; views never own acceptance."""
     output, published_view, warnings = publish_review_artifact(
@@ -518,8 +527,8 @@ def publish_review_result(
         view,
         workspace=workspace,
         kind=kind,
-        report_attempt=(paths.temp_dir, report_invocation)
-        if report_invocation
+        report_attempt=(paths.temp_dir, prepared)
+        if prepared is not None and prepared.optional_root_offset is not None
         else None,
     )
     # Publication is the first durable evidence of the original integrity
@@ -552,7 +561,7 @@ def publish_review_artifact(
     *,
     workspace: Path,
     kind: Literal["review", "capture"] = "review",
-    report_attempt: tuple[Path, ReviewInvocation] | None = None,
+    report_attempt: tuple[Path, PreparedGateRun] | None = None,
 ) -> tuple[Path, Path | None, tuple[str, ...]]:
     """One create-only publisher for runner and native interpretation artifacts."""
     parent = output.parent

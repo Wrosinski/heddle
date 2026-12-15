@@ -14,6 +14,15 @@ Rerun the recorded verification scope when fresh proof is required; never restam
 old bytes or edit the reference by hand. A v8 workspace is unsupported by the
 current runtime and must remain with its compatible pinned supervisor.
 
+If preparation returns `antigravity-input-too-large`, no provider started
+in that batch. The diagnostic splits the required UTF-8 bytes between the
+ledger and everything else, including the report index and required diff.
+Optional report bodies are outside the 250,000-byte limit. Mandatory chunks
+still count. Use `heddle show-prompt` to reproduce the refusal without a launch.
+Check the required diff and selected sources. If the required scope is correct,
+obtain approval for another lane and amend the feature policy as directed.
+The amendment also applies to an open round that no reviewer has started.
+
 ## Exit status of a recorded round
 
 `heddle run-gate` and `heddle run-gates` return `ok: true` once a round is
@@ -269,6 +278,14 @@ separate native stop-resolution and round-open route afterward.
 **Evidence:** The summary and log preserve an engine or provider execution exception that prevented a valid completion. On the Antigravity lane, a provider stream that could not be redacted is never kept or named: the summary's `artifacts.raw_out` is null, the log's `ExecutionFailure` line says so, and the stream waits in the run's temporary directory until the next gate run's recovery redacts it.
 
 **Remedy:** Correct the reported local or provider failure, verify prerequisites, and retry the same gate configuration.
+
+When the message names an optional report or interrupted attempt, inspect
+the recorded failure and restore the original source if damaged. Heddle
+checks every private copy before launch and after return, even when the
+reviewer opens none. A response without a verified completion is evidence
+of the attempt only. Preserve it for diagnosis. Recreating files cannot
+qualify that response for interpretation. Follow the retry action for the
+failed reviewer. A recorded peer keeps its result.
 
 ## `unsupported-model`
 

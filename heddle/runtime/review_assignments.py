@@ -499,7 +499,14 @@ def validate_sources(access: ReviewEvidenceAccess) -> dict[str, entry.ReviewResu
             access.root / access.workspace, relative_path=run.artifact
         )
         if hashlib.sha256(text.encode()).hexdigest() != run.artifact_sha256:
-            raise core.invalid(f"canonical source bytes changed: {source.run_id}")
+            raise KernelError(
+                code="workspace-invalid",
+                message=(
+                    "review assignment: canonical source bytes changed: "
+                    f"{source.run_id}"
+                ),
+                hint=f"restore the exact recorded bytes of {run.artifact} and retry",
+            )
         result = entry.retained_review_result(
             text,
             run,

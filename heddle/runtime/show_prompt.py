@@ -23,10 +23,15 @@ from heddle.contracts import operations as ops
 from heddle.contracts.result import ExitCode, HeddleError, HeddleResult
 from heddle.gate import entry
 from heddle.gate.cli import resolve_gate_execution
-from heddle.gate.preparation import input_contract_for
+from heddle.gate.preparation import delivery_route, input_contract_for
 from heddle.gate.prompt import resolve_gate_prompt
 from heddle.gate.registry import GATES
-from heddle.gate.types import GateContext, GateInvocationOverrides, GateType
+from heddle.gate.types import (
+    GateContext,
+    GateInvocationOverrides,
+    GateType,
+    PreparedGateRun,
+)
 from heddle.kernel.model import is_terminal
 from heddle.kernel.project_config import KernelError, load_project_config_from_cwd
 from heddle.kernel.source_manifest import ObservedPath
@@ -107,6 +112,20 @@ def _parse(rest: list[str]) -> tuple[_Parsed | None, HeddleResult | None]:
     )
 
 
+def _delivery_projection(prepared: PreparedGateRun) -> dict[str, str | int]:
+    """Measure the capture before CLI framing and each indexed source once."""
+    transport = prepared.transport
+    optional = (
+        prepared.prior_reviews if prepared.optional_root_offset is not None else ()
+    )
+    return {
+        "route": delivery_route(prepared),
+        "required_bytes": len(transport.stdin.encode()),
+        "system_bytes": len((transport.system or "").encode()),
+        "optional_bytes": sum(len(report.content.encode()) for report in optional),
+    }
+
+
 def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
     gate_type = GATES.get(parsed.gate)
     if gate_type is None:
@@ -115,7 +134,7 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
             hint="run `heddle help` for the gate surface",
         )
     snapshot = None
-    preflight_projection = None
+    prepared_data: dict[str, Any] = {}
     if parsed.feature is not None:
         # --feature fills the real spec/plan/milestone/tier tokens from the same
         # GateContext the run path builds.
@@ -229,10 +248,13 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                 gate_type=gate_type,
                 invocation=invocation,
             )
-            preflight_projection = {
-                "status": prepared.preflight.status,
-                "fatal_reason": prepared.preflight.fatal_reason,
-                "anomalies": list(prepared.preflight.anomalies),
+            prepared_data = {
+                "delivery": _delivery_projection(prepared),
+                "preflight": {
+                    "status": prepared.preflight.status,
+                    "fatal_reason": prepared.preflight.fatal_reason,
+                    "anomalies": list(prepared.preflight.anomalies),
+                },
             }
             prompt_text = prepared.prompt.effective_instructions
             prompt_source = prepared.prompt.template.source
@@ -291,11 +313,7 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
             "execution": entry.execution_projection(invocation),
             "prompt_identity": prompt_identity,
             **policy_data,
-            **(
-                {"preflight": preflight_projection}
-                if preflight_projection is not None
-                else {}
-            ),
+            **prepared_data,
         },
         diagnostics=diagnostics,
     )

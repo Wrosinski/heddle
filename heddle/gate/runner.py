@@ -37,7 +37,6 @@ from heddle.gate.io import (
 from heddle.gate.preparation import prepared_validation_error
 from heddle.gate.results import (
     TruncatedReviewError,
-    bind_review_invocation,
     bind_review_result,
     decode_review_content,
     read_bounded,
@@ -93,9 +92,7 @@ def _launch_input(
                 raise ValueError("the bound input differs from its preflight route")
             route = bound
         transport = replace(prepared.transport, stdin=text)
-        write_report_marker(
-            paths.temp_dir, bind_review_invocation(prepared, prepared.feature)
-        )
+        write_report_marker(paths.temp_dir, prepared)
         root.mkdir(mode=0o700)
     try:
         with optional_report_operation():
@@ -103,9 +100,18 @@ def _launch_input(
         verify_optional_reports(paths, prepared)
         yield replace(prepared, transport=transport, antigravity_route=route)
         verify_optional_reports(paths, prepared)
-    finally:
-        with optional_report_operation():
+    except BaseException as original:
+        # A stuck private directory must not replace the dispatch failure.
+        # The failure inventory also records any remaining report pieces.
+        try:
             discard_optional_reports(paths.temp_dir)
+        except (OSError, ValueError) as cleanup:
+            original.add_note(
+                f"Private report cleanup failed: {redact_text(str(cleanup))}"
+            )
+        raise
+    with optional_report_operation():
+        discard_optional_reports(paths.temp_dir)
 
 
 class GateRunner:
@@ -191,6 +197,7 @@ class GateRunner:
                     paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
                     execution = self._execute(paths, launch.transport.stdin, launch)
             except OptionalReportError as error:
+                details = "\n".join((str(error), *getattr(error, "__notes__", ())))
                 return self._failure_exit(
                     ctx=resolved_ctx,
                     paths=paths,
@@ -200,7 +207,7 @@ class GateRunner:
                     reason=(
                         f"{FailureReason.EXECUTION_FAILURE.value}: optional report "
                         f"integrity failure for {paths.temp_dir.name}: "
-                        f"{redact_text(str(error))}. "
+                        f"{redact_text(details)}. "
                         "Retry from verified inputs."
                     ),
                     execution=execution,
@@ -333,9 +340,7 @@ class GateRunner:
                 canonical,
                 view,
                 workspace=ctx.workspace_dir or ctx.repo_root / "plans" / ctx.feature,
-                report_invocation=result.invocation
-                if prepared.optional_root_offset is not None
-                else None,
+                prepared=prepared,
             )
         except OSError as error:
             append_log(paths.log, f"CanonicalPublicationError: {error}")
@@ -415,9 +420,7 @@ class GateRunner:
                 capture_view(capture),
                 workspace=ctx.workspace_dir or ctx.repo_root / "plans" / ctx.feature,
                 kind="capture",
-                report_invocation=capture.invocation
-                if prepared.optional_root_offset is not None
-                else None,
+                prepared=prepared,
             )
         except (OSError, ValueError) as error:
             append_log(paths.log, f"CaptureStorageError: {error}")

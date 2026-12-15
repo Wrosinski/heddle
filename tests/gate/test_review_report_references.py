@@ -2,7 +2,7 @@
 
 The monitor doubles replace only the provider process and version probe.
 The parser below reads the agreed launch representation, independently of
-the producer. It is the m2 activation seam for delegated layout choices.
+the producer, so a change to the launch format is visible here.
 """
 
 from __future__ import annotations
@@ -1107,3 +1107,32 @@ def test_ac8_durable_completion_precludes_duplicate_interruption(
         )
         is None
     )
+
+
+def test_ac7_compound_failure_preserves_both_causes(tmp_path, monkeypatch):
+    """The log keeps the dispatch cause even when the private directory is stuck."""
+    from heddle.gate import runner
+
+    ctx = one_report(tmp_path)
+    calls = providers(
+        monkeypatch, tmp_path, lambda *_: answer(ctx.required_prior_references)
+    )
+
+    def changed(*args, **kwargs):
+        raise ValueError("captured Codex prompt changed")
+
+    def blocked(*args, **kwargs):
+        raise PermissionError("private inputs cannot be removed")
+
+    monkeypatch.setattr(runner, "execute_codex", changed)
+    monkeypatch.setattr(runner, "discard_optional_reports", blocked)
+    outcome = run(ctx, prepare(ctx, "codex"))
+    assert not calls and isinstance(outcome, GateEngineFailure)
+    (log,) = [
+        ctx.workspace_dir / item.path
+        for item in outcome.artifacts
+        if item.role == "log"
+    ]
+    assert "captured Codex prompt changed" in log.read_text()
+    assert "private inputs cannot be removed" in log.read_text()
+    assert any("report-1-1.txt" in item.path for item in outcome.artifacts)

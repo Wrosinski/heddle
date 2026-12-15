@@ -804,7 +804,7 @@ def _unrecorded_completion(
     parsed: RunGate,
     prepared: PreparedGateRun,
 ) -> GateOutcome | None:
-    """Resolve one gate's orphaned canonical/capture before provider admission."""
+    """Resolve a published or interrupted attempt under the gate lock."""
     snapshot = resolved.snapshot
     workspace = resolved.config.root / snapshot.workspace
     from heddle.kernel.review_assignments import attempt_artifacts, retained_responses
@@ -857,6 +857,11 @@ def _unrecorded_completion(
         raise ValueError(
             f"multiple unrecorded {parsed.gate} outputs need reconciliation"
         )
+    # Reconcile a marker left by a crash after publication as well. A marker
+    # alone can produce only a failed attempt, never credit or interpretation.
+    interrupted = entry.unverified_review_failure(
+        workspace, prepared=prepared, recorded_paths=recorded_paths
+    )
     if canonical:
         outcome = canonical[0]
         result = outcome.review_result
@@ -869,7 +874,7 @@ def _unrecorded_completion(
         assert capture is not None
         _check_capture_replay(capture, prepared)
         return outcome
-    return None
+    return interrupted
 
 
 def _check_capture_replay(
@@ -1493,32 +1498,48 @@ def _record_batch_member(
     expected_revision: int,
 ) -> int | HeddleError:
     outcome = cast(GateOutcome, member.completion)
+    identity: PreparedGateRun | entry.ReviewInvocation = member.prepared
+    invocation = member.prepared.invocation
+    manifest = member.prepared.reviewer_basis_manifest
+    observations = member.context.source_observations
+    if (
+        isinstance(outcome, GateEngineFailure)
+        and outcome.interrupted_invocation is not None
+    ):
+        # A retry prepares today's inputs. The interrupted launch owns this
+        # event, including its original basis when the plan has since changed.
+        identity = outcome.interrupted_invocation
+        invocation = ResolvedGateInvocation(
+            identity.execution, outcome.interrupted_explicit_axes
+        )
+        manifest = outcome.interrupted_basis_manifest
+        observations = None
     try:
-        if member.prepared.assignment_id is not None:
+        if identity.assignment_id is not None:
             outcome = _with_basis_manifest(
                 resolved.config.root,
                 resolved.config.root / resolved.snapshot.workspace,
                 outcome,
-                member.prepared.reviewer_basis_manifest,
-                member.context.source_observations,
+                manifest,
+                observations,
             )
         accepted = _record(
             resolved.config.root / resolved.snapshot.workspace,
             member.parsed.gate,
             member.scope,
-            member.invocation.exec_config.cli,
-            member.prepared.input_hash,
+            invocation.exec_config.cli,
+            identity.input_hash,
             outcome,
-            invocation=member.prepared.invocation,
-            review_basis_hash=member.prepared.review_basis_hash,
-            prompt_version=member.prepared.prompt_version,
-            effective_prompt_sha256=member.prepared.effective_prompt_sha256,
+            invocation=invocation,
+            review_basis_hash=identity.review_basis_hash,
+            prompt_version=identity.prompt_version,
+            effective_prompt_sha256=identity.effective_prompt_sha256,
             expected_revision=expected_revision,
             errored=outcome.gate_exit != 0,
             accept_minor=True,
-            assignment_id=member.prepared.assignment_id,
-            round_number=member.prepared.round_number,
-            reviewer_slot=member.prepared.reviewer_slot,
+            assignment_id=identity.assignment_id,
+            round_number=identity.round_number,
+            reviewer_slot=identity.reviewer_slot,
         )
     except (
         KernelError,
@@ -1628,6 +1649,7 @@ def _batch_member_summary(
 ) -> dict[str, Any]:
     outcome = member.completion
     status: str | None = None
+    input_hash = member.prepared.input_hash
     findings: Mapping[str, Any] = {}
     artifact = ""
     if isinstance(outcome, ReuseResult):
@@ -1637,13 +1659,18 @@ def _batch_member_summary(
     elif outcome is not None:
         status, findings = outcome.status, outcome.findings
         artifact = outcome.artifact_relpath
+        if (
+            isinstance(outcome, GateEngineFailure)
+            and outcome.interrupted_invocation is not None
+        ):
+            input_hash = outcome.interrupted_invocation.input_hash
     return {
         "gate": member.parsed.gate,
         "scope": member.scope,
         "assignment_id": member.prepared.assignment_id,
         "round_number": member.prepared.round_number,
         "reviewer_slot": member.prepared.reviewer_slot,
-        "input_hash": member.prepared.input_hash,
+        "input_hash": input_hash,
         "execution": member.execution,
         "publication": member.publication,
         "reuse": member.reuse,
@@ -1714,6 +1741,7 @@ def _member_run_error(member: _BatchMember) -> HeddleError | None:
         str(outcome.reason or "unknown failure"),
         outcome.artifacts,
         member.context.workspace_dir,
+        run_id=member.run_id,
     )
 
 
@@ -2809,6 +2837,7 @@ def _gate_result(
                 failure_reason,
                 completion.artifacts,
                 resolved.config.root / resolved.snapshot.workspace,
+                run_id=run_id,
             ),
             exit_code=decision.exit_code,
             diagnostics=diagnostics,
@@ -2870,13 +2899,20 @@ def _failed_run_error(
     failure_reason: str,
     artifacts: tuple[ArtifactRef, ...],
     workspace: Path,
+    *,
+    run_id: str | None,
 ) -> HeddleError:
     """A failed gate run's error: its typed reason and failure-guide remedy,
     the same in standalone and batch output."""
+    attempt = f" (run {run_id})" if run_id else ""
     return HeddleError(
         code="gate-not-converged",
-        message=f"the {name} gate run did not complete cleanly: {failure_reason}",
-        hint=_failure_guidance_hint(failure_reason, artifacts, workspace),
+        message=(
+            f"the {name} gate run did not complete cleanly: {failure_reason}{attempt}"
+        ),
+        hint=_failure_guidance_hint(
+            failure_reason.partition(":")[0], artifacts, workspace
+        ),
     )
 
 
@@ -2889,7 +2925,10 @@ def _failure_guidance_hint(
     named only when it exists."""
     log = next((ref.path for ref in artifacts if ref.role == "log"), None)
     if log is None:
-        evidence = "the gate summary and the gate log"
+        evidence = next(
+            (ref.path for ref in artifacts if ref.role == "temporary"),
+            "the gate summary and the gate log",
+        )
     else:
         log_path = PurePosixPath(log)
         output = log_path.name.removesuffix(_LOG_SUFFIX).rpartition(".")[0]

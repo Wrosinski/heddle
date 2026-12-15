@@ -144,6 +144,8 @@ class GateEngineFailure:
     structure_warnings: tuple[str, ...]
     artifacts: tuple[ArtifactRef, ...] = ()
     interrupted_invocation: ReviewInvocation | None = None
+    interrupted_basis_manifest: SourceEvidence | None = None
+    interrupted_explicit_axes: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.gate_exit == 0:
