@@ -483,6 +483,7 @@ tests/gate/test_claude_runner.py
 tests/gate/test_codex_classification.py
 tests/gate/test_codex_diagnostics.py
 tests/gate/test_codex_runner.py
+tests/gate/test_compact_review_ledger.py
 tests/gate/test_decision_routing.py
 tests/gate/test_diff.py
 tests/gate/test_document_altitude.py
@@ -503,6 +504,7 @@ tests/gate/test_prompt_remedies.py
 tests/gate/test_resource_resolution.py
 tests/gate/test_retired_vocabulary.py
 tests/gate/test_review_recommendations.py
+tests/gate/test_review_report_references.py
 tests/gate/test_review_source_advisory.py
 tests/gate/test_robustness_hardening.py
 tests/gate/test_scaffold_primary_bindings.py
@@ -548,6 +550,7 @@ tests/kernel/test_transcriptions.py
 tests/kernel/test_verification_provenance.py
 tests/live/test_antigravity_canary_e2e.py
 tests/live/test_autopilot_e2e.py
+tests/live/test_compact_review_inputs_e2e.py
 tests/live/test_identity_readiness_e2e.py
 tests/live/test_validation_e2e.py
 tests/live/test_verification_evidence_provenance_e2e.py
@@ -578,6 +581,8 @@ tests/runtime/test_command_manifest.py
 tests/runtime/test_command_manifest_flip.py
 tests/runtime/test_commands_set.py
 tests/runtime/test_commands_unset.py
+tests/runtime/test_compact_review_inputs.py
+tests/runtime/test_compact_review_inputs_installed.py
 tests/runtime/test_completion_contracts.py
 tests/runtime/test_completion_feedback_installed.py
 tests/runtime/test_completion_installed.py
