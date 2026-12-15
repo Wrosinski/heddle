@@ -111,16 +111,18 @@ def _transform(
 
 
 def _rebind_unstarted_rounds(
-    path: Path, document: dict[str, Any], *, locks: ExitStack, dry_run: bool
+    config: ProjectConfig, document: dict[str, Any], *, locks: ExitStack, dry_run: bool
 ) -> None:
     """Apply the confirmed slots, including on an exact retry of a policy."""
-    state = parse_state_document(document, source=path)
+    state = parse_state_document(
+        document, source=feature_state_path(config, document["feature"])
+    )
     rebinds = unstarted_round_rebinds(state)
     if not rebinds:
         return
     from heddle.runtime.review_assignments import guard_round_rebinds
 
-    guard_round_rebinds(path.parent, state, rebinds, locks=locks, dry_run=dry_run)
+    guard_round_rebinds(config, state, rebinds, locks=locks, dry_run=dry_run)
     stored = {row["id"]: row for row in document["review_assignments"]["assignments"]}
     for assignment_id, row in rebinds:
         stored[assignment_id]["rounds"][row.number - 1] = ops.decoded_payload(row)
@@ -201,7 +203,7 @@ def _change_state(
         changed = _transform(config, document, operation, utc_now_minutes())
         if isinstance(operation, ops.FeaturePolicy) and "review_assignments" in changed:
             _rebind_unstarted_rounds(
-                path, changed, locks=locks, dry_run=operation.dry_run
+                config, changed, locks=locks, dry_run=operation.dry_run
             )
         return changed
 

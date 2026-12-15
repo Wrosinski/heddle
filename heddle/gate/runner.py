@@ -74,7 +74,7 @@ from heddle.kernel.project_config import (
 
 @contextmanager
 def _launch_input(
-    paths: GatePaths, prepared: PreparedGateRun
+    paths: GatePaths, prepared: PreparedGateRun, checkout: Path
 ) -> Iterator[PreparedGateRun]:
     """Only the physical transport sees the private path. Keep the logical capture."""
     offset = prepared.optional_root_offset
@@ -83,7 +83,9 @@ def _launch_input(
         return
     with optional_report_operation():
         root = paths.temp_dir / REPORTS_DIR
-        text = bind_optional_root(prepared.transport.stdin, offset, str(root))
+        text = bind_optional_root(
+            prepared.transport.stdin, offset, root, checkout.resolve()
+        )
         route = prepared.antigravity_route
         if route is not None:
             # Refresh the mandatory chunks' digests after binding the fixed-width root.
@@ -97,9 +99,10 @@ def _launch_input(
     try:
         with optional_report_operation():
             publish_optional_reports(paths, prepared)
-        verify_optional_reports(paths, prepared)
-        yield replace(prepared, transport=transport, antigravity_route=route)
-        verify_optional_reports(paths, prepared)
+        verify_optional_reports(paths, prepared, staged=False)
+        launch = replace(prepared, transport=transport, antigravity_route=route)
+        yield launch
+        verify_optional_reports(paths, launch)
     except BaseException as original:
         # A stuck private directory must not replace the dispatch failure.
         # The failure inventory also records any remaining report pieces.
@@ -193,7 +196,7 @@ class GateRunner:
 
             execution = None
             try:
-                with _launch_input(paths, prepared) as launch:
+                with _launch_input(paths, prepared, resolved_ctx.repo_root) as launch:
                     paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
                     execution = self._execute(paths, launch.transport.stdin, launch)
             except OptionalReportError as error:
@@ -495,12 +498,12 @@ class GateRunner:
                     prepared,
                 )
             except OSError as exc:
-                return self._launch_failure(paths, str(exc))
+                return self._launch_failure(paths, str(exc), stream_kept=True)
         if cli == "codex":
             try:
                 return execute_codex(self.args, paths, prepared)
             except OSError as exc:
-                return self._launch_failure(paths, str(exc))
+                return self._launch_failure(paths, str(exc), stream_kept=True)
         if cli == "antigravity":
             try:
                 return execute_antigravity(
@@ -657,9 +660,9 @@ class GateRunner:
         agy_version: AgyVersion | None = None,
         stream_kept: bool = False,
     ) -> ExecutionResult:
-        """A failed launch's result. The message stands in for the raw stream
-        unless the launch's own stream (``stream_kept``) holds bytes, which
-        stay as its cleanup redacted or withheld them."""
+        """A failed launch's result. Even a failed adapter may already have
+        received a response before writing the selected message failed.
+        Keep its stream as the lane's cleanup redacted or withheld it."""
         append_log(paths.log, f"ExecutionFailure: {message}")
         if not (stream_kept and _holds_bytes(paths.raw_out)):
             paths.raw_out.write_text(message.rstrip() + "\n")

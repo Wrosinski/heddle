@@ -548,10 +548,6 @@ def _prepare_variant(
         # Test the original assembled length once: the inline boundary stays put.
         stdin = NAVIGATION_POLICY + "\n\n" + stdin
     route = lane.route_capture(stdin) if lane.route_capture is not None else None
-    if route is not None and route.kind == "refused":
-        raise _antigravity_input_too_large(
-            context, gate_type, route, ledger.ledger_bytes
-        )
     optional_root_offset = None
     if ledger.entries:
         # The root is the final field in the generated manifest. Measure back
@@ -575,7 +571,7 @@ def _prepare_variant(
             )
         )
     ).hexdigest()
-    return PreparedGateRun(
+    prepared = PreparedGateRun(
         assignment_id=context.review_assignment.id
         if context.review_assignment
         else None,
@@ -620,26 +616,34 @@ def _prepare_variant(
         antigravity_route=route,
         optional_root_offset=optional_root_offset,
     )
+    if route is not None and route.kind == "refused":
+        raise AntigravityInputTooLarge(prepared, route, ledger.ledger_bytes)
+    return prepared
 
 
-def _antigravity_input_too_large(
-    context: GateContext, gate_type: GateType, route: CaptureRoute, ledger_bytes: int
-) -> KernelError:
-    """The refusal of an antigravity capture above the lane's ceiling."""
-    return KernelError(
-        code="antigravity-input-too-large",
-        message=(
-            f"the {gate_type.name} capture for the antigravity lane is "
-            f"{route.size:,} UTF-8 bytes (ledger {ledger_bytes:,}, remaining "
-            f"{route.size - ledger_bytes:,}), above the lane's {route.ceiling:,}-byte "
-            "ceiling. No provider was launched"
-        ),
-        hint=(
-            f"amend the feature policy (heddle feature policy {context.feature} "
-            f"--from-file <policy>) so the {gate_type.name} slot uses another "
-            "lane; the amendment also moves an open round no reviewer has started"
-        ),
-    )
+class AntigravityInputTooLarge(KernelError):
+    """Refuse dispatch while preserving the binding needed for recovery."""
+
+    def __init__(
+        self, prepared: PreparedGateRun, route: CaptureRoute, ledger_bytes: int
+    ) -> None:
+        self.prepared = prepared
+        super().__init__(
+            code="antigravity-input-too-large",
+            message=(
+                f"the {prepared.gate} capture for the antigravity lane is "
+                f"{route.size:,} UTF-8 bytes (ledger {ledger_bytes:,}, remaining "
+                f"{route.size - ledger_bytes:,}), above the lane's "
+                f"{route.ceiling:,}-byte ceiling. No provider was launched"
+            ),
+            hint=(
+                "For a started round the reviewer is frozen. Reduce the size of "
+                "the prompt template or other editable inputs while keeping all "
+                "required evidence, then retry. Only for an unstarted round, "
+                f"amend the feature policy (heddle feature policy {prepared.feature} "
+                f"--from-file <policy>) to assign {prepared.gate} to another lane."
+            ),
+        )
 
 
 def _runtime_sections(

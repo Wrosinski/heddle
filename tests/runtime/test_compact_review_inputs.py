@@ -1684,3 +1684,266 @@ def test_ac8_recover_interruption_before_changing_reviewers(
     assert retry.ok and retry.data["accepted"] and len(calls) == 1
     assert calls[0][0] == "codex" and raw.read_bytes() == preserved
     assert retry.data["run_id"] != attempt["attempt_id"]
+
+
+@pytest.mark.parametrize("mistake", ["source", "key"])
+def test_ac8_preview_keeps_pending_status_without_echoing_private_input(
+    tmp_path, monkeypatch, mistake
+):
+    _, _, _, body = rerun(tmp_path, monkeypatch)
+    shown = preview()
+
+    def malformed(cli, text):
+        refs = index(text)
+        path = str(Path(refs["root"]) / refs["entries"][0]["locator"])
+        if mistake == "source":
+            body["prior_dispositions"][0]["source"]["run_id"] = path
+        else:
+            body["private observation in response key"] = "extra"
+        return body
+
+    calls = provider_transport(monkeypatch, malformed)
+    pending = run_slot(ROLE, PRIMARY)
+    assert pending.ok and not pending.data["accepted"]
+    after = preview()
+    assert after["delivery"] == shown["delivery"]
+    assert after["run_identity"] == shown["run_identity"]
+    assert pending.data["run_id"] in json.dumps(after["review_closure"])
+    assert index(calls[0][1])["root"] not in json.dumps(after)
+    assert "private observation in response key" not in json.dumps(after)
+
+
+def test_ac7_non_regular_source_refuses_without_waiting_for_a_writer(
+    tmp_path, monkeypatch
+):
+    import signal
+
+    _, state, rows, body = rerun(tmp_path, monkeypatch)
+    path = state.parent / rows[0]["artifact"]
+    path.unlink()
+    os.mkfifo(path)
+    before = state.read_bytes()
+    marker = tmp_path / "launched"
+
+    def respond(cli, text):
+        marker.touch()
+        return body
+
+    def blocked(*_):
+        pytest.fail("Preparation blocked while opening the unsupported source")
+
+    provider_transport(monkeypatch, respond)
+    previous = signal.signal(signal.SIGALRM, blocked)
+    try:
+        for attempt in (lambda: run_slot(ROLE, PRIMARY), execute_batch):
+            signal.alarm(5)
+            refused = attempt()
+            signal.alarm(0)
+            assert (
+                not refused.ok and not marker.exists() and state.read_bytes() == before
+            )
+            detail = json.dumps(refused.to_envelope())
+            assert path.name in detail and "restore" in detail.lower()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_ac8_recover_verified_response_before_changing_reviewers(
+    tmp_path, monkeypatch, retained
+):
+    from heddle.runtime import gate_run
+    from tests.operational_model_helpers import read
+    from tests.tiering_helpers import OPUS, entry, wire_policy
+    from tests.tiering_review_helpers import current_host, open_round
+
+    role = "spec-review"
+    _, state = current_host(tmp_path, monkeypatch, overrides={role: entry(role)})
+    body = review_content(role)
+    provider_transport(monkeypatch, body)
+    first = run_slot(role, PRIMARY)
+    origin = first.data["run_id"]
+    assert (
+        dispose(state, [disposition(origin, "@coverage")]).ok and open_round(state).ok
+    )
+    body["prior_dispositions"] = answer([(origin, "@coverage")])["prior_dispositions"]
+    reply = dict(body, extra_note="Preserve me") if retained else body
+    calls = provider_transport(monkeypatch, reply)
+
+    def interrupt(resolved, member, revision):
+        assert member.completion.gate_exit == 0
+        raise SystemExit(73)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(gate_run, "_record_batch_member", interrupt)
+        with pytest.raises(SystemExit):
+            run_slot(role, PRIMARY)
+    assert len(calls) == 1
+    before = state.read_bytes()
+    proposal = wire_policy(revision=2, overrides={role: entry(role, primary=OPUS)})
+    for dry_run in (True, False):
+        refusal = execute(
+            ops.FeaturePolicy(
+                slug=V7_FEATURE,
+                payload=proposal,
+                expect_revision=read(state)["revision"],
+                dry_run=dry_run,
+            )
+        )
+        assert not refusal.ok and state.read_bytes() == before
+        assert "retry" in json.dumps(refusal.to_envelope()).lower()
+
+    recovered = run_slot(role, PRIMARY)
+    assert (
+        recovered.ok and recovered.data["accepted"] is not retained and len(calls) == 1
+    )
+    if retained:
+        accepted = execute(
+            ops.InterpretReview(payload=interpretation(recovered.data, body))
+        )
+        assert accepted.ok and len(calls) == 1
+    (recorded,) = gate_runs(state)[1:]
+    assert recorded["run_id"] == recovered.data["run_id"]
+
+
+def test_ac5_ac8_oversized_new_launch_cannot_hide_interrupted_response(
+    tmp_path, monkeypatch
+):
+    from heddle.gate import runner
+    from tests.live.test_compact_review_inputs_e2e import REVIEWERS, prepare_lookup
+
+    host, state, expected, _ = prepare_lookup(tmp_path, monkeypatch, "antigravity")
+    body = answer([(run, "@coverage") for run in expected])
+    calls = providers(
+        monkeypatch, host, lambda *_: dict(body, extra_note="Original receipt")
+    )
+    selection = REVIEWERS["antigravity"]
+    op = ops.RunGate(ROLE, feature=V7_FEATURE, **selection)
+    shown = execute(ops.ShowPrompt(ROLE, feature=V7_FEATURE, **selection))
+    original = runner.GateRunner._execute
+
+    def stop(*args, **kwargs):
+        original(*args, **kwargs)
+        raise SystemExit(73)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(runner.GateRunner, "_execute", stop)
+        with pytest.raises(SystemExit):
+            execute(op)
+    folder = host / index(calls[0][1])["root"]
+    raw = folder.parent / "raw.out"
+    assert not folder.exists() and b"Original receipt" in raw.read_bytes()
+    template = host / ".heddle/overrides/plan-review.prompt.md"
+    template.parent.mkdir(parents=True, exist_ok=True)
+    template.write_text("Check all obligations.\n" * 12000)
+    recovery = execute(op)
+    assert not recovery.ok and len(calls) == 1
+    detail = json.dumps(recovery.to_envelope())
+    assert folder.parent.name in detail and "retry" in detail.lower()
+    (failed,) = gate_runs(state)[2:]
+    assert failed["input_hash"] == shown.data["run_identity"]
+    assert failed["verdict"]["status"] == "error"
+    assert b"Original receipt" in raw.read_bytes()
+    refusal = execute(op)
+    assert not refusal.ok and len(calls) == 1
+    assert gate_runs(state)[2:] == [failed]
+    reason = json.dumps(refusal.to_envelope()).lower()
+    assert "250,000" in reason and any(
+        word in reason for word in ("reduce", "shorten", "shrink")
+    )
+
+
+@pytest.mark.parametrize(
+    "slot,indexed", [(PRIMARY, False), (SECONDARY, False), (PRIMARY, True)]
+)
+@pytest.mark.parametrize("after", [False, True])
+def test_ac7_staged_manifest_must_bind_the_delivered_locator(
+    tmp_path, monkeypatch, slot, indexed, after
+):
+    from heddle.gate.runners import claude, codex
+
+    host, state, rows, body = rerun(tmp_path, monkeypatch)
+    if indexed:
+        template = host / ".heddle/overrides/plan-review.prompt.md"
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text("Read the transfer examples.\n" * 40000)
+    calls = provider_transport(monkeypatch, body)
+    adapter = codex if slot == PRIMARY else claude
+    monitor = adapter.run_monitored
+    damaged = []
+
+    def damage(command, raw_out, cfg, *, stdin_source, before_spawn, **kwargs):
+        raw = stdin_source.read_bytes()
+        if indexed:
+            locator = Path(json.loads(raw.splitlines()[1])["input_file"]).name.encode()
+            invalid = b"absent.md"
+        else:
+            locator = index(raw.decode())["entries"][0]["locator"].encode()
+            invalid = b"report-0.json"
+        assert (
+            raw.count(locator) == 1
+            and len(locator) == len(invalid)
+            and locator != invalid
+        )
+        if after:
+            before_spawn()
+            completed = monitor(
+                command, raw_out, cfg, stdin_source=stdin_source, **kwargs
+            )
+        stdin_source.write_bytes(raw.replace(locator, invalid))
+        damaged.append(True)
+        if after:
+            return completed
+        before_spawn()
+        return monitor(command, raw_out, cfg, stdin_source=stdin_source, **kwargs)
+
+    monkeypatch.setattr(adapter, "run_monitored", damage)
+    result = run_slot(ROLE, slot)
+    assert damaged and len(calls) == int(after) and not result.ok
+    detail = json.dumps(result.to_envelope()).lower()
+    assert "retry" in detail and ("prompt" in detail or "input" in detail)
+    (failed,) = gate_runs(state)[len(rows) :]
+    assert failed["verdict"]["status"] == "error"
+    from tests.operational_model_helpers import read
+
+    attempt = read(state)["review_assignments"]["attempts"][-1]
+    assert attempt["source"] is None and attempt["interpretation"] is None
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex", "antigravity"])
+def test_ac5_ac6_long_checkout_preserves_delivery_and_retrieval(
+    tmp_path, monkeypatch, cli
+):
+    from tests.gate.test_review_report_references import report_paths
+    from tests.live.test_compact_review_inputs_e2e import REVIEWERS, prepare_lookup
+
+    checkout = tmp_path / ("山" * 60) / ("森" * 60) / ("川" * 60)
+    checkout.mkdir(parents=True)
+    host, state, expected, _ = prepare_lookup(checkout, monkeypatch, cli)
+    selection = REVIEWERS[cli]
+    before = execute(ops.ShowPrompt(ROLE, feature=V7_FEATURE, **selection))
+    assert before.ok
+    shown = before.data
+    rows = gate_runs(state)
+
+    def verify(lane, text):
+        refs = index(text)
+        assert [e["run_id"] for e in refs["entries"]] == list(expected)
+        if not Path(refs["root"]).is_absolute():
+            assert "checkout" in refs["root_base"]
+        root = host / refs["root"]
+        assert root.resolve(strict=True).is_relative_to(
+            (state.parent / "reviews").resolve()
+        )
+        for row, item in zip(rows, refs["entries"], strict=True):
+            raw = b"".join(p.read_bytes() for p in report_paths(root, item))
+            assert raw == (state.parent / row["artifact"]).read_bytes()
+        return answer([(run, "@coverage") for run in expected])
+
+    calls = providers(monkeypatch, host, verify)
+    result = execute(ops.RunGate(ROLE, feature=V7_FEATURE, **selection))
+    assert result.ok and result.data["accepted"], result.to_envelope()
+    ((lane, text, _),) = calls
+    assert lane == cli and len(text.encode()) == shown["delivery"]["required_bytes"]
+    assert gate_runs(state)[-1]["input_hash"] == shown["run_identity"]

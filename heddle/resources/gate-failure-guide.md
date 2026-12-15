@@ -19,11 +19,13 @@ in that batch. The diagnostic splits the required UTF-8 bytes between the
 ledger and everything else, including the report index and required diff.
 Optional report bodies are outside the 250,000-byte limit. Mandatory chunks
 still count. Use `heddle show-prompt` to reproduce the refusal without a launch.
-Check the required diff and selected sources. If the required scope is correct,
+Check the required diff and selected sources. For an unstarted round,
 obtain approval for another lane and amend the feature policy as directed.
-The amendment also applies to an open round that no reviewer has started.
-If Heddle identifies a pending attempt, recover it on the original reviewer
-first. Once a round has a recorded attempt, its reviewers stay fixed.
+If Heddle identifies a pending attempt, run the original slot to recover
+it first. A completed response can still need recording or interpretation.
+Once a round has a recorded attempt, its reviewers stay fixed. Reduce
+editable input such as a verbose template while preserving every required
+source and duty. Preview again before retrying.
 
 ## Exit status of a recorded round
 

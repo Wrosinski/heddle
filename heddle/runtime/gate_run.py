@@ -48,7 +48,11 @@ from heddle.contracts.schemas import (
     normalize_decision_route,
 )
 from heddle.gate import entry
-from heddle.gate.preparation import gate_scope, prepared_validation_error
+from heddle.gate.preparation import (
+    AntigravityInputTooLarge,
+    gate_scope,
+    prepared_validation_error,
+)
 from heddle.gate.registry import GATES, VERDICT_PRODUCING_GATES
 from heddle.gate.types import (
     FailureReason,
@@ -61,8 +65,8 @@ from heddle.gate.types import (
     PreparedGateRun,
     ResolvedGateInvocation,
 )
-from heddle.kernel.model import FeatureSnapshot
-from heddle.kernel.project_config import KernelError, ProjectConfig
+from heddle.kernel.model import FeatureSnapshot, resolve_snapshot
+from heddle.kernel.project_config import KernelError, ProjectConfig, feature_state_path
 from heddle.kernel.readiness import (
     implementation_pending,
     implementation_pending_details,
@@ -663,11 +667,20 @@ def _prepare_member(
     )
     scope = gate_scope(gate_type, context)
     policy = _review_policy(snapshot, parsed.gate, scope, invocation.exec_config.cli)
-    prepared = entry.prepare_gate_run(
-        context,
-        gate_type=gate_type,
-        invocation=invocation,
-    )
+    size_refusal: AntigravityInputTooLarge | None = None
+    try:
+        prepared = entry.prepare_gate_run(
+            context,
+            gate_type=gate_type,
+            invocation=invocation,
+        )
+    except AntigravityInputTooLarge as error:
+        # A standalone retry can reconcile a previous launch without dispatch.
+        # Batch preparation must still refuse every member before any launch.
+        if held_lock_path is None:
+            raise
+        prepared = error.prepared
+        size_refusal = error
     invalid = prepared_validation_error(gate_type, context, prepared)
     if invalid is not None:
         return kernel_error_result(
@@ -676,7 +689,6 @@ def _prepare_member(
             diagnostics=resolved.diagnostics,
             include_feature_switch_action=False,
         )
-    context.prepared_run = prepared
     if prepared.assignment_id is not None and prepared.reviewer_basis_manifest is None:
         # Recorded without one, the attempt would read as opened before
         # review-equivalence records; refuse before any provider call.
@@ -720,6 +732,8 @@ def _prepare_member(
         for run in fact.runs
     )
     recovered = _unrecorded_completion(resolved, parsed, prepared)
+    if size_refusal is not None and recovered is None:
+        raise size_refusal
     if recovered is not None:
         attempt = _review_attempt(
             policy, snapshot.state, invocation.exec_config.cli, cached=False
@@ -739,6 +753,7 @@ def _prepare_member(
             preparation_diagnostics,
             recovered,
         )
+    context.prepared_run = prepared
     reuse = (
         Execute()
         if prepared.preflight.fatal_reason is not None
@@ -812,6 +827,80 @@ def _prepare_member(
     )
 
 
+def _unrecorded_publications(
+    workspace: Path, state: StateFile, gate: str, *, cli: str | None
+) -> tuple[set[str], tuple[GateOutcome, ...]]:
+    """Scan both durable output formats, excluding recorded and rejected work."""
+    from heddle.kernel.review_assignments import attempt_artifacts, retained_responses
+
+    recorded_paths = {
+        item.path for item in attempt_artifacts(state.review_assignments.attempts)
+    }
+    recorded_paths |= {run.artifact for fact in state.gates for run in fact.runs}
+    recorded_paths |= {row.artifact for row in retained_responses(state)}
+    rejected_sha256 = {
+        item.sha256
+        for attempt in state.review_assignments.attempts
+        if isinstance(attempt.outcome, EngineFailure)
+        for item in attempt.artifacts
+    }
+    publications = tuple(
+        outcome
+        for scan in (entry.unrecorded_review_results, entry.unrecorded_review_captures)
+        for outcome in scan(
+            workspace,
+            recorded_paths=recorded_paths,
+            rejected_sha256=rejected_sha256,
+            feature=state.feature,
+            gate=gate,
+            cli=cli,
+        )
+    )
+    return recorded_paths, publications
+
+
+def _publication_invocation(publication: GateOutcome) -> entry.ReviewInvocation:
+    output = publication.review_result or publication.retained_review
+    assert output is not None
+    return output.invocation
+
+
+def pending_review_for_rebind(
+    config: ProjectConfig, state: StateFile, assignment: ReviewAssignment
+) -> tuple[Path, entry.ReviewInvocation] | None:
+    """Read-only check under the role lock, before replacing the frozen slots."""
+    workspace = feature_state_path(config, state.feature).parent
+    paths, publications = _unrecorded_publications(
+        workspace, state, assignment.role, cli=None
+    )
+    frozen = assignment.rounds[-1]
+    for publication in publications:
+        invocation = _publication_invocation(publication)
+        if (
+            invocation.assignment_id != assignment.id
+            or invocation.scope != assignment.scope
+            or invocation.round_number != frozen.number
+        ):
+            continue
+        # Compare with the launch under the still-committed policy. The state
+        # passed by the policy writer already contains the proposed revision.
+        resolved = ResolvedSnapshotContext(
+            config, state.feature, (), resolve_snapshot(config, state.feature)
+        )
+        if not _stale_publication(
+            publication,
+            _recorded_outcomes(resolved),
+            _publication_preparation(resolved, GATES[assignment.role], publication),
+        ):
+            return workspace / publication.artifact_relpath, invocation
+    return entry.pending_review_attempt(
+        workspace,
+        feature=state.feature,
+        assignment=assignment,
+        recorded_paths=paths,
+    )
+
+
 def _unrecorded_completion(
     resolved: ResolvedSnapshotContext,
     parsed: RunGate,
@@ -820,53 +909,19 @@ def _unrecorded_completion(
     """Resolve a published or interrupted attempt under the gate lock."""
     snapshot = resolved.snapshot
     workspace = resolved.config.root / snapshot.workspace
-    from heddle.kernel.review_assignments import attempt_artifacts, retained_responses
-
-    recorded_paths = {
-        item.path
-        for item in attempt_artifacts(snapshot.state.review_assignments.attempts)
-    }
-    recorded_paths |= {
-        run.artifact for fact in snapshot.state.gates for run in fact.runs
-    }
-    recorded_paths |= {row.artifact for row in retained_responses(snapshot.state)}
-    rejected_sha256 = {
-        item.sha256
-        for attempt in snapshot.state.review_assignments.attempts
-        if isinstance(attempt.outcome, EngineFailure)
-        for item in attempt.artifacts
-    }
-    canonical = entry.unrecorded_review_results(
-        workspace,
-        recorded_paths=recorded_paths,
-        rejected_sha256=rejected_sha256,
-        feature=snapshot.feature,
-        gate=parsed.gate,
-        cli=prepared.invocation.exec_config.cli,
-    )
-    captures = entry.unrecorded_review_captures(
-        workspace,
-        recorded_paths=recorded_paths,
-        rejected_sha256=rejected_sha256,
-        feature=snapshot.feature,
-        gate=parsed.gate,
-        cli=prepared.invocation.exec_config.cli,
+    recorded_paths, publications = _unrecorded_publications(
+        workspace, snapshot.state, parsed.gate, cli=prepared.invocation.exec_config.cli
     )
     # A stale publication is neither reused nor refused, so a member whose own
     # publication is stale makes one provider call, as a recorded run whose
     # input hash changed executes again.
     recorded = _recorded_outcomes(resolved)
-    canonical = tuple(
+    current = tuple(
         item
-        for item in canonical
+        for item in publications
         if not _stale_publication(item, recorded, lambda: prepared)
     )
-    captures = tuple(
-        item
-        for item in captures
-        if not _stale_publication(item, recorded, lambda: prepared)
-    )
-    if len(canonical) + len(captures) > 1:
+    if len(current) > 1:
         raise ValueError(
             f"multiple unrecorded {parsed.gate} outputs need reconciliation"
         )
@@ -875,19 +930,16 @@ def _unrecorded_completion(
     interrupted = entry.unverified_review_failure(
         workspace, prepared=prepared, recorded_paths=recorded_paths
     )
-    if canonical:
-        outcome = canonical[0]
-        result = outcome.review_result
-        assert result is not None
-        entry.validate_review_replay(result, prepared, snapshot.feature)
-        return outcome
-    if captures:
-        outcome = captures[0]
+    if not current:
+        return interrupted
+    outcome = current[0]
+    if outcome.review_result is not None:
+        entry.validate_review_replay(outcome.review_result, prepared, snapshot.feature)
+    else:
         capture = outcome.retained_review
         assert capture is not None
         _check_capture_replay(capture, prepared)
-        return outcome
-    return interrupted
+    return outcome
 
 
 def _check_capture_replay(
@@ -1066,13 +1118,7 @@ def _stale_publication(
     and one for a launch with no recorded usable outcome that is not the
     prepared launch, including a launch whose only attempts failed.
     """
-    result = publication.review_result
-    if result is not None:
-        published = result.invocation
-    else:
-        capture = publication.retained_review
-        assert capture is not None
-        published = capture.invocation
+    published = _publication_invocation(publication)
     launch = _launch(published)
     targets = recorded.bindings(launch)
     if not targets:
@@ -2509,7 +2555,7 @@ def _retained_reuse(
             orphan
             for orphan in orphans
             if not _stale_publication(
-                orphan, recorded, _capture_preparation(resolved, gate_type, orphan)
+                orphan, recorded, _publication_preparation(resolved, gate_type, orphan)
             )
         ]
         if not current:
@@ -2524,7 +2570,7 @@ def _retained_reuse(
             # is recoverable only as its launch's exact replay, as under the
             # lock; a duplicate of that outcome refuses.
             _check_capture_replay(
-                capture, _capture_preparation(resolved, gate_type, orphan)()
+                capture, _publication_preparation(resolved, gate_type, orphan)()
             )
         # Publication before ledger failure is recoverable only when the
         # captured basis still applies.
@@ -2579,16 +2625,17 @@ def _capture_invocation(capture: entry.CapturedReview) -> ResolvedGateInvocation
     )
 
 
-def _capture_preparation(
+def _publication_preparation(
     resolved: ResolvedSnapshotContext, gate_type: GateType, orphan: GateOutcome
 ) -> Callable[[], PreparedGateRun]:
-    """Prepare, on demand, the gate under an unrecorded capture's own invocation.
-
-    Not the command's flags, so a capture made on another slot's lane or on a
-    model fallback is judged as it ran.
-    """
+    """Prepare a publication under its own lane, scope and model on demand."""
+    binding = _publication_invocation(orphan)
     capture = orphan.retained_review
-    assert capture is not None
+    invocation = (
+        _capture_invocation(capture)
+        if capture is not None
+        else ResolvedGateInvocation(binding.execution, frozenset())
+    )
 
     def prepare() -> PreparedGateRun:
         from heddle.runtime.review_assignments import build_review_context
@@ -2598,15 +2645,16 @@ def _capture_preparation(
                 resolved.snapshot,
                 resolved.config,
                 gate_type,
-                cli=capture.invocation.execution.cli,
-                milestone_id=(
-                    capture.invocation.scope if gate_type.requires_milestone else None
-                ),
+                cli=binding.execution.cli,
+                milestone_id=binding.scope if gate_type.requires_milestone else None,
                 source_observations={},
             )
             return entry.prepare_gate_run(
-                context, gate_type=gate_type, invocation=_capture_invocation(capture)
+                context, gate_type=gate_type, invocation=invocation
             )
+        except AntigravityInputTooLarge as error:
+            # This preparation is used only to compare publication bindings.
+            return error.prepared
         except KernelError as error:
             raise ValueError(
                 f"reviewed source could not be revalidated: {error.message}"

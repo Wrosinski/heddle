@@ -208,7 +208,7 @@ def pending_review_attempt(
     """Find a launch awaiting recovery in this assignment's frozen round."""
     frozen = assignment.rounds[-1]
     for slot in frozen.slots:
-        for marker, invocation, _ in _review_attempt_markers(
+        for marker, invocation, binding in _review_attempt_markers(
             workspace,
             feature=feature,
             gate=assignment.role,
@@ -220,6 +220,9 @@ def pending_review_attempt(
                 invocation.assignment_id == assignment.id
                 and invocation.round_number == frozen.number
                 and invocation.reviewer_slot == slot.name
+                and not _published_attempt(
+                    workspace, marker.parent, invocation, binding.get("publication")
+                )
             ):
                 return marker.parent, invocation
     return None
@@ -474,7 +477,10 @@ def read_contained_utf8_artifact(
     descriptors: list[int] = []
     try:
         directory_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
-        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        # A FIFO without a writer would otherwise block before the fstat check.
+        file_flags = (
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        )
         current = os.open(workspace_dir, directory_flags)
         descriptors.append(current)
         for part in parts[:-1]:

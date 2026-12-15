@@ -123,7 +123,7 @@ from heddle.runtime.write_args import parse_write_args, usage_failure
 
 
 def guard_round_rebinds(
-    workspace: Path,
+    config: ProjectConfig,
     state: StateFile,
     rebinds: tuple[tuple[str, AssignmentRound], ...],
     *,
@@ -131,10 +131,10 @@ def guard_round_rebinds(
     dry_run: bool,
 ) -> None:
     """Protect physical launches the ledger has not yet recorded as attempts."""
+    from heddle.runtime.gate_run import pending_review_for_rebind
+
+    workspace = feature_state_path(config, state.feature).parent
     affected = {assignment_id for assignment_id, _ in rebinds}
-    recorded = {
-        item.path for item in core.attempt_artifacts(state.review_assignments.attempts)
-    }
     assignments = [
         row for row in state.review_assignments.assignments if row.id in affected
     ]
@@ -143,20 +143,15 @@ def guard_round_rebinds(
             entry.gate_lock_for_rebind(workspace, state.feature, role, dry_run=dry_run)
         )
     for assignment in assignments:
-        pending = entry.pending_review_attempt(
-            workspace,
-            feature=state.feature,
-            assignment=assignment,
-            recorded_paths=recorded,
-        )
+        pending = pending_review_for_rebind(config, state, assignment)
         if pending is None:
             continue
-        directory, invocation = pending
+        path, invocation = pending
         raise KernelError(
             code="workspace-invalid",
             message=(
                 f"cannot change {invocation.gate} round {invocation.round_number} "
-                f"reviewers with unrecorded attempt {directory.name}"
+                f"reviewers with unrecorded attempt {path.name}"
             ),
             hint=(
                 f"retry the frozen {invocation.reviewer_slot} slot with "

@@ -12,7 +12,7 @@ import re
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 from typing import Literal
 
 CODEX_INLINE_LIMIT = 1_048_576
@@ -124,17 +124,39 @@ def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]
     yield optional_report_locator(number), index.encode("ascii")
 
 
-def bind_optional_root(text: str, offset: int | None, directory: str) -> str:
-    """Bind the generated JSON field alone. Quoted data can contain any marker."""
+def bind_optional_root(
+    text: str, offset: int, directory: PurePath, checkout: PurePath
+) -> str:
+    """Bind only the reserved JSON span, keeping character and byte counts."""
     reserved = json.dumps(OPTIONAL_ROOT)
-    if offset is None or not text.startswith(reserved, offset):
+    if not text.startswith(reserved, offset):
         raise ValueError("the prepared report directory binding is missing")
-    # Keep both the Codex character count and the Antigravity byte count.
-    # Escape wrapper tags even if they occur in a checkout directory name.
-    root = json.dumps(directory, ensure_ascii=True).replace("<", r"\u003c")
-    if len(root) > len(reserved):
-        raise ValueError("the encoded report directory exceeds the reserved space")
-    return text[:offset] + root.ljust(len(reserved)) + text[offset + len(reserved) :]
+    # Keep ordinary paths absolute. A checkout or a custom plans root can
+    # expand far beyond the reservation under ASCII JSON escaping. The last
+    # form contains only reviews/<generated attempt>/reports.
+    workspace = directory.parents[2]
+    for base, label in (
+        (None, ""),
+        (checkout, "Resolve root from the checkout root containing .heddle.yaml."),
+        (
+            workspace,
+            "Resolve root from this feature's workspace containing state.yaml.",
+        ),
+    ):
+        if base is not None and not directory.is_relative_to(base):
+            continue
+        path = directory if base is None else directory.relative_to(base)
+        # Escape agy's framing characters even in a checkout directory name.
+        root = json.dumps(str(path), ensure_ascii=True).replace("<", r"\u003c")
+        if label:
+            root += ', "root_base": ' + json.dumps(label)
+        if len(root) <= len(reserved):
+            return (
+                text[:offset]
+                + root.ljust(len(reserved))
+                + text[offset + len(reserved) :]
+            )
+    raise ValueError("the generated report locator exceeds the reserved space")
 
 
 def _sections(captured: bytes, diff: bytes) -> list[tuple[int, int, str, str | None]]:

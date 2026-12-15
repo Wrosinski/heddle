@@ -126,6 +126,30 @@ def _delivery_projection(prepared: PreparedGateRun) -> dict[str, str | int]:
     }
 
 
+def _preview_policy(policy: dict[str, Any]) -> dict[str, Any]:
+    """Keep pending identities while leaving response diagnostics to recovery."""
+    # Validation warnings may quote arbitrary response text and private paths.
+    fields = (
+        "run_id",
+        "assignment_id",
+        "round_number",
+        "reviewer_slot",
+        "artifact_sha256",
+        "input_hash",
+        "review_basis_hash",
+        "at",
+    )
+    closure = policy["review_closure"]
+    assignments = []
+    for row in closure["assignments"]:
+        pending = [
+            {key: response[key] for key in fields}
+            for response in row["retained_responses"]
+        ]
+        assignments.append({**row, "retained_responses": pending})
+    return {**policy, "review_closure": {**closure, "assignments": assignments}}
+
+
 def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
     gate_type = GATES.get(parsed.gate)
     if gate_type is None:
@@ -254,8 +278,8 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                     invocation=invocation,
                 )
                 if snapshot.state.feature_policy is not None:
-                    policy_data = projection(
-                        config, snapshot, source_observations=captures
+                    policy_data = _preview_policy(
+                        projection(config, snapshot, source_observations=captures)
                     )
             prepared_data = {
                 "delivery": _delivery_projection(prepared),

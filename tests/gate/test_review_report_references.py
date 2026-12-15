@@ -1136,3 +1136,42 @@ def test_ac7_compound_failure_preserves_both_causes(tmp_path, monkeypatch):
     assert "captured Codex prompt changed" in log.read_text()
     assert "private inputs cannot be removed" in log.read_text()
     assert any("report-1-1.txt" in item.path for item in outcome.artifacts)
+
+
+def test_ac8_response_write_failure_preserves_damaged_attempt(tmp_path, monkeypatch):
+    ctx = one_report(tmp_path)
+    prepared = prepare(ctx, "claude")
+    receipt = "Original receipt from completed review"
+    observed = []
+
+    def respond(cli, text):
+        refs = index(text)
+        report_paths(tmp_path / refs["root"], refs["entries"][0])[-1].unlink()
+        return dict(answer(ctx.required_prior_references), summary=receipt)
+
+    calls = providers(monkeypatch, tmp_path, respond)
+    write = Path.write_bytes
+
+    def fail_selection(path, data):
+        if path.name == "last-message.txt":
+            raw = (path.parent / "raw.out").read_bytes()
+            assert receipt.encode() in raw
+            observed.append(raw)
+            raise OSError("selected response write failed")
+        return write(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_selection)
+    outcome = run(ctx, prepared)
+    assert len(calls) == len(observed) == 1 and isinstance(outcome, GateEngineFailure)
+    assert all(a.role not in {"capture", "canonical"} for a in outcome.artifacts)
+    assert any(
+        (ctx.workspace_dir / a.path).read_bytes() == observed[0]
+        for a in outcome.artifacts
+    )
+    (log,) = [
+        (ctx.workspace_dir / a.path).read_bytes()
+        for a in outcome.artifacts
+        if a.role == "log"
+    ]
+    assert b"selected response write failed" in log
+    assert b"report-1-1.txt" in log

@@ -454,7 +454,16 @@ def publish_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> Non
             raise OSError(f"{source} ({name}): {error}") from error
 
 
-def verify_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
+def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
+    """Compare bounded, regular-file reads with the physical launch plan."""
+    with open_report_file(None, str(path)) as stream:
+        if stream.read(len(expected) + 1) != expected:
+            raise ValueError(f"{label} changed ({path.name})")
+
+
+def verify_optional_reports(
+    paths: GatePaths, prepared: PreparedGateRun, *, staged: bool = True
+) -> None:
     """Compare every piece and pointer with its frozen source, including unread ones."""
     if prepared.optional_root_offset is None:
         return
@@ -462,6 +471,10 @@ def verify_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None
         optional_report_operation(),
         open_report_directory(paths.temp_dir) as directory,
     ):
+        if staged:
+            verify_staged_input(
+                paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"
+            )
         for source, name, data in _report_files(prepared):
             try:
                 with open_report_file(directory, name) as stream:
@@ -485,7 +498,7 @@ def open_report_directory(temp_dir: Path) -> Iterator[int]:
 
 
 @contextmanager
-def open_report_file(directory: int, name: str) -> Iterator[BinaryIO]:
+def open_report_file(directory: int | None, name: str) -> Iterator[BinaryIO]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
