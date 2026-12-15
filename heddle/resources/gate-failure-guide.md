@@ -22,6 +22,8 @@ still count. Use `heddle show-prompt` to reproduce the refusal without a launch.
 Check the required diff and selected sources. If the required scope is correct,
 obtain approval for another lane and amend the feature policy as directed.
 The amendment also applies to an open round that no reviewer has started.
+If Heddle identifies a pending attempt, recover it on the original reviewer
+first. Once a round has a recorded attempt, its reviewers stay fixed.
 
 ## Exit status of a recorded round
 
@@ -285,7 +287,9 @@ checks every private copy before launch and after return, even when the
 reviewer opens none. A response without a verified completion is evidence
 of the attempt only. Preserve it for diagnosis. Recreating files cannot
 qualify that response for interpretation. Follow the retry action for the
-failed reviewer. A recorded peer keeps its result.
+failed reviewer. A recorded peer keeps its result. If Heddle could not
+inventory private files, restore local access to the named attempt
+directory and preserve the original diagnostic for inspection.
 
 ## `unsupported-model`
 
@@ -442,6 +446,11 @@ failed reviewer. A recorded peer keeps its result.
 ## `out-of-scope-access`
 
 **Status:** emitted
+
+The check includes literal paths inside a tool command, even in a quoted
+example or a script for a disposable test. Use the existing synthetic
+fixtures to exercise protected paths without naming them in commands.
+Run only the tests authorized for the review.
 
 **Evidence:** The reviewer reached outside its review, and the gate log names the access. On every lane this covers naming or reading other review artifacts under the feature's `reviews/` directory. On the Antigravity lane it also covers agy's data directory, recursive searches rooted at `/`, `~`, `$HOME` or `/home`, running `heddle` by name, path or module, running a process-inspection command, and any denied action in the result's `denied_actions` (the lane's only deny rule is on agy's data directory). No retry or fallback follows.
 

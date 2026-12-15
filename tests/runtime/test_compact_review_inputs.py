@@ -234,7 +234,23 @@ def test_ac7_source_damage_refuses_entire_batch(tmp_path, monkeypatch, damage):
     )
 
 
-@pytest.mark.parametrize("fault", ["create", "verify"])
+def deny_private_access(faults, folder):
+    """Refuse the directory open, cleanup and enumeration, also as root."""
+
+    def protected(original):
+        def access(path, *args, **kwargs):
+            if isinstance(path, (str, Path)) and Path(path) == folder:
+                raise PermissionError(f"unreadable private directory {path}")
+            return original(path, *args, **kwargs)
+
+        return access
+
+    faults.setattr(os, "open", protected(os.open))
+    faults.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, os.open})
+    faults.setattr(os, "scandir", protected(os.scandir))
+
+
+@pytest.mark.parametrize("fault", ["create", "verify", "inaccessible"])
 def test_ac7_peer_record_survives_private_publication_failure(
     tmp_path, monkeypatch, fault
 ):
@@ -287,7 +303,10 @@ def test_ac7_peer_record_survives_private_publication_failure(
         if primary:
             entry = index(prepared.transport.stdin)["entries"][0]
             (pointer,) = paths.temp_dir.rglob(entry["locator"])
-            pointer.write_bytes(b"corrupted before launch")
+            if fault == "inaccessible":
+                deny_private_access(faults, pointer.parent)
+            else:
+                pointer.write_bytes(b"corrupted before launch")
         return result
 
     with monkeypatch.context() as faults:
@@ -301,6 +320,9 @@ def test_ac7_peer_record_survives_private_publication_failure(
     diagnostic = json.dumps(r.to_envelope())
     if fault == "create":
         assert "private file creation failed" in diagnostic
+    elif fault == "inaccessible":
+        assert "unreadable private directory" in diagnostic
+        assert gate_runs(state)[-2]["verdict"]["status"] == "error"
     else:
         assert rows[0]["run_id"] in diagnostic
     assert "retry" in diagnostic.lower()
@@ -750,7 +772,7 @@ def test_ac7_concurrent_copies_stay_independent(tmp_path, monkeypatch):
     assert gate_runs(state)[-1]["reviewer_slot"] == SECONDARY
 
 
-@pytest.mark.parametrize("change", ["unchanged", "edited"])
+@pytest.mark.parametrize("change", ["unchanged", "edited", "inaccessible"])
 def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
     tmp_path, monkeypatch, change
 ):
@@ -771,7 +793,8 @@ def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
             and directory.resolve() != paths.temp_dir
         )
         assert b"Unverified receipt" in paths.raw_out.read_bytes()
-        shutil.rmtree(directory)
+        if change != "inaccessible":
+            shutil.rmtree(directory)
         marker.write_text(str(paths.raw_out))
         os._exit(73)
 
@@ -798,8 +821,15 @@ def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
             out.write("\nRequire two witnesses for each receipt.\n")
         assert preview()["run_identity"] != launch["run_identity"]
     calls = provider_transport(monkeypatch, body)
-    recovery = run_slot(ROLE, PRIMARY)
+    with monkeypatch.context() as faults:
+        if change == "inaccessible":
+            from heddle.gate.io import REPORTS_DIR
+
+            deny_private_access(faults, raw.parent / REPORTS_DIR)
+        recovery = run_slot(ROLE, PRIMARY)
     assert not recovery.ok and not calls
+    if change == "inaccessible":
+        assert "unreadable private directory" in json.dumps(recovery.to_envelope())
     description = json.dumps(recovery.to_envelope())
     assert raw.parent.name in description and "retry" in description.lower()
     assert raw.read_bytes() == before
@@ -1409,3 +1439,214 @@ def test_ac2_recheck_coverage_when_plan_changes_after_round_open(tmp_path, monke
     assert history["required_prior_references"] == [[run, "@coverage"]]
     (only,) = history["reports"]
     assert only["run_id"] == run and only["coverage"]["ac_mapping"] == [mapping]
+
+
+def test_ac7_cleanup_preserves_returned_access_violation(tmp_path, monkeypatch):
+    from heddle.gate import runner
+    from tests.gate.test_review_report_references import read_event
+    from tests.operational_model_helpers import read
+
+    host, state, rows, body = rerun(tmp_path, monkeypatch)
+    forbidden = state.parent / rows[0]["artifact"]
+
+    def prior(cli, text, stream):
+        return read_event(cli, stream, forbidden)
+
+    def blocked(directory):
+        raise PermissionError("private collection cleanup denied")
+
+    calls = providers(monkeypatch, host, lambda *_: body, event=prior)
+    monkeypatch.setattr(runner, "discard_optional_reports", blocked)
+    result = run_slot(ROLE, PRIMARY)
+    assert not result.ok and int(result.exit_code) == 3 and len(calls) == 1
+    attempt = read(state)["review_assignments"]["attempts"][-1]
+    assert attempt["outcome"]["kind"] == "engine-failure"
+    assert attempt["source"] is None and attempt["interpretation"] is None
+    (log,) = [
+        state.parent / a["path"] for a in attempt["artifacts"] if a["role"] == "log"
+    ]
+    for info in (
+        json.dumps(result.to_envelope()),
+        json.dumps(attempt["outcome"]),
+        log.read_text(),
+    ):
+        assert "out-of-scope-access" in info
+        assert "private collection cleanup denied" in info
+
+
+@pytest.mark.parametrize("command", ["show-prompt", "run-gate", "run-gates"])
+def test_earlier_reports_decode_once_before_dispatch(tmp_path, monkeypatch, command):
+    """Count only the two canonical inputs, stopping before publication."""
+    from collections import Counter
+
+    from heddle.gate import entry, results, retained
+    from heddle.runtime import gate_run
+
+    _, state, rows, body = rerun(tmp_path, monkeypatch)
+    originals = {
+        (state.parent / row["artifact"]).read_bytes(): row["run_id"] for row in rows
+    }
+    assert len(originals) == len(rows) == 2
+    counts = Counter()
+    decode = entry.decode_review_result
+
+    def observe(raw):
+        if raw in originals:
+            counts[originals[raw]] += 1
+        return decode(raw)
+
+    for module in (entry, results, retained):
+        monkeypatch.setattr(module, "decode_review_result", observe)
+
+    snapshots = []
+    workers = gate_run._execute_batch_workers
+
+    def before_fork(*args, **kwargs):
+        snapshots.append(dict(counts))
+        return workers(*args, **kwargs)
+
+    monkeypatch.setattr(gate_run, "_execute_batch_workers", before_fork)
+    launches = tmp_path / "launches"
+
+    def respond(cli, text):
+        # The workers inherit the pre-fork counts. Save each worker's own
+        # snapshot before returning a response can trigger publication.
+        with launches.open("a") as out:
+            out.write(json.dumps([cli, counts]) + "\n")
+        return body
+
+    provider_transport(monkeypatch, respond)
+    if command == "show-prompt":
+        assert preview()["delivery"]["optional_bytes"] == sum(map(len, originals))
+        assert not launches.exists()
+        snapshots.append(dict(counts))
+    else:
+        batch = command == "run-gates"
+        outcome = execute_batch() if batch else run_slot(ROLE, PRIMARY)
+        assert outcome.ok, outcome.to_envelope()
+        calls = [json.loads(line) for line in launches.read_text().splitlines()]
+        assert sorted(cli for cli, _ in calls) == (
+            ["claude", "codex"] if batch else ["codex"]
+        )
+        assert len(snapshots) == int(batch)
+        snapshots.extend(observed for _, observed in calls)
+    expected = {row["run_id"]: 1 for row in rows}
+    assert snapshots == [expected] * len(snapshots)
+
+
+def test_ac7_previous_preview_cannot_mask_changed_report(tmp_path, monkeypatch):
+    _, state, rows, body = rerun(tmp_path, monkeypatch)
+    marker = tmp_path / "launched"
+
+    def respond(cli, text):
+        marker.touch()
+        return body
+
+    provider_transport(monkeypatch, respond)
+    preview()
+    path = state.parent / rows[1]["artifact"]
+    # Equivalent JSON, different bytes. The event and revision are unchanged.
+    path.write_bytes(path.read_bytes() + b" ")
+    selection = SLOT_REVIEWERS[ROLE][PRIMARY]
+    for operation in (
+        ops.ShowPrompt(ROLE, feature=V7_FEATURE, **selection),
+        ops.RunGate(ROLE, feature=V7_FEATURE, **selection),
+        ops.RunGates(feature=V7_FEATURE),
+    ):
+        result = execute(operation)
+        assert not result.ok and not marker.exists()
+        detail = json.dumps(result.to_envelope())
+        assert rows[1]["run_id"] in detail or path.name in detail
+    assert gate_runs(state) == rows
+
+
+@pytest.mark.parametrize("change", ["model", "cli"])
+def test_ac8_recover_interruption_before_changing_reviewers(
+    tmp_path, monkeypatch, change
+):
+    """A readable physical attempt cannot move to another reviewer."""
+    import multiprocessing
+
+    from heddle.gate import runner
+    from tests.concurrent_review_helpers import trace_gate_locks
+    from tests.operational_model_helpers import read
+    from tests.tiering_helpers import OPUS, SOL, entry, wire_policy
+    from tests.tiering_review_helpers import amend, current_host, open_round
+
+    role = "spec-review"
+    host, state = current_host(tmp_path, monkeypatch, overrides={role: entry(role)})
+    body = review_content(role)
+    locks = trace_gate_locks(monkeypatch)
+    calls = provider_transport(monkeypatch, body)
+    first = run_slot(role, PRIMARY)
+    assert first.ok and first.data["accepted"] and len(calls) == 1
+    run_id = first.data["run_id"]
+    assert dispose(state, [disposition(run_id, "@coverage")]).ok
+    assert open_round(state).ok
+    # A worker may hold this lock before its marker becomes visible.
+    from heddle.gate.io import gate_lock
+
+    selection = entry(role, primary=SOL if change == "model" else OPUS)
+    before_launch = state.read_bytes()
+    with gate_lock(locks[0][1]):
+        active = amend(state, selection, revision=2)
+    assert not active.ok and state.read_bytes() == before_launch
+    assert "retry" in json.dumps(active.to_envelope()).lower()
+    body["prior_dispositions"] = answer([(run_id, "@coverage")])["prior_dispositions"]
+    original = runner.GateRunner._execute
+    mark = tmp_path / "response"
+
+    def crash(self, paths, *args, **kwargs):
+        original(self, paths, *args, **kwargs)
+        directory = host / index(paths.prompt.read_text())["root"]
+        assert directory.resolve().is_relative_to(paths.temp_dir)
+        shutil.rmtree(directory)
+        mark.write_text(str(paths.raw_out))
+        os._exit(73)
+
+    with monkeypatch.context() as faults:
+        provider_transport(
+            faults, dict(body, extra_note="Original interrupted receipt")
+        )
+        faults.setattr(runner.GateRunner, "_execute", crash)
+        child = multiprocessing.get_context("fork").Process(
+            target=run_slot, args=(role, PRIMARY)
+        )
+        child.start()
+        child.join(timeout=10)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        assert child.exitcode == 73
+    raw = Path(mark.read_text())
+    preserved = raw.read_bytes()
+    assert b"Original interrupted receipt" in preserved
+    before = state.read_bytes()
+    calls = provider_transport(monkeypatch, body)
+    proposal = wire_policy(revision=2, overrides={role: selection})
+    for dry_run in (True, False):
+        refusal = execute(
+            ops.FeaturePolicy(
+                slug=V7_FEATURE,
+                payload=proposal,
+                expect_revision=read(state)["revision"],
+                dry_run=dry_run,
+            )
+        )
+        assert not refusal.ok and state.read_bytes() == before
+        why = json.dumps(refusal.to_envelope())
+        assert raw.parent.name in why and "retry" in why.lower()
+    recovery = run_slot(role, PRIMARY)
+    assert not recovery.ok and not calls
+    description = json.dumps(recovery.to_envelope())
+    assert raw.parent.name in description and "retry" in description.lower()
+    attempt = read(state)["review_assignments"]["attempts"][-1]
+    assert attempt["outcome"]["kind"] == "engine-failure"
+    assert attempt["source"] is None and attempt["interpretation"] is None
+    assert any(state.parent / a["path"] == raw for a in attempt["artifacts"])
+    # The recorded attempt freezes the original reviewer even after amendment.
+    assert amend(state, selection, revision=2).ok
+    retry = run_slot(role, PRIMARY)
+    assert retry.ok and retry.data["accepted"] and len(calls) == 1
+    assert calls[0][0] == "codex" and raw.read_bytes() == preserved
+    assert retry.data["run_id"] != attempt["attempt_id"]

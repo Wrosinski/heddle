@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import BinaryIO, Literal
 
 from heddle.gate.cli import GateArgs
 from heddle.gate.input_navigation import optional_report_files
@@ -160,11 +160,14 @@ def build_gate_lock_path(ctx: GateContext, args: GateArgs) -> Path:
         if ctx.workspace_dir is not None
         else ctx.repo_root / "plans"
     )
+    return role_lock_path(plans_root, ctx.feature, ctx.gate_type.name)
+
+
+def role_lock_path(plans_root: Path, feature: str, gate: str) -> Path:
     # Exclusion is deliberately broader than artifact naming.  One feature and
     # gate type share a lock across scope, milestone, reviewer, model, CLI and
     # slot changes so mutable identity cannot create same-role overlap.
-    lock_name = f"{ctx.feature}.{ctx.gate_type.name}"
-    return plans_root / LOCKS_DIRNAME / f"{lock_name}.lock"
+    return plans_root / LOCKS_DIRNAME / f"{feature}.{gate}.lock"
 
 
 def reviews_dir(ctx: GateContext) -> Path:
@@ -193,14 +196,27 @@ def gate_artifact_location(ctx: GateContext, args: GateArgs) -> tuple[Path, str]
 
 
 @contextmanager
-def gate_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ensure_lock_ignore(path.parent / ".gitignore")
-    with path.open("a+", encoding="utf-8") as handle:
-        with exclusive_descriptor_lock(
-            handle.fileno(),
-            on_wait=lambda: _emit_gate_lock_wait(path),
-        ):
+def gate_lock(
+    path: Path, *, wait: bool = True, read_only: bool = False
+) -> Iterator[None]:
+    def on_wait() -> None:
+        if not wait:
+            raise KernelError(
+                code="workspace-invalid",
+                message=f"review is active for {path.stem}",
+                hint="retry after the review finishes and the state is recorded",
+            )
+        _emit_gate_lock_wait(path)
+
+    if read_only:
+        if not path.exists():
+            yield
+            return
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_lock_ignore(path.parent / ".gitignore")
+    with path.open("r" if read_only else "a+", encoding="utf-8") as handle:
+        with exclusive_descriptor_lock(handle.fileno(), on_wait=on_wait):
             yield
 
 
@@ -442,32 +458,40 @@ def verify_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None
     """Compare every piece and pointer with its frozen source, including unread ones."""
     if prepared.optional_root_offset is None:
         return
-    with optional_report_operation():
-        _verify_report_files(paths, prepared)
-
-
-def _verify_report_files(paths: GatePaths, prepared: PreparedGateRun) -> None:
-    if paths.temp_dir.is_symlink():
-        raise OSError("the attempt directory was replaced by a link")
-    directory = os.open(
-        paths.temp_dir / REPORTS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    )
-    try:
+    with (
+        optional_report_operation(),
+        open_report_directory(paths.temp_dir) as directory,
+    ):
         for source, name, data in _report_files(prepared):
             try:
-                fd = os.open(
-                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-                )
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        raise OSError("expected a private regular file")
+                with open_report_file(directory, name) as stream:
                     if stream.read(len(data) + 1) != data:
                         raise OSError("bytes differ from the frozen source")
             except OSError as error:
                 raise OSError(f"{source} ({name}): {error}") from error
+
+
+@contextmanager
+def open_report_directory(temp_dir: Path) -> Iterator[int]:
+    if temp_dir.is_symlink():
+        raise OSError("the attempt directory was replaced by a link")
+    directory = os.open(
+        temp_dir / REPORTS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        yield directory
     finally:
         os.close(directory)
+
+
+@contextmanager
+def open_report_file(directory: int, name: str) -> Iterator[BinaryIO]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("expected a private regular file")
+        yield stream
 
 
 def discard_optional_reports(temp_dir: Path) -> None:
@@ -479,17 +503,6 @@ def discard_optional_reports(temp_dir: Path) -> None:
         directory.unlink()
     elif directory.exists():
         shutil.rmtree(directory)
-
-
-def remaining_optional_reports(temp_dir: Path) -> Iterator[Path]:
-    """Inventory the flat private copies if cleanup failed. Never traverse links."""
-    directory = temp_dir / REPORTS_DIR
-    if temp_dir.is_symlink() or directory.is_symlink() or not directory.is_dir():
-        return
-    for path in directory.iterdir():
-        info = path.lstat()
-        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            yield path
 
 
 def cleanup_previous_artifacts(paths: GatePaths) -> None:

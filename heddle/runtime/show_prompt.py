@@ -135,6 +135,7 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
         )
     snapshot = None
     prepared_data: dict[str, Any] = {}
+    policy_data = {}
     if parsed.feature is not None:
         # --feature fills the real spec/plan/milestone/tier tokens from the same
         # GateContext the run path builds.
@@ -228,26 +229,34 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
             )
         else:
             from heddle.runtime.readiness import select_review_milestone
-            from heddle.runtime.review_assignments import build_review_context
+            from heddle.runtime.review_assignments import (
+                build_review_context,
+                projection,
+            )
 
             captures: dict[str, ObservedPath] = {}
-            context = build_review_context(
-                snapshot,
-                config,
-                gate_type,
-                cli=cli,
-                milestone_id=select_review_milestone(
-                    config, snapshot, gate_type.name, source_observations=captures
+            with entry.ReviewDecodes().reading(snapshot):
+                context = build_review_context(
+                    snapshot,
+                    config,
+                    gate_type,
+                    cli=cli,
+                    milestone_id=select_review_milestone(
+                        config, snapshot, gate_type.name, source_observations=captures
+                    )
+                    if gate_type.requires_milestone
+                    else None,
+                    source_observations=captures,
                 )
-                if gate_type.requires_milestone
-                else None,
-                source_observations=captures,
-            )
-            prepared = entry.prepare_gate_run(
-                context,
-                gate_type=gate_type,
-                invocation=invocation,
-            )
+                prepared = entry.prepare_gate_run(
+                    context,
+                    gate_type=gate_type,
+                    invocation=invocation,
+                )
+                if snapshot.state.feature_policy is not None:
+                    policy_data = projection(
+                        config, snapshot, source_observations=captures
+                    )
             prepared_data = {
                 "delivery": _delivery_projection(prepared),
                 "preflight": {
@@ -269,13 +278,6 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                 review_policy_id=None,
                 output_contract_version=prepared.output_contract_version,
                 output_contract_sha256=prepared.output_contract_sha256,
-            )
-        policy_data = {}
-        if snapshot is not None and snapshot.state.feature_policy is not None:
-            from heddle.runtime.review_assignments import projection
-
-            policy_data = projection(
-                config, snapshot, source_observations=context.source_observations
             )
     except (KernelError, OSError, UnicodeDecodeError) as error:
         typed_error = (

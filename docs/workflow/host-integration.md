@@ -373,7 +373,13 @@ the total, ledger and remaining bytes, the ceiling and the policy amendment
 that moves the slot to another lane. The amendment also moves an open round
 that no reviewer has started, so a refused verification round can run on the
 new lane. Heddle refuses the whole `run-gates` batch if any member exceeds
-the ceiling, and `heddle drive` stops there. C0 control characters other than tab and line
+the ceiling, and `heddle drive` stops there.
+
+A process interruption can leave an attempt awaiting recovery. If a
+reviewer amendment identifies one, run the original slot again to record
+the interruption before changing the policy. A recorded attempt keeps
+that round on its original reviewers. A failed interruption receives no
+credit. Retry with verified inputs as directed. C0 control characters other than tab and line
 endings, such as U+0007, may reach the reviewer altered.
 
 When `agy` reports `antigravity-quota` for the default Neon reviewer,

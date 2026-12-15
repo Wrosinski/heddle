@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -119,6 +120,50 @@ from heddle.runtime.state_store import (
     read_state_document,
 )
 from heddle.runtime.write_args import parse_write_args, usage_failure
+
+
+def guard_round_rebinds(
+    workspace: Path,
+    state: StateFile,
+    rebinds: tuple[tuple[str, AssignmentRound], ...],
+    *,
+    locks: ExitStack,
+    dry_run: bool,
+) -> None:
+    """Protect physical launches the ledger has not yet recorded as attempts."""
+    affected = {assignment_id for assignment_id, _ in rebinds}
+    recorded = {
+        item.path for item in core.attempt_artifacts(state.review_assignments.attempts)
+    }
+    assignments = [
+        row for row in state.review_assignments.assignments if row.id in affected
+    ]
+    for role in dict.fromkeys(row.role for row in assignments):
+        locks.enter_context(
+            entry.gate_lock_for_rebind(workspace, state.feature, role, dry_run=dry_run)
+        )
+    for assignment in assignments:
+        pending = entry.pending_review_attempt(
+            workspace,
+            feature=state.feature,
+            assignment=assignment,
+            recorded_paths=recorded,
+        )
+        if pending is None:
+            continue
+        directory, invocation = pending
+        raise KernelError(
+            code="workspace-invalid",
+            message=(
+                f"cannot change {invocation.gate} round {invocation.round_number} "
+                f"reviewers with unrecorded attempt {directory.name}"
+            ),
+            hint=(
+                f"retry the frozen {invocation.reviewer_slot} slot with "
+                f"heddle run-gate {invocation.gate} --feature {state.feature} "
+                f"--cli {invocation.execution.cli} before amending policy"
+            ),
+        )
 
 
 def quota_note(assignment: ReviewAssignment, failed: GateRun) -> Diagnostic:

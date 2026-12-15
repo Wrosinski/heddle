@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -78,9 +78,8 @@ def _transform(
     wire = intake.policy_document(policy)
     previous = result.get("feature_policy")
     # Parsed, so either spelling of window 1 on either side is the same policy.
-    # An exact retry still moves a round no reviewer has started onto it.
     if previous is not None and parse_policy(previous) == policy:
-        return _rebind_unstarted_rounds(config, operation.slug, result)
+        return result
     # An exact retry is not a new selection; every row of a new revision is.
     for row in policy.entries:
         _validate_new_selection(row)
@@ -108,20 +107,23 @@ def _transform(
     history = result.setdefault("policy_history", [previous] if previous else [])
     history.append(wire)
     result["feature_policy"] = wire
-    return _rebind_unstarted_rounds(config, operation.slug, result)
+    return result
 
 
 def _rebind_unstarted_rounds(
-    config: ProjectConfig, slug: str, document: dict[str, Any]
-) -> dict[str, Any]:
-    """Give each open round no reviewer has started the confirmed slots."""
-    if "review_assignments" not in document:
-        return document
-    state = parse_state_document(document, source=feature_state_path(config, slug))
+    path: Path, document: dict[str, Any], *, locks: ExitStack, dry_run: bool
+) -> None:
+    """Apply the confirmed slots, including on an exact retry of a policy."""
+    state = parse_state_document(document, source=path)
+    rebinds = unstarted_round_rebinds(state)
+    if not rebinds:
+        return
+    from heddle.runtime.review_assignments import guard_round_rebinds
+
+    guard_round_rebinds(path.parent, state, rebinds, locks=locks, dry_run=dry_run)
     stored = {row["id"]: row for row in document["review_assignments"]["assignments"]}
-    for assignment_id, row in unstarted_round_rebinds(state):
+    for assignment_id, row in rebinds:
         stored[assignment_id]["rounds"][row.number - 1] = ops.decoded_payload(row)
-    return document
 
 
 def _validate_new_selection(row: GatePolicy) -> None:
@@ -197,21 +199,27 @@ def _change_state(
     def transform(document: dict[str, Any]) -> dict[str, Any]:
         nonlocal changed
         changed = _transform(config, document, operation, utc_now_minutes())
+        if isinstance(operation, ops.FeaturePolicy) and "review_assignments" in changed:
+            _rebind_unstarted_rounds(
+                path, changed, locks=locks, dry_run=operation.dry_run
+            )
         return changed
 
-    if getattr(operation, "dry_run", False):
-        with state_recording_lock(path):
-            current = read_state_document(path)
-            if current["revision"] != before["revision"]:
-                raise Conflict("state revision changed during policy preview")
-            after = transform(current)
-            parse_state_document(after, source=path)
-            revision, wrote = current["revision"], after != current
-    else:
-        committed = commit_state(
-            path, expect_revision=before["revision"], transform=transform
-        )
-        revision, wrote = committed.revision, committed.wrote
+    # Keep any affected gate locks through publication of the new slots.
+    with ExitStack() as locks:
+        if getattr(operation, "dry_run", False):
+            with state_recording_lock(path):
+                current = read_state_document(path)
+                if current["revision"] != before["revision"]:
+                    raise Conflict("state revision changed during policy preview")
+                after = transform(current)
+                parse_state_document(after, source=path)
+                revision, wrote = current["revision"], after != current
+        else:
+            committed = commit_state(
+                path, expect_revision=before["revision"], transform=transform
+            )
+            revision, wrote = committed.revision, committed.wrote
     return _result(operation, changed, revision, wrote=wrote)
 
 

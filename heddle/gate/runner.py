@@ -198,6 +198,10 @@ class GateRunner:
                     execution = self._execute(paths, launch.transport.stdin, launch)
             except OptionalReportError as error:
                 details = "\n".join((str(error), *getattr(error, "__notes__", ())))
+                if execution is not None and execution.failure_reason is not None:
+                    # Preserve the adapter's finding alongside the integrity
+                    # failure without triggering an automatic provider retry.
+                    details = f"{execution.failure_reason.value}. {details}"
                 return self._failure_exit(
                     ctx=resolved_ctx,
                     paths=paths,

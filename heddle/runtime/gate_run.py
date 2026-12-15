@@ -255,8 +255,10 @@ def execute_gate(parsed: RunGate) -> HeddleResult:
             include_feature_switch_action=False,
         )
     _recover_departed_launches(resolved)
+    decodes = entry.ReviewDecodes()
     try:
-        pending = _retained_reuse(resolved, parsed)
+        with decodes.reading(resolved.snapshot):
+            pending = _retained_reuse(resolved, parsed)
         if pending is not None:
             return pending
         invocation = _resolve_invocation(
@@ -269,11 +271,12 @@ def execute_gate(parsed: RunGate) -> HeddleResult:
             include_feature_switch_action=False,
         )
     try:
-        milestone_id = (
-            select_review_milestone(resolved.config, resolved.snapshot, parsed.gate)
-            if gate_type.requires_milestone
-            else None
-        )
+        milestone_id = None
+        if gate_type.requires_milestone:
+            with decodes.reading(resolved.snapshot):
+                milestone_id = select_review_milestone(
+                    resolved.config, resolved.snapshot, parsed.gate
+                )
         context = entry.build_gate_lock_context(
             resolved.snapshot, resolved.config, gate_type, milestone_id=milestone_id
         )
@@ -346,6 +349,7 @@ def execute_gate(parsed: RunGate) -> HeddleResult:
                     gate_type=gate_type,
                     invocation=invocation,
                     held_lock_path=held_lock_path,
+                    decodes=decodes,
                 )
             except _GateLockDrift as drift:
                 lock_context = drift.context
@@ -426,8 +430,14 @@ def execute_gates(parsed: RunGates) -> HeddleResult:
         )
     _recover_departed_launches(resolved)
     launch: LaunchSet | None = None
+    # Derive the set on both sides of the lock. Only decoding identical
+    # report bytes may be shared across the two independent observations.
+    decodes = entry.ReviewDecodes()
     try:
-        launch, current_actions = current_launch_set(resolved.config, resolved.snapshot)
+        with decodes.reading(resolved.snapshot):
+            launch, current_actions = current_launch_set(
+                resolved.config, resolved.snapshot
+            )
         if len(launch.members) < 2:
             return _batch_ineligible(resolved, launch, current_actions)
         prepare_state_recording_lock(
@@ -454,9 +464,10 @@ def execute_gates(parsed: RunGates) -> HeddleResult:
                     include_feature_switch_action=False,
                 )
             resolved = refreshed
-            current, current_actions = current_launch_set(
-                resolved.config, resolved.snapshot
-            )
+            with decodes.reading(resolved.snapshot):
+                current, current_actions = current_launch_set(
+                    resolved.config, resolved.snapshot
+                )
             derived = current
             # Another lead may have recorded a slot, or the milestone moved,
             # while this command waited; either way the set it derived first
@@ -470,7 +481,9 @@ def execute_gates(parsed: RunGates) -> HeddleResult:
                 ).items()
             } != held:
                 return _batch_changed(resolved, current, current_actions)
-            prepared = _prepare_batch_members(resolved, current)
+            with decodes.reading(resolved.snapshot):
+                prepared = _prepare_batch_members(resolved, current)
+            decodes.clear()
             if isinstance(prepared, HeddleResult):
                 return prepared
             publication = _Publication(resolved.snapshot.state.revision)
@@ -1972,6 +1985,7 @@ def _run_locked(
     invocation: ResolvedGateInvocation | None = None,
     held_lock_path: Path | None = None,
     recovering: HeddleError | None = None,
+    decodes: entry.ReviewDecodes | None = None,
 ) -> HeddleResult:
     requested_invocation = invocation
     gate_type = gate_type or GATES.get(parsed.gate)
@@ -1990,37 +2004,40 @@ def _run_locked(
         )
     config = resolved.config
     snapshot = resolved.snapshot
+    decodes = decodes or entry.ReviewDecodes()
 
     try:
-        pending = _retained_reuse(resolved, parsed)
-        if pending is not None:
-            return pending
-        # Resolve again under the lock: a run that waited on it may find the
-        # round's reviewer changed by another run's model fallback.
-        invocation = _resolve_invocation(snapshot, config, gate_type, parsed)
-        from heddle.runtime.review_assignments import (
-            ReviewEvidenceAccess,
-            validate_sources,
-        )
-        from heddle.runtime.verification import verification_statuses
-
-        retained = validate_sources(
-            ReviewEvidenceAccess(
-                config.root,
-                snapshot.workspace,
-                snapshot.feature,
-                snapshot.state,
+        with decodes.reading(snapshot):
+            pending = _retained_reuse(resolved, parsed)
+            if pending is not None:
+                return pending
+            # Resolve again under the lock: a run that waited on it may find the
+            # round's reviewer changed by another run's model fallback.
+            invocation = _resolve_invocation(snapshot, config, gate_type, parsed)
+            from heddle.runtime.review_assignments import (
+                ReviewEvidenceAccess,
+                validate_sources,
             )
-        )
-        verification_statuses(config.root, snapshot.state)
-        prepared_member = _prepare_member(
-            resolved,
-            parsed,
-            gate_type,
-            invocation,
-            retained,
-            held_lock_path=held_lock_path,
-        )
+            from heddle.runtime.verification import verification_statuses
+
+            retained = validate_sources(
+                ReviewEvidenceAccess(
+                    config.root,
+                    snapshot.workspace,
+                    snapshot.feature,
+                    snapshot.state,
+                )
+            )
+            verification_statuses(config.root, snapshot.state)
+            prepared_member = _prepare_member(
+                resolved,
+                parsed,
+                gate_type,
+                invocation,
+                retained,
+                held_lock_path=held_lock_path,
+            )
+        decodes.clear()
     except _GateLockDrift:
         raise
     except (
