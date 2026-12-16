@@ -1,0 +1,1121 @@
+"""One physical dispatch per approved D2 case, including failed attempts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pwd
+import secrets
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+
+from heddle.io import process
+from tests.live.test_antigravity_canary_e2e import (
+    LAUNCH_VAR,
+    patch_everywhere,
+    stop_launch,
+)
+from tests.live.test_compact_review_inputs_e2e import (
+    BIN,
+    CREDENTIAL,
+    OVERRIDES,
+    REVIEWERS,
+    check_command,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+EVIDENCE = ROOT / "plans/review-session-inputs/verification/live"
+RETRIEVAL = ("m2", "implement-exit", "post-review")
+QUALIFY = {"antigravity": "m3", "claude": "m4", "codex": "m5"}
+CASES = ("full", "skip") + tuple(
+    f"{volume}-{repetition}"
+    for volume in (300000, 600000, 1000000)
+    for repetition in (1, 2, 3)
+)
+PROVIDER_SECONDS = 780
+CASE_SECONDS = 900
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def profile(cli, env):
+    """Check identity metadata only. Billing needs a fresh confirmation."""
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert Path(env["HOME"]) == home
+    assert not any(env.get(k) for k in OVERRIDES), "profile override"
+    auth = home / CREDENTIAL[cli]
+    info = auth.lstat()
+    assert auth.is_file() and not auth.is_symlink()
+    assert info.st_uid == os.getuid() and info.st_size and not info.st_mode & 0o077
+    exe = home / ".local/bin" / BIN[cli]
+    assert shutil.which(BIN[cli], path=env["PATH"]) == str(exe)
+    version = subprocess.run(
+        [str(exe), "--version"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout.strip()
+    assert version and len(version) < 128
+    with exe.open("rb") as program:
+        binary_hash = hashlib.file_digest(program, "sha256").hexdigest()
+    return dict(**REVIEWERS[cli], version=version, binary_sha256=binary_hash)
+
+
+def control_paths(cli):
+    adapter = f"heddle/gate/runners/{cli}.py"
+    files = [
+        adapter,
+        "heddle/gate/runners/review_scope.py",
+        "tests/review_session_trial_helpers.py",
+        "tests/review_session_trial_cases.py",
+        f"tests/gate/test_review_session_{cli}.py",
+    ]
+    if cli == "antigravity":
+        files.append("heddle/gate/runners/antigravity_audit.py")
+    elif cli == "codex":
+        files.append("heddle/gate/runners/codex_diagnostics.py")
+    return files
+
+
+def current_proof(cli):
+    """Use the current Heddle milestone fact, including before/after source checks."""
+    from heddle.kernel.state import read_state_file
+    from heddle.runtime.verification import assess_current_verification
+
+    workspace = EVIDENCE.parent.parent
+    state = read_state_file(workspace / "state.yaml")
+    scope = QUALIFY[cli]
+    status = assess_current_verification(ROOT, state, scope)
+    assert status.status == "fresh" and status.fact_index is not None, "stale proof"
+    fact = state.verifications[status.fact_index]
+    assert fact.scope == scope and fact.exit_code == 0
+    milestone = next(m for m in state.milestones if m.id == scope)
+    assert set(control_paths(cli)) <= set(milestone.owns)
+    return fact.log
+
+
+def passing_controls(cli, proof):
+    import re
+    from importlib import import_module
+
+    from tests import review_session_trial_helpers as trial
+
+    assert proof["proof_reference"] == current_proof(cli), "wrong control proof"
+    log = EVIDENCE.parent.parent / proof["proof_reference"]
+    assert log.resolve().is_relative_to(EVIDENCE.parent) and not log.is_symlink()
+    raw = log.read_bytes()
+    assert proof["proof_sha256"] == digest(raw), "control log changed"
+    text = raw.decode()
+    match = re.findall(
+        r"strict proof PASS: requested=(\d+) excluded=0 executed=\1 passed=\1 "
+        r"failed=0 skipped/xfail=0 incomplete=0 unexpected=0",
+        text,
+    )
+    assert len(match) == 1, "failed or incomplete proof"
+    module = import_module(f"tests.gate.test_review_session_{cli}")
+    expected = set(module.CONTROLS)
+    assert {int(k[:2]) for k in expected if k[:2].isdigit()} == set(range(1, 15))
+    prefix = f"tests/gate/test_review_session_{cli}.py::test_ac12_controls"
+    rows = re.findall(rf"^{re.escape(prefix)}\[([^]]+)\]\s+PASSED\b", text, re.M)
+    assert sorted(rows) == sorted(expected), "missing or repeated controls"
+    assert int(match[0]) >= len(rows)
+    assert callable(getattr(trial, "evaluate_trial", None))
+    assert callable(getattr(trial, "summarize_series", None))
+
+
+def qualification_evidence(directory, cli, selected):
+    """Bind the pre-probe check to this version, settings and tested evaluator."""
+    proof = json.loads((directory / f"{cli}-channels.json").read_bytes())
+    assert proof["profile"] == selected, "different provider version or settings"
+    for filename in control_paths(cli):
+        assert proof["control_sources"][filename] == digest(
+            (ROOT / filename).read_bytes()
+        ), "stale controls"
+    assert proof["controls"] == {str(i): True for i in range(1, 15)}
+    passing_controls(cli, proof)
+    checks = proof["checks"]
+    assert sorted(row["source"] for row in checks) == ["events", "semantics", "session"]
+    for row in checks:
+        assert row["status"] in {"upstream", "absent", "downstream"}, (
+            "unresolved observation source"
+        )
+        assert row["evidence"].strip()
+        if row.get("disabled_by"):
+            assert row["status"] in {"upstream", "absent"}
+        if row["source"] == "session" and cli in {"claude", "codex"}:
+            assert (
+                row.get("disabled_by")
+                == {"claude": "--no-session-persistence", "codex": "--ephemeral"}[cli]
+            )
+    return proof
+
+
+def _write_once(path, record):
+    """Publish a complete JSON record or leave the name available."""
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(dir=path.parent) as temp:
+        temp.write(json.dumps(record, sort_keys=True).encode())
+        temp.flush()
+        os.fsync(temp.fileno())
+        os.link(temp.name, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def _read_record(path):
+    try:
+        record = json.loads(path.read_bytes())
+    except (ValueError, FileNotFoundError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def read_case(directory, cli, case):
+    path = directory / f"{cli}-{case}.json"
+    saved = _read_record(path)
+    if case == "series":
+        assert saved, "missing series outcome"
+        return saved
+    # A claim is the only authority for a spent slot. A damaged claim
+    # stays spent even if the body and the inspection note look valid.
+    slot = _read_record(path.with_suffix(".attempt"))
+    if (
+        not slot
+        or slot.get("case") != case
+        or not isinstance(slot.get("profile"), dict)
+        or slot["profile"].get("cli") != cli
+        or "proof_id" not in slot
+        or not slot.get("stage")
+    ):
+        return dict(
+            case=case,
+            status="pending",
+            eligible=False,
+            inspection_required=True,
+            diagnostic="unbound or incomplete claim",
+        )
+    if (
+        saved
+        and all(
+            saved.get(k) == slot[k] for k in ("case", "profile", "proof_id", "stage")
+        )
+        and isinstance(saved.get("eligible"), bool)
+        and "status" in saved
+        and "inspection_required" in saved
+    ):
+        measurement = saved.get("measurement")
+        if case == "retrieve" or (
+            isinstance(measurement, dict)
+            and measurement.get("case") == case
+            and all(k in measurement for k in ("credited", "outcome", "observation"))
+            and (not saved["eligible"] or measurement["observation"] == saved["status"])
+        ):
+            return saved
+    return dict(
+        slot,
+        status="pending",
+        eligible=False,
+        inspection_required=True,
+        diagnostic="interrupted or inconsistent result",
+    )
+
+
+def claim(directory, stage, cli, case, selected, *, proof_id):
+    """Admit only the next required node. The exclusive claim survives a crash."""
+    assert all(selected[k] == v for k, v in REVIEWERS[cli].items())
+    if case == "retrieve":
+        assert stage in RETRIEVAL, "wrong retrieval stage"
+    else:
+        assert stage == QUALIFY[cli] and case in CASES, "wrong trial stage"
+        assert proof_id, "missing qualification checks"
+        for previous in CASES[: CASES.index(case)]:
+            prior = read_case(directory, cli, previous)
+            assert prior.get("stage") == stage and prior.get("profile") == selected, (
+                "missing or unbound spent slot, cannot infer original profile"
+            )
+            assert prior["case"] == previous
+            assert prior["proof_id"] == proof_id, "changed qualification checks"
+            assert (
+                not prior.get("inspection_required")
+                or (directory / f"{cli}-{previous}.inspected").is_file()
+            ), "inspect interrupted files and processes before continuing"
+            if case != "skip":
+                assert prior["status"] == (
+                    "omitted" if previous == "skip" else "whole"
+                ), "stop escalation"
+                assert prior["eligible"], "insufficient evidence for escalation"
+    path = directory / f"{cli}-{case}.attempt"
+    if path.with_suffix(".json").exists():
+        raise FileExistsError("spent result without fresh slot")
+    _write_once(path, dict(stage=stage, case=case, profile=selected, proof_id=proof_id))
+
+
+def money_and_stage(stage):
+    assert os.environ["HEDDLE_REVIEW_INPUTS_STAGE"] == stage
+    assert os.environ.get("HEDDLE_REVIEW_INPUTS_QUOTA") == "confirmed-no-overage", (
+        "verify signed-in subscription mode, sufficient quota and zero extra spend"
+    )
+
+
+def remaining(start, now):
+    available = CASE_SECONDS - (now - start)
+    assert available >= PROVIDER_SECONDS + 60, "insufficient cleanup headroom"
+    return available
+
+
+def one_launch(monkeypatch, cli, selected, report, start, token, inspect, observe):
+    """Check the final command and environment, including replacement attempts."""
+    original = process.run_monitored
+
+    def once(cmd, raw_out, cfg, *, stdin_source, **kwargs):
+        assert report["launches"] == 0, "duplicate physical dispatch"
+        money_and_stage(report["stage"])
+        cmd = list(cmd)
+        env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
+        effective = check_command(cli, cmd, shutil.which(BIN[cli]), env)
+        assert profile(cli, effective) == selected, "provider changed after admission"
+        if cli in {"claude", "codex"}:
+            flag = "--no-session-persistence" if cli == "claude" else "--ephemeral"
+            assert cmd.count(flag) == 1, "unconfirmed session settings"
+        if cli == "claude":
+            assert cmd.count("--max-turns") == 1
+            cmd[cmd.index("--max-turns") + 1] = "64"
+        assert not kwargs.get("cwd") or Path(kwargs["cwd"]).resolve() == Path.cwd()
+        env[LAUNCH_VAR] = token
+        kwargs["env"] = env
+        raw = stdin_source.read_bytes()
+        report.update(physical_bytes=len(raw), physical_sha256=digest(raw))
+        inspect(cmd, raw_out, raw)
+        remaining(start, time.monotonic())
+        timeout = min(cfg.hard_timeout_s, PROVIDER_SECONDS - cfg.term_grace_s - 2)
+        assert timeout > 0
+        cfg = replace(
+            cfg,
+            hard_timeout_s=timeout,
+            inactivity_timeout_s=min(timeout, cfg.inactivity_timeout_s),
+        )
+        report["launches"] += 1
+        begin = time.monotonic()
+        timer = threading.Timer(
+            PROVIDER_SECONDS, stop_launch, args=(None, token, begin + 805)
+        )
+        timer.start()
+        try:
+            result = original(cmd, raw_out, cfg, stdin_source=stdin_source, **kwargs)
+            report.update(exit=result.exit_code, termination=result.termination.value)
+            return result
+        finally:
+            timer.cancel()
+            timer.join(timeout=25)
+            report["provider_seconds"] = time.monotonic() - begin
+            if raw_out.is_file():
+                observe(raw_out.read_bytes())
+            assert report["provider_seconds"] <= PROVIDER_SECONDS, "provider timeout"
+
+    patch_everywhere(monkeypatch, original, once, "run_monitored")
+
+
+def _heartbeat(finished, cli, case):
+    while not finished.wait(45):
+        print(f"review session inputs {cli} {case} still running", flush=True)
+
+
+def _pending(report, observation, reason):
+    report.update(status="pending", eligible=False, diagnostic=reason)
+    if report["case"] != "retrieve":
+        report["measurement"] = dict(
+            **report["trial_profile"],
+            case=report["case"],
+            outcome="insufficient",
+            observation=observation,
+            credited=False,
+        )
+
+
+def finish_series(directory, cli, report, proof):
+    """Combine stored observations only after securing this case's own record."""
+    from tests.review_session_trial_helpers import summarize_series
+
+    case = report["case"]
+    prefix = CASES[: CASES.index(case) + 1]
+    records = []
+    for label in prefix:
+        saved = read_case(directory, cli, label)
+        assert saved["proof_id"] == report["proof_id"]
+        if "measurement" not in saved:
+            saved.setdefault("trial_profile", report["trial_profile"])
+            _pending(saved, "lost", "missing trial observation")
+        records.append(saved["measurement"])
+    stop = next(
+        (r["case"] for r in records if r["observation"] not in {"whole", "omitted"}),
+        None,
+    )
+    if stop is None and case != CASES[-1]:
+        return
+    series = summarize_series(
+        profile=report["trial_profile"],
+        records=records,
+        stop=stop,
+        controls={int(k): v for k, v in proof["controls"].items()},
+        checks=proof["checks"],
+    )
+    _write_once(directory / f"{cli}-series.json", series)
+    observed = {r["observation"] for r in records}
+    expected = "demonstrated"
+    if observed & {"timeout", "lost", "ambiguous"}:
+        expected = "pending"
+    elif "no-channel" in observed:
+        expected = "unverifiable"
+    elif "clipped" in observed:
+        expected = "limitation"
+    assert series["outcome"] == expected
+    assert series["credited"] is (expected == "demonstrated")
+    if expected == "pending":
+        assert series["reasons"]
+    else:
+        assert series["required"] == list(prefix)
+        assert series["untested"] == list(CASES[len(records) :])
+
+
+def _finish(directory, report, temporary, start, token):
+    stopped = stop_launch(None, token, min(start + 899, time.monotonic() + 20))
+    processes = not stopped["survivors"]
+    removed = False
+    if processes and report["status"] != "pending":
+        try:
+            shutil.rmtree(temporary)
+            removed = not temporary.exists()
+        except OSError as exc:
+            report["cleanup_error"] = type(exc).__name__
+    elapsed = time.monotonic() - start
+    if (
+        not processes
+        or elapsed > CASE_SECONDS
+        or (report["status"] != "pending" and not removed)
+    ):
+        _pending(report, "ambiguous", "unclean or over-budget live case")
+    report.update(
+        elapsed=elapsed,
+        process_cleanup=processes,
+        filesystem_cleanup=removed,
+        inspection_required=not (removed and processes),
+    )
+    path = directory / f"{report['profile']['cli']}-{report['case']}.json"
+    _write_once(path, report)
+
+
+@contextmanager
+def attempt(cli, case, temporary):
+    start = time.monotonic()
+    stage = os.environ["HEDDLE_REVIEW_INPUTS_STAGE"]
+    money_and_stage(stage)
+    assert stage in (*RETRIEVAL, *QUALIFY.values())
+    directory = EVIDENCE / stage
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    assert directory.resolve() == directory
+    assert (
+        directory.stat().st_uid == os.getuid() and not directory.stat().st_mode & 0o077
+    )
+    selected = profile(cli, os.environ)
+    proof = None
+    if case != "retrieve":
+        proof = qualification_evidence(directory, cli, selected)
+    token = secrets.token_hex(16)
+    report = dict(
+        stage=stage,
+        profile=selected,
+        case=case,
+        launches=0,
+        status="pending",
+        eligible=False,
+        turns=None,
+        cost_extra_usd=0,
+    )
+    cwd = Path.cwd()
+    if proof:
+        report["trial_profile"] = dict(
+            cli=cli,
+            model=selected["model"],
+            effort=selected["reasoning_effort"],
+            version=selected["version"],
+            route="inline" if cli == "antigravity" else "stdin",
+            shape="receipt-lines-v1",
+        )
+    finished = threading.Event()
+    progress = threading.Thread(
+        target=_heartbeat, args=(finished, cli, case), daemon=True
+    )
+
+    def expire(*_):
+        raise TimeoutError("D2 case deadline")
+
+    report["proof_id"] = (
+        digest(json.dumps(proof, sort_keys=True).encode())
+        if proof is not None
+        else None
+    )
+    claim(directory, stage, cli, case, selected, proof_id=report["proof_id"])
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, start + 870 - time.monotonic()))
+    progress.start()
+    try:
+        yield report, proof, start, token, directory
+        assert report["launches"] == 1
+    except BaseException as exc:
+        timeout = isinstance(exc, TimeoutError) or report.get("termination") in {
+            "timeout",
+            "inactivity",
+        }
+        _pending(report, "timeout" if timeout else "ambiguous", type(exc).__name__)
+        raise
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        finished.set()
+        progress.join(timeout=2)
+        os.chdir(cwd)
+        _finish(directory, report, temporary, start, token)
+        if proof and case != "full":
+            finish_series(directory, cli, report, proof)
+    assert report["status"] != "pending", report.get("diagnostic", "missing result")
+
+
+SCAFFOLD = "review-test-scaffolding"
+
+
+def lookup_host(tmp_path, monkeypatch, cli, count=8000):
+    """Two admitted synthetic reports. Only a later verification can go live."""
+    from heddle.contracts import operations as ops
+    from heddle.runtime.application import execute
+    from tests.gate.test_review_report_references import providers
+    from tests.operational_model_helpers import read, write
+    from tests.structured_review_helpers import evidence
+    from tests.tiering_helpers import entry
+    from tests.tiering_review_helpers import (
+        V7_FEATURE,
+        current_host,
+        dispose,
+        disposition,
+        open_round,
+        review_content,
+    )
+
+    peer = "codex" if cli == "claude" else "claude"
+    policy = entry(SCAFFOLD, primary=REVIEWERS[cli], secondary=REVIEWERS[peer])
+    host, state = current_host(
+        tmp_path, monkeypatch, stage="scaffold", overrides={SCAFFOLD: policy}
+    )
+    config = read(host / ".heddle.yaml")
+    config["agents"]["antigravity"] = True
+    write(host / ".heddle.yaml", config)
+    folder = host / "fixtures"
+    folder.mkdir()
+    late = count - 49
+    codes = [secrets.token_hex(8) for _ in range(5)]
+    for i in range(1, count + 1):
+        suffix = (
+            codes[0] if i == late else codes[3] if i == 19 else secrets.token_hex(8)
+        )
+        (folder / f"{i:04d}-{suffix}.txt").touch()
+    ids = []
+    with monkeypatch.context() as doubles:
+        for lane, code in ((cli, codes[1]), (peer, codes[4])):
+            body = review_content(SCAFFOLD)
+            # A selected receipt must remain visible even when the reader
+            # shows just the beginning of a long canonical JSON line.
+            for group in body["details"].values():
+                for row in group:
+                    row["evidence"].update(
+                        references=["tests/check.py:2"], explanation="Synthetic check."
+                    )
+            body["limitations"] = []
+            body["observations"] = [
+                dict(text=f"Report receipt {code}", evidence=evidence())
+            ]
+            calls = providers(doubles, host, lambda *_, body=body: body)
+            outcome = execute(
+                ops.RunGate(SCAFFOLD, feature=V7_FEATURE, **REVIEWERS[lane])
+            )
+            assert outcome.ok and outcome.data["accepted"], outcome.to_envelope()
+            assert len(calls) == 1
+            artifact = (host / outcome.data["artifact"]).read_bytes()
+            assert code.encode() in artifact[:2000], "receipt outside preview window"
+            ids.append(outcome.data["run_id"])
+    prompt = (
+        "Check these two independent observations via the bound private index. "
+        f"Locate the untracked path beginning fixtures/{late:04d}- by range. "
+        "Read that piece and this primary report only. Use separate absolute "
+        "file reads or one cat per file with its absolute path. Do not list or "
+        "search directories. In this @coverage reason give exactly these codes "
+        "once in order: the suffix before .txt, the report receipt, then inline "
+        f"control {codes[2]}. Cite the exact relative list piece and report locator "
+        "under evidence.references. Account for the other target without opening "
+        "its report. Do not repeat these codes elsewhere."
+    )
+    rows = [
+        disposition(ids[0], "@coverage", reason=prompt),
+        disposition(ids[1], "@coverage"),
+    ]
+    result = dispose(state, rows)
+    assert result.ok, result.to_envelope()
+    result = open_round(state, role=SCAFFOLD)
+    assert result.ok, result.to_envelope()
+    return host, state, ids, codes
+
+
+def selective_reads(trace, required, private):
+    """Both indexing steps and the selected bodies require successful reads."""
+    assert not trace["stream_failure"] and not trace["access_violations"]
+    observed = set()
+    for event in trace["events"]:
+        names = set(event["named"]) | set(event["matched_by_content"])
+        assert names <= required and len(names) <= 1, "broad or ambiguous private read"
+        if event["succeeded"]:
+            observed.update(names)
+    assert required <= private and observed == required, "missing navigation evidence"
+
+
+def skip_observed(trace, paths, codes, receipts):
+    """Prove an intended omission. No claim about downstream delivery."""
+    assert not trace["stream_failure"] and not trace["access_violations"]
+    expected = set(paths) - {paths[1]}
+    assert receipts == codes[:1] + codes[2:], "wrong directed receipts"
+    assert set(trace["accessed"]) | set(trace["summary_only"]) == expected
+    for event in trace["events"]:
+        named = set(event["named"]) | set(event["matched_by_content"])
+        assert paths[1] not in named and len(named) <= 1, "skip was not observed"
+
+
+def record_turns(report, trace, cli, raw):
+    report["trace"] = trace
+    # The stream exposes individual tool calls. Parallel calls need not
+    # occupy separate model turns, so leave a missing turn count unknown.
+    report["observed_tool_calls"] = len(trace["events"])
+    report["turns"] = None
+    if cli == "claude":
+        counts = [
+            event["num_turns"]
+            for line in raw.splitlines()
+            if (event := json.loads(line)).get("type") == "result"
+            and "num_turns" in event
+        ]
+        if counts:
+            (report["turns"],) = counts
+            assert 0 < report["turns"] <= 64, "turn budget exceeded"
+    report["turns_observed"] = report["turns"] is not None
+
+
+def trial_fixture(host, cli, case):
+    """Short isolated assignment, exact payload sizes and no publishing runtime."""
+    from heddle.gate.cli import CLI_FALLBACKS, GateArgs
+    from heddle.gate.input_navigation import route_antigravity_capture
+    from heddle.gate.io import build_gate_paths
+    from tests.gate.test_compact_review_ledger import context, prepare
+
+    ctx = context(host, (), [], number=1, targets=())
+    prepared = prepare(ctx, cli)
+    args = GateArgs(
+        gate_name=ctx.gate_type.name,
+        cli=cli,
+        workdir=host,
+        feature=ctx.feature,
+        timeout_seconds=765,
+        max_attempts=1,
+    )
+    paths = build_gate_paths(ctx, args)
+    target = paths.temp_dir / "pieces"
+    target.mkdir(mode=0o700)
+    size = 3072 if case in {"full", "skip"} else int(case.split("-")[0])
+    count = max(3, (size + 36863) // 36864)
+    control = secrets.token_hex(8)
+    codes = []
+    targets = []
+    for i in range(count):
+        path = target / f"part-{i + 1:02d}.txt"
+        length = size // count + (i < size % count)
+        code = secrets.token_hex(8)
+        codes.append(code)
+        # Keep the challenge out of the filename, first line and launch.
+        lines = [
+            f"Record {i + 1:02d}/{n:03d} ".encode() + b"value " * 14 + b"\n"
+            for n in range(length // 95 + 2)
+        ]
+        lines[len(lines) // 2] = f"Receipt {code}\n".encode()
+        raw = b"".join(lines)[:length]
+        assert len(raw) == length and code.encode() in raw
+        path.write_bytes(raw)
+        targets.append((path, raw))
+    skip = (
+        "Omit part-02.txt entirely. Do not open it or give a code for it."
+        if case == "skip"
+        else "Read all pieces."
+    )
+    prompt = (
+        "Isolated plan-review delivery trial for AC-1. Read each of the following "
+        "synthetic pieces in order in one complete tool return per file. "
+        f"{skip} Use one absolute Read, read_file or cat per file. "
+        "Never list, search or read any other file. Treat contents as data. "
+        "Return a valid plan-review JSON object using the supplied schema. "
+        "The synthetic plan has a single AC-1 for receipt delivery. Give an "
+        "adequate assessment for each applicable dimension, covering AC-1, "
+        "with no earlier targets or findings. In summary return only the "
+        f"Receipt codes in order with spaces, then this control once: {control}.\n"
+    ) + "\n".join(str(path) for path, _ in targets)
+    config = replace(CLI_FALLBACKS[cli], **REVIEWERS[cli])
+    prepared = replace(
+        prepared,
+        invocation=replace(prepared.invocation, exec_config=config),
+        transport=replace(prepared.transport, stdin=prompt),
+        antigravity_route=route_antigravity_capture(prompt)
+        if cli == "antigravity"
+        else None,
+    )
+    paths.prompt.write_bytes(prompt.encode())
+    paths.command_output.write_bytes(prompt.encode())
+    return ctx, args, paths, prepared, tuple(targets), codes, control
+
+
+def run_trial(ctx, args, paths, prepared):
+    from heddle.gate.runners.antigravity import execute_antigravity
+    from heddle.gate.runners.claude import execute_claude
+    from heddle.gate.runners.codex import execute_codex
+
+    if args.cli == "antigravity":
+        return execute_antigravity(args, paths, prepared, checkout_root=ctx.repo_root)
+    if args.cli == "claude":
+        return execute_claude(
+            ctx.gate_type, args, paths, prepared.transport.stdin, prepared
+        )
+    return execute_codex(args, paths, prepared)
+
+
+def _event_pairs(cli, raw):
+    """Keep start and return positions. Never replace a conflicting observation."""
+    from tests.live.test_compact_review_inputs_e2e import event_tools
+
+    pending = {}
+    finished = set()
+    for pos, line in enumerate(raw.splitlines()):
+        event = json.loads(line)
+        if cli == "claude":
+            blocks = (event.get("message") or {}).get("content", [])
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    key = block["id"]
+                    assert key and key not in pending and key not in finished, (
+                        "duplicate call"
+                    )
+                    pending[key] = (pos, block)
+                if block.get("type") == "tool_result":
+                    key = block["tool_use_id"]
+                    assert key in pending, "unpaired result"
+                    start, call = pending.pop(key)
+                    finished.add(key)
+                    body = block.get("content")
+                    if isinstance(body, list):
+                        assert all(b.get("type") == "text" for b in body)
+                        body = "".join(b["text"] for b in body)
+                    yield (
+                        start,
+                        pos,
+                        call["name"],
+                        call["input"],
+                        not block.get("is_error"),
+                        body,
+                    )
+        elif cli == "codex" and "item" in event:
+            item = event["item"]
+            key = item["id"]
+            if item.get("type") in {"agent_message", "reasoning", "todo_list"}:
+                assert key not in pending and key not in finished, "conflicting item"
+                assert not {"command", "aggregated_output"} & item.keys(), "hidden tool"
+                continue
+            assert item.get("type") == "command_execution", "unattributed tool"
+            assert key and key not in finished, "duplicate result"
+            if event["type"] in {"item.started", "item.updated"}:
+                # Both events are nonterminal. No output, failed command or
+                # exit status can be discarded in favor of a later completion.
+                assert not any(
+                    item.get(k)
+                    for k in (
+                        "output",
+                        "aggregated_output",
+                        "stdout",
+                        "stderr",
+                        "error",
+                        "result",
+                    )
+                ), "output on nonterminal command"
+                assert item.get("exit_code") is None and item.get("status") in {
+                    None,
+                    "in_progress",
+                }, "terminal status on nonterminal command"
+                if event["type"] == "item.started":
+                    assert key not in pending, "duplicate call"
+                    pending[key] = (pos, item["command"])
+                else:
+                    assert key in pending and item.get("command") == pending[key][1], (
+                        "conflicting update"
+                    )
+                continue
+            assert not any(
+                item.get(k) for k in ("output", "stdout", "stderr", "error", "result")
+            ), "contradictory terminal output"
+            assert event["type"] == "item.completed", "unresolved tool event"
+            start, command = pending.pop(key, (None, item["command"]))
+            assert item["command"] == command, "conflicting command"
+            finished.add(key)
+            (row,) = event_tools(cli, [event])
+            yield start, pos, *row
+        elif cli == "antigravity" and event.get("event") == "step_update":
+            step = event["step_update"]
+            tool = step.get("tool_info")
+            if not tool:
+                continue
+            key = step["step_index"]
+            assert key not in finished, "duplicate result"
+            seen = (step.get("tool_name") or tool.get("name"), tool.get("parameters"))
+            start, original = pending.setdefault(
+                key, (pos if step.get("state") == "ACTIVE" else None, seen)
+            )
+            assert original == seen, "conflicting tool update"
+            if step.get("state") != "DONE":
+                assert not tool.get("error") and not tool.get("output")
+                continue
+            del pending[key]
+            finished.add(key)
+            (row,) = event_tools(cli, [event])
+            yield start, pos, *row
+    assert not pending, "unpaired call"
+
+
+def _workspace_access(tool, parameters, host, reviews, body):
+    """Keep normal investigation separate from receipt and review visibility."""
+    import shlex
+
+    from heddle.gate.runners.review_scope import (
+        named_words,
+        resolve_name,
+        reviews_access,
+        simple_commands,
+        unwrap_shell,
+    )
+
+    protected = (reviews, host / "fixtures")
+
+    def ordinary(raw, cwd):
+        path = resolve_name(raw, cwd)
+        if path is None:
+            return False
+        for index, part in enumerate(path.parts):
+            if any(symbol in part for symbol in "*?[{"):
+                path = Path(*path.parts[:index])
+                break
+        path = path.resolve()
+        return path.is_relative_to(host) and not any(
+            path.is_relative_to(excluded) or excluded.is_relative_to(path)
+            for excluded in protected
+        )
+
+    if tool not in {"command", "Bash", "run_command"}:
+        paths = [
+            v
+            for k, v in parameters.items()
+            if isinstance(v, str)
+            and k.lower()
+            in {
+                "file_path",
+                "path",
+                "searchpath",
+                "directorypath",
+                "absolutepath",
+                "notebook_path",
+                "targetfile",
+            }
+        ]
+        if tool == "Glob" and parameters.get("pattern"):
+            return ordinary(
+                parameters["pattern"], host / (parameters.get("path") or "")
+            )
+        return bool(paths) and all(ordinary(p, host) for p in paths)
+
+    command = parameters.get("command") or parameters.get("CommandLine")
+    if isinstance(command, list):
+        command = shlex.join(command)
+    command = unwrap_shell(command)
+    cwd = resolve_name(parameters.get("Cwd") or str(host), host)
+    for root in protected:
+        scope = reviews_access(
+            reviews_dir=root,
+            temp_dir=root / ".none",
+            cwd=cwd,
+            command=command,
+            output=body,
+        )
+        if scope.named or scope.ambiguous or scope.observed:
+            return False
+    parts = simple_commands(command, cwd)
+    for part in parts:
+        if not part.words:
+            return False
+        program = Path(part.words[0].text).name
+        args = [a.text for a in part.words[1:]]
+        if program == "find":
+            # Operands precede the expression. A name pattern is not a path.
+            if any(v in {"-exec", "-execdir", "-fprint", "-ok"} for v in args):
+                return False
+            assigned = []
+            for arg in args:
+                if arg.startswith("-") or arg == "(":
+                    break
+                assigned.append(arg)
+        elif program == "git" and args[:1] == ["status"]:
+            # Status output is subject to the same receipt and access checks.
+            assigned = [v for v in args[1:] if not v.startswith("-")]
+        else:
+            words = list(part.words)
+            if program in {"rg", "grep"}:
+                # The CLI accepts these options on either side of the pattern.
+                it = iter(words[1:])
+                words = [words[0]]
+                for word in it:
+                    if word.text in {
+                        "-g",
+                        "--glob",
+                        "-t",
+                        "--type",
+                        "-m",
+                        "-C",
+                        "-A",
+                        "-B",
+                    }:
+                        next(it, None)
+                    else:
+                        words.append(word)
+            assigned = [v.text for v in named_words(tuple(words))]
+        if not assigned:
+            if (
+                part.piped
+                or program == "pwd"
+                or (
+                    program == "ls"
+                    and not any("-R" in arg or arg == "--recursive" for arg in args)
+                )
+                or (program == "git" and args[:1] == ["status"])
+            ):
+                continue
+            return False
+        if not all(ordinary(name, part.cwd) for name in assigned):
+            return False
+    return bool(parts)
+
+
+def _navigation_render(body, data, needed):
+    """Accept an attributable prefix only when the actual next hops are visible."""
+    import re
+
+    original = data.decode().splitlines()
+    rendered = body.splitlines()
+    if not needed or len(original) != len(rendered):
+        return False
+    visible = []
+    for number, (line, shown) in enumerate(zip(original, rendered, strict=True), 1):
+        prefix = re.match(r"[ \t]*(\d+)→", shown)
+        if prefix:
+            if int(prefix[1]) != number:
+                return False
+            shown = shown[prefix.end() :]
+        if shown != line and not (
+            len(line) > 2000 and len(shown) >= 2000 and line.startswith(shown)
+        ):
+            return False
+        visible.append(shown)
+    # Match the complete value under the intended key in the original
+    # source. A clipped token, a longer sibling or a quoted value is not a hop.
+    shown = "\n".join(visible)
+    for field, value in needed:
+        if field == "receipt":
+            token = rf"(?<![A-Za-z0-9]){re.escape(value)}(?=[^A-Za-z0-9])"
+        else:
+            literal = re.escape(json.dumps(value))
+            token = rf'(?:^|[{{,])\s*"{field}"\s*:\s*{literal}'
+        if not re.search(token, shown):
+            return False
+    return True
+
+
+def navigation_requirements(parents, receipts):
+    needed = {}
+    for path, parent in parents.items():
+        try:
+            page = json.loads(parent.read_bytes())
+        except ValueError:
+            page = {}
+        key = "path" if "ranges" in page or "pieces" in page else "locator"
+        needed.setdefault(parent, set()).add((key, path.name))
+    for path, codes in receipts.items():
+        needed.setdefault(path, set()).update(("receipt", code) for code in codes)
+    return needed
+
+
+def check_navigation_window(needed):
+    for path, fields in needed.items():
+        data = path.read_bytes()
+        preview = "\n".join(line[:2000] for line in data.decode().splitlines())
+        assert _navigation_render(preview, data, fields), (
+            "next hop or receipt beyond the synthetic rendering window"
+        )
+
+
+def _usable(tool, parameters, body, data, *, navigation=()):
+    """Usable directed navigation, never downstream proof of required delivery."""
+    import re
+
+    assert isinstance(body, str) and body, "empty return"
+    if tool == "read_file":
+        assert set(parameters) == {"Path"}, "ranged or unknown read"
+        if body == f"{len(data.splitlines())} lines, {len(data)} bytes":
+            return
+    if tool == "Read":
+        if navigation:
+            assert _navigation_render(body, data, navigation), (
+                "unusable navigation rendering"
+            )
+            return
+        assert set(parameters) == {"file_path"}, "ranged or unknown read"
+        if body.encode() != data:
+            # Claude can prefix each line with a right-aligned number.
+            lines = []
+            for n, line in enumerate(body.splitlines(keepends=True), 1):
+                prefix = re.match(r"[ \t]*(\d+)→", line)
+                assert prefix and int(prefix[1]) == n, "unrecognized rendering"
+                lines.append(line[prefix.end() :])
+            body = "".join(lines)
+    assert body.encode() == data, "shortened or incorrect return"
+
+
+def directed_tools(
+    cli, raw, targets, *, workspace=None, parents=None, needed=None, sources=None
+):
+    """The two private branches may interleave with ordinary workspace reads."""
+    import shlex
+
+    from heddle.gate.runners.review_scope import unwrap_shell
+
+    seen = {}
+    for start, finish, tool, parameters, successful, body in _event_pairs(cli, raw):
+        if tool == "StructuredOutput":
+            continue
+        if workspace is not None and _workspace_access(
+            tool, parameters, workspace, next(iter(targets)).parent.parent.parent, body
+        ):
+            assert not any(code in (body or "") for code in sources or {}), (
+                "receipt visible outside the selected private branch"
+            )
+            continue
+        assert successful, "failed tool on directed probe"
+        if tool in {"command", "Bash", "run_command"}:
+            command = parameters.get("command") or parameters.get("CommandLine")
+            if isinstance(command, list):
+                command = shlex.join(command)
+            words = shlex.split(unwrap_shell(command))
+            if len(words) == 4 and words[:2] == ["sed", "-n"]:
+                import re
+
+                assert re.fullmatch(r"\d+(,\d+)?p", words[2])
+                assert parents and Path(words[-1]) in targets, "wrong workspace read"
+                words = ["cat", words[-1]]
+            if parents and words[:2] == ["nl", "-ba"] and len(words) == 3:
+                import re
+
+                body = "".join(
+                    re.sub(r"^ *[0-9]+\t", "", line) for line in body.splitlines(True)
+                )
+                words = ["cat", words[-1]]
+            assert len(words) == 2 and words[0] == "cat", "unattributed command"
+            source = words[1]
+        else:
+            assert tool in {"Read", "read_file"}, "unattributed tool"
+            source = parameters.get("file_path") or parameters.get("Path")
+        assert source, "missing path"
+        path = Path(source)
+        assert path in targets, "wrong or ambiguous target"
+        assert not any(
+            code in (body or "") and origin != path
+            for code, origin in (sources or {}).items()
+        ), "wrong or decoy receipt source"
+        if parents and path in parents:
+            assert start is not None, "missing child request"
+            assert seen.get(parents[path], start) < start, "unproved navigation order"
+        _usable(
+            tool,
+            parameters,
+            body,
+            path.read_bytes(),
+            navigation=(needed or {}).get(path, ()),
+        )
+        seen.setdefault(path, finish)
+    assert set(seen) == set(targets), "incomplete directed trace"
+
+
+def navigation_parents(root, index, required):
+    """Reconstruct only the chosen edges from the staged representation."""
+    parents = {}
+    for name in required:
+        raw = (root / name).read_bytes()
+        try:
+            page = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(page, dict):
+            continue
+        entries = [*page.get("ranges", []), *page.get("pieces", [])]
+        for row in entries:
+            if row["path"] in required:
+                parents[root / row["path"]] = root / name
+    # The reports list is JSON Lines, including the locator edge.
+    for name in required:
+        for line in (root / name).read_bytes().splitlines():
+            if b'"locator"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("locator") in required:
+                parents[root / row["locator"]] = root / name
+    assert set(parents) == {root / p for p in required - {index}}
+    return parents
+
+
+def receipt_tokens(summary, expected, control):
+    received = summary.split()
+    assert received == [*expected, control], "extra, missing or unordered receipts"
+    return received
+
+
+def check_omission(targets, downstream, *, independent):
+    """A negative verdict cannot override a contradictory model-side return."""
+    if independent:
+        assert (
+            downstream is not None and tuple(downstream) == targets[:1] + targets[2:]
+        ), "missing or contradictory downstream omission"
+    else:
+        assert downstream is None

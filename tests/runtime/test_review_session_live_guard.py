@@ -1,0 +1,939 @@
+"""D2 harness checks with synthetic data. No provider or installed journey."""
+
+from __future__ import annotations
+
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from heddle.io import process
+from heddle.io.process import MonitorConfig, Termination
+from tests import review_session_live_helpers as live
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_ac11_harness_effective_dispatch_uses_only_approved_profile(
+    tmp_path, monkeypatch, cli
+):
+    """The real monitor must never run for the wrong tuple or a second call."""
+    calls = []
+
+    def external(cmd, raw_out, cfg, **kwargs):
+        calls.append((cmd, cfg, kwargs["env"][live.LAUNCH_VAR]))
+        return SimpleNamespace(exit_code=0, termination=Termination.COMPLETED)
+
+    selected = dict(live.REVIEWERS[cli], version="v1")
+    monkeypatch.setattr(process, "run_monitored", external)
+    monkeypatch.setattr(live.shutil, "which", lambda command: "/bin/" + command)
+    monkeypatch.setattr(live, "profile", lambda cli, env: selected)
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m2")
+    monkeypatch.delenv("HEDDLE_REVIEW_INPUTS_QUOTA", raising=False)
+    report = dict(launches=0, stage="m2")
+    live.one_launch(
+        monkeypatch,
+        cli,
+        selected,
+        report,
+        time.monotonic(),
+        "token",
+        lambda *_: None,
+        lambda *_: None,
+    )
+    prompt = tmp_path / "prompt"
+    prompt.write_text("synthetic")
+    cfg = MonitorConfig(
+        hard_timeout_s=2700, inactivity_timeout_s=1200, term_grace_s=10, poll_s=1
+    )
+
+    def invoke(model, flag=True):
+        args = [
+            "env",
+            "CLAUDE_CODE_EFFORT_LEVEL=high",
+            "claude",
+            "--print",
+            "--model",
+            model,
+            "--max-turns",
+            "500",
+        ]
+        if cli == "codex":
+            args = [
+                "codex",
+                "exec",
+                "-c",
+                'model_reasoning_effort="xhigh"',
+                "-m",
+                model,
+            ]
+        if flag:
+            args.append("--ephemeral" if cli == "codex" else "--no-session-persistence")
+        return process.run_monitored(args, tmp_path / "out", cfg, stdin_source=prompt)
+
+    with pytest.raises(AssertionError, match="quota"):
+        invoke(selected["model"])
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_QUOTA", "confirmed-no-overage")
+    with pytest.raises(AssertionError):
+        invoke("claude-opus-5-5")
+    with pytest.raises(AssertionError, match="session settings"):
+        invoke(selected["model"], flag=False)
+    assert not calls
+    assert invoke(selected["model"]).exit_code == 0
+    with pytest.raises(AssertionError, match="duplicate"):
+        invoke(selected["model"])
+    ((args, actual, token),) = calls
+    assert token == "token"
+    if cli == "claude":
+        assert args[args.index("--max-turns") + 1] == "64"
+    assert 0 < actual.hard_timeout_s <= 768
+    assert actual.inactivity_timeout_s <= actual.hard_timeout_s
+    assert live.remaining(0, 60) == 840
+    with pytest.raises(AssertionError, match="headroom"):
+        live.remaining(0, 61)
+
+
+@pytest.mark.parametrize("failure", ["clipped", "no-channel", "timeout", "lost"])
+def test_ac11_harness_no_retries_or_escalation_after_stop(tmp_path, failure):
+    """A spent launch is not new quota when the test process restarts."""
+    profile = dict(live.REVIEWERS["antigravity"], version="v1")
+
+    def admit(case, stage="m3"):
+        live.claim(tmp_path, stage, "antigravity", case, profile, proof_id="bound")
+
+    def record(case, status, eligible):
+        (tmp_path / f"antigravity-{case}.json").write_text(
+            json.dumps(
+                dict(
+                    case=case,
+                    profile=profile,
+                    status=status,
+                    stage="m3",
+                    inspection_required=False,
+                    measurement=dict(
+                        case=case,
+                        observation=status,
+                        credited=status == "whole",
+                        outcome="demonstrated" if status == "whole" else "insufficient",
+                    ),
+                    eligible=eligible,
+                    proof_id="bound",
+                )
+            )
+        )
+
+    with pytest.raises(AssertionError, match="stage"):
+        admit("full", "m4")
+    admit("full")
+    with pytest.raises(FileExistsError):
+        admit("full")
+    with pytest.raises(AssertionError, match="inspect interrupted"):
+        admit("skip")
+    record("full", "whole", True)
+    with pytest.raises(AssertionError, match="changed qualification"):
+        live.claim(tmp_path, "m3", "antigravity", "skip", profile, proof_id="revised")
+    admit("skip")
+    record("skip", "omitted", True)
+    admit("300000-1")
+    record("300000-1", failure, False)
+    with pytest.raises(AssertionError, match="stop escalation"):
+        admit("300000-2")
+    assert not (tmp_path / "antigravity-300000-2.attempt").exists()
+    with pytest.raises(FileExistsError):
+        admit("300000-1")
+
+
+def test_ac11_harness_d6_and_bound_controls(tmp_path, monkeypatch):
+    """Challenge actual channel and proof readers before a slot can be spent."""
+    from tests import review_session_trial_helpers as trial
+    from tests.gate.test_review_session_codex import CONTROLS
+
+    monkeypatch.setattr(live, "ROOT", tmp_path)
+    monkeypatch.setattr(live, "EVIDENCE", tmp_path / "verification/live")
+    monkeypatch.setattr(live, "current_proof", lambda _: "verification/current.log")
+    monkeypatch.setattr(trial, "evaluate_trial", object, raising=False)
+    monkeypatch.setattr(trial, "summarize_series", object, raising=False)
+    profile = dict(live.REVIEWERS["codex"], version="version-a")
+    sources = {}
+    for name in live.control_paths("codex"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"synthetic fixture")
+        sources[name] = live.digest(b"synthetic fixture")
+    session = dict(
+        source="session",
+        status="upstream",
+        disabled_by="--ephemeral",
+        evidence="Version A transcript stores pre-render bytes",
+    )
+    proof = dict(
+        profile=profile,
+        control_sources=sources,
+        controls={str(i): True for i in range(1, 15)},
+        proof_reference="verification/current.log",
+        checks=[
+            session,
+            dict(source="events", status="upstream", evidence="before renderer"),
+            dict(source="semantics", status="absent", evidence="no other observation"),
+        ],
+    )
+    log = tmp_path / proof["proof_reference"]
+    log.parent.mkdir()
+    lines = [
+        f"tests/gate/test_review_session_codex.py::test_ac12_controls[{key}] PASSED"
+        for key in CONTROLS
+    ]
+    n = len(lines)
+    summary = (
+        f"strict proof PASS: requested={n} excluded=0 executed={n} passed={n} "
+        "failed=0 skipped/xfail=0 incomplete=0 unexpected=0"
+    )
+
+    def enter():
+        (tmp_path / "codex-channels.json").write_text(json.dumps(proof))
+        live.qualification_evidence(tmp_path, "codex", profile)
+        live.claim(tmp_path, "m5", "codex", "full", profile, proof_id="bound")
+
+    def evidence(rows):
+        log.write_text("\n".join(rows))
+        proof["proof_sha256"] = live.digest(log.read_bytes())
+
+    with pytest.raises(FileNotFoundError):
+        enter()
+    evidence([*lines, summary.replace("PASS", "FAIL")])
+    with pytest.raises(AssertionError, match="failed or incomplete"):
+        enter()
+    evidence([*lines[1:], summary])
+    with pytest.raises(AssertionError, match="missing or repeated"):
+        enter()
+    evidence([*lines, summary])
+    log.write_text("changed")
+    with pytest.raises(AssertionError, match="log changed"):
+        enter()
+    evidence([*lines, summary])
+    session.update(status="disabled", evidence="Version A suppresses these records")
+    with pytest.raises(AssertionError, match="unresolved"):
+        enter()
+    session.update(status="upstream", evidence="Version A stores pre-render bytes")
+    proof["controls"]["2"] = False
+    with pytest.raises(AssertionError):
+        enter()
+    proof["controls"]["2"] = True
+    for name in [
+        "tests/review_session_trial_helpers.py",
+        "heddle/gate/runners/codex.py",
+    ]:
+        (tmp_path / name).write_text("new version")
+        with pytest.raises(AssertionError, match="stale controls"):
+            enter()
+        (tmp_path / name).write_bytes(b"synthetic fixture")
+    assert not list(tmp_path.glob("*.attempt"))
+    enter()
+    assert (tmp_path / "codex-full.attempt").is_file()
+
+
+@pytest.mark.parametrize("cli", ["codex", "claude", "antigravity"])
+def test_ac6_harness_real_assignment_has_two_distinguishable_prior_sources(
+    tmp_path, monkeypatch, cli
+):
+    """The synthetic setup must reach round two with only doubled discovery."""
+    from heddle.contracts import operations as ops
+    from heddle.runtime.application import execute
+    from tests.tiering_review_helpers import V7_FEATURE
+
+    host, state, ids, codes = live.lookup_host(tmp_path, monkeypatch, cli, 100)
+    shown = execute(
+        ops.ShowPrompt(live.SCAFFOLD, feature=V7_FEATURE, **live.REVIEWERS[cli])
+    )
+    assert shown.ok, shown.to_envelope()
+    assert len(set(ids)) == 2
+    assert (host / "fixtures" / f"0051-{codes[0]}.txt").is_file()
+    assert (host / "fixtures" / f"0019-{codes[3]}.txt").is_file()
+    assert codes[2] in state.read_text()
+    assert shown.data["delivery"]["optional_bytes"] > 0
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex", "antigravity"])
+def test_ac11_harness_trial_fixture_reaches_real_adapter_once(
+    tmp_path, monkeypatch, cli
+):
+    """Only process doubles. A setup error must surface before any live case."""
+    from heddle.gate.results import decode_review_content
+    from heddle.gate.validation import validate_review
+    from tests.gate.test_review_report_references import providers
+    from tests.tiering_review_helpers import review_content
+
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.chdir(host)
+    ctx, args, paths, prepared, targets, codes, control = live.trial_fixture(
+        host, cli, "1000000-1"
+    )
+    assert len(targets) == 28 and sum(len(raw) for _, raw in targets) == 1000000
+    assert all(len(raw) <= 36864 and len(raw.splitlines()) <= 600 for _, raw in targets)
+    body = review_content("plan-review")
+    body["summary"] = " ".join([*codes, control])
+    calls = providers(monkeypatch, host, lambda *_: body)
+    execution = live.run_trial(ctx, args, paths, prepared)
+    assert execution.cli_exit == 0 and execution.failure_reason is None
+    content = decode_review_content(
+        execution.msg_out_path.read_bytes(), prepared.output_contract
+    )
+    validate_review(content, prepared)
+    (call,) = calls
+    assert control in call[1] and all(code not in call[1] for code in codes)
+    assert len(call[1].encode()) < 160000
+    assert live.REVIEWERS[cli]["model"] in call[2]
+
+
+def _trace(names):
+    return dict(
+        accessed=names,
+        summary_only=[],
+        events=[
+            dict(named=[name], matched_by_content=[], succeeded=True) for name in names
+        ],
+        access_violations=0,
+        stream_failure=None,
+    )
+
+
+def test_ac6_harness_retrieval_needs_index_body_and_no_decoy():
+    """A correct receipt recovered by reading every source is not selective."""
+    route = {"index", "late", "locator", "chosen"}
+    private = route | {"decoy"}
+    live.selective_reads(_trace(sorted(route)), route, private)
+    with pytest.raises(AssertionError, match="broad"):
+        live.selective_reads(_trace(sorted(private)), route, private)
+    with pytest.raises(AssertionError, match="missing"):
+        live.selective_reads(_trace(["late", "chosen"]), route, private)
+    ambiguous = _trace(sorted(route))
+    ambiguous["events"][0]["named"].append("late")
+    with pytest.raises(AssertionError, match="ambiguous"):
+        live.selective_reads(ambiguous, route, private)
+
+
+def test_ac13_harness_skip_must_be_the_omission_in_the_instruction():
+    """The right response cannot rescue a disobeyed skip or a missing trace."""
+    paths = ["a", "b", "c"]
+    codes = ["first", "second", "third"]
+    expected = ["first", "third"]
+    live.skip_observed(_trace(["a", "c"]), paths, codes, expected)
+    with pytest.raises(AssertionError, match="receipts"):
+        live.skip_observed(_trace(["a", "c"]), paths, codes, ["first", "second"])
+    with pytest.raises(AssertionError):
+        live.skip_observed(_trace(["a", "b"]), paths, codes, expected)
+    wrong = _trace(["a", "c"])
+    wrong["events"].append(dict(named=["b"], matched_by_content=[], succeeded=False))
+    with pytest.raises(AssertionError, match="not observed"):
+        live.skip_observed(wrong, paths, codes, expected)
+    with pytest.raises(AssertionError):
+        live.skip_observed(
+            dict(_trace(["a", "c"]), stream_failure="lost"), paths, codes, expected
+        )
+
+
+def _codex(command, key="call1", output=None, kind="item.completed"):
+    terminal = kind == "item.completed"
+    if output is None:
+        output = "ok" if terminal else ""
+    return json.dumps(
+        {
+            "type": kind,
+            "item": dict(
+                id=key,
+                type="command_execution",
+                command=command,
+                aggregated_output=output,
+                status="completed" if terminal else "in_progress",
+                exit_code=0 if terminal else None,
+            ),
+        }
+    ).encode()
+
+
+def test_ac13_harness_hidden_second_read_cannot_pass_a_directed_skip(tmp_path):
+    a, b, c = (tmp_path / name for name in ("a", "b", "c"))
+    for path in (a, b, c):
+        path.write_text("ok")
+    raw = _codex(f"cat {a}") + b"\n" + _codex(f"cat {c}", "call2")
+    live.directed_tools("codex", raw, [a, c])
+    with pytest.raises(AssertionError, match="wrong"):
+        live.directed_tools(
+            "codex", raw.replace(str(c).encode(), str(b).encode()), [a, c]
+        )
+    with pytest.raises(AssertionError, match="unattributed"):
+        live.directed_tools("codex", _codex(f"cat {a} {b} {c}"), [a, c])
+    with pytest.raises(AssertionError, match="duplicate"):
+        live.directed_tools("codex", _codex(f"cat {b}") + b"\n" + raw, [a, b, c])
+    with pytest.raises(AssertionError, match="conflicting"):
+        live.directed_tools(
+            "codex", _codex(f"cat {b}", kind="item.started") + b"\n" + raw, [a, c]
+        )
+    start = _codex(f"cat {a}", kind="item.started")
+    update = _codex(f"cat {a}", kind="item.updated")
+    live.directed_tools("codex", b"\n".join([start, update, raw]), [a, c])
+    for key, value in (
+        ("aggregated_output", "skipped"),
+        ("output", "skipped"),
+        ("status", "completed"),
+        ("exit_code", 0),
+    ):
+        bad = json.loads(start)
+        bad["item"][key] = value
+        with pytest.raises(AssertionError, match="nonterminal"):
+            live.directed_tools(
+                "codex", b"\n".join([json.dumps(bad).encode(), update, raw]), [a, c]
+            )
+    with pytest.raises(AssertionError, match="conflicting update"):
+        live.directed_tools(
+            "codex",
+            b"\n".join(
+                [
+                    _codex(f"cat {a}", kind="item.started"),
+                    _codex(f"cat {b}", kind="item.updated"),
+                    raw,
+                ]
+            ),
+            [a, c],
+        )
+    with pytest.raises(AssertionError, match="unpaired"):
+        live.directed_tools(
+            "codex",
+            raw + b"\n" + _codex(f"cat {b}", "call3", kind="item.started"),
+            [a, c],
+        )
+
+
+def test_ac6_harness_workspace_and_ordered_index_branches(tmp_path):
+    root = tmp_path / "reviews" / "attempt" / "private"
+    root.mkdir(parents=True)
+    (root / "index").write_text(
+        json.dumps({"ranges": [{"path": "list"}, {"path": "reports"}]})
+    )
+    (root / "list").write_text("late")
+    (root / "reports").write_text('{"locator":"locator"}\n')
+    (root / "locator").write_text('{"pieces":[{"path":"chosen"}]}')
+    (root / "chosen").write_text("receipt")
+    required = {p.name for p in root.iterdir()}
+    paths = {root / p for p in required}
+    parents = live.navigation_parents(root, "index", required)
+    test = tmp_path / "check.py"
+    test.write_text("workspace")
+    order = [
+        root / "index",
+        test,
+        root / "reports",
+        root / "list",
+        root / "locator",
+        root / "chosen",
+    ]
+
+    def exercise(records):
+        live.directed_tools(
+            "codex", b"\n".join(records), paths, workspace=tmp_path, parents=parents
+        )
+
+    def read(path, key, body):
+        return (
+            _codex(f"cat {path}", key, kind="item.started")
+            + b"\n"
+            + _codex(f"cat {path}", key, body)
+        )
+
+    records = [read(p, str(i), p.read_text()) for i, p in enumerate(order)]
+    exercise(records)
+    with pytest.raises(AssertionError, match="navigation order"):
+        exercise(records[::-1])
+    for body, error in (("", "empty"), ("not the index", "incorrect")):
+        with pytest.raises(AssertionError, match=error):
+            exercise([_codex(f"cat {order[0]}", "0", body), *records[1:]])
+    with pytest.raises(AssertionError, match="wrong"):
+        exercise([*records, _codex(f"cat {root}/decoy", "extra")])
+    child = records[3].splitlines()
+    with pytest.raises(AssertionError, match="navigation order"):
+        exercise([child[0], *records[:3], child[1], *records[4:]])
+    with pytest.raises(AssertionError, match="missing child request"):
+        exercise([*records[:3], child[1], *records[4:]])
+    for command in (
+        "rg AC-3 tests/",
+        "rg -n -g '*.py' AC-3 tests/a.py",
+        "rg -n AC-3 tests/a.py -g '*.py'",
+        "cat tests/a.py | head",
+        "head tests/a.py",
+        "find tests -name '*.py'",
+        "git status",
+        "pwd",
+        "ls",
+    ):
+        exercise([*records[:2], _codex(command, "search"), *records[2:]])
+    with pytest.raises(AssertionError):
+        exercise([_codex(f"rg --files {root}", "search"), *records])
+
+
+def test_ac13_harness_attributed_summary_must_match_unequivocally(tmp_path):
+    target = tmp_path / "piece"
+    target.write_bytes(b"line\n" * 40)
+
+    def event(*, state="DONE", out="40 lines, 200 bytes", **params):
+        return json.dumps(
+            dict(
+                event="step_update",
+                step_update=dict(
+                    step_index=1,
+                    state=state,
+                    tool_name="read_file",
+                    tool_info=dict(
+                        name="read_file",
+                        parameters=dict(Path=str(target), **params),
+                        output=out,
+                    ),
+                ),
+            )
+        ).encode()
+
+    live.directed_tools("antigravity", event(), [target])
+    for raw in (
+        event(StartLine=1, EndLine=20),
+        event(out="20 lines, 100 bytes, output truncated"),
+        event(out="39 lines, 200 bytes"),
+        event(state="ACTIVE", out="", EndLine=20) + b"\n" + event(),
+    ):
+        with pytest.raises(AssertionError):
+            live.directed_tools("antigravity", raw, [target])
+    call = json.dumps(
+        dict(
+            type="assistant",
+            message=dict(
+                content=[
+                    dict(
+                        type="tool_use",
+                        name="Read",
+                        id="read",
+                        input=dict(file_path=str(target)),
+                    )
+                ]
+            ),
+        )
+    ).encode()
+    answer = json.dumps(
+        dict(
+            type="user",
+            message=dict(
+                content=[
+                    dict(
+                        type="tool_result",
+                        tool_use_id="read",
+                        content=target.read_text(),
+                    )
+                ]
+            ),
+        )
+    ).encode()
+    live.directed_tools("claude", call + b"\n" + answer, [target])
+    with pytest.raises(AssertionError, match="duplicate"):
+        live.directed_tools("claude", b"\n".join([call, call, answer]), [target])
+
+
+def test_ac11_harness_turns_are_distinct_from_tool_calls():
+    report = {}
+    trace = {"events": [{}] * 65}
+    live.record_turns(report, trace, "codex", b"{}")
+    assert report["turns"] is None and report["observed_tool_calls"] == 65
+    live.record_turns(report, trace, "claude", b'{"type":"result","num_turns":64}')
+    assert report["turns"] == 64
+    with pytest.raises(AssertionError, match="turn budget"):
+        live.record_turns(report, trace, "claude", b'{"type":"result","num_turns":65}')
+
+
+def test_ac11_harness_exact_receipts():
+    codes = ["0" * 16, "a" * 16]
+    control = "b" * 16
+    clean = " ".join([*codes, control])
+    assert live.receipt_tokens(clean, codes, control) == [*codes, control]
+    for wrong in (
+        "oops " + clean,
+        clean[:-1],
+        clean + " " + control,
+        " ".join(codes[::-1] + [control]),
+    ):
+        with pytest.raises(AssertionError, match="unordered"):
+            live.receipt_tokens(wrong, codes, control)
+
+
+def test_ac11_harness_heartbeat_reaches_verifier(tmp_path, monkeypatch):
+    """Use one exact hermetic child node, never an installed or live selection."""
+    import os
+    import threading
+
+    from heddle.runtime.verify_exec import run_verification_command
+
+    key = "HEDDLE_SYNTHETIC_HEARTBEAT_CHILD"
+    if os.environ.get(key) == "1":
+        # A controlled provider double stays busy for two ticks, no model call.
+        class Delayed:
+            ticks = 0
+
+            def wait(self, seconds):
+                assert seconds == 45
+                self.ticks += 1
+                return threading.Event().wait(0.005) or self.ticks > 2
+
+        delayed = Delayed()
+        live._heartbeat(delayed, "codex", "full")
+        assert delayed.ticks == 3
+        return
+    monkeypatch.setenv(key, "1")
+    log = tmp_path / "progress.log"
+    command = (
+        ".venv/bin/python -m tests.proof_runner --capture=no "
+        "tests/runtime/test_review_session_live_guard.py::"
+        "test_ac11_harness_heartbeat_reaches_verifier"
+    )
+    result = run_verification_command(live.ROOT, command, log)
+    text = log.read_text()
+    assert result.completed and "strict proof PASS" in text
+    assert text.count("review session inputs codex full still running") == 2
+
+
+def _synthetic_stage(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "EVIDENCE", tmp_path / "verification/live")
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m3")
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_QUOTA", "confirmed-no-overage")
+    profile = dict(live.REVIEWERS["antigravity"], version="v1")
+    evidence = dict(controls={str(n): True for n in range(1, 15)}, checks=[])
+    monkeypatch.setattr(live, "profile", lambda *a: profile)
+    monkeypatch.setattr(live, "qualification_evidence", lambda *a: evidence)
+    monkeypatch.setattr(live, "stop_launch", lambda *a: dict(survivors=[]))
+    return live.EVIDENCE / "m3"
+
+
+@pytest.mark.parametrize("failure", ["lost", "timeout", "partial"])
+def test_ac11_harness_pending_full_followed_by_required_skip(
+    tmp_path, monkeypatch, failure
+):
+    """Read the actual receipts. Only the future series evaluator is doubled."""
+    from tests import review_session_trial_helpers as trial
+
+    cli = "antigravity"
+    directory = _synthetic_stage(tmp_path, monkeypatch)
+    calls = []
+
+    def summarize(**values):
+        calls.append(values)
+        return dict(outcome="pending", credited=False, reasons=["incomplete probe"])
+
+    monkeypatch.setattr(trial, "summarize_series", summarize, raising=False)
+    first = tmp_path / "first"
+    first.mkdir()
+    with pytest.raises(TimeoutError):
+        with live.attempt(cli, "full", first) as (report, *_):
+            report["launches"] = 1
+            raise TimeoutError("synthetic")
+    if failure == "partial":
+        (directory / "antigravity-full.json").write_text('{"measurement":')
+    elif failure == "lost":
+        (directory / "antigravity-full.json").unlink()
+    else:
+        saved = live.read_case(directory, cli, "full")
+        assert saved["measurement"]["observation"] == "timeout"
+        assert saved["diagnostic"] == "TimeoutError"
+    assert live.read_case(directory, cli, "full")["inspection_required"]
+    assert first.is_dir()
+    with pytest.raises(FileExistsError), live.attempt(cli, "full", first):
+        pytest.fail("spent slot was relaunched")
+    second = tmp_path / "second"
+    second.mkdir()
+    (second / "stream").write_text("private")
+    with (
+        pytest.raises(AssertionError, match="inspect"),
+        live.attempt(cli, "skip", second),
+    ):
+        pytest.fail("inspection skipped")
+    (directory / "antigravity-full.inspected").write_text("synthetic tree reviewed")
+    with live.attempt(cli, "skip", second) as (report, *_):
+        report.update(
+            launches=1,
+            eligible=True,
+            status="omitted",
+            measurement=dict(
+                **report["trial_profile"],
+                case="skip",
+                outcome="insufficient",
+                observation="omitted",
+                credited=False,
+            ),
+        )
+    (observed,) = calls
+    assert observed["stop"] == "full"
+    assert [r["observation"] for r in observed["records"]] == [
+        "lost" if failure == "partial" else failure,
+        "omitted",
+    ]
+    saved = live.read_case(directory, cli, "skip")
+    assert saved["status"] == "omitted" and saved["filesystem_cleanup"]
+    assert not second.exists() and saved["process_cleanup"]
+    assert not live.read_case(directory, cli, "series")["credited"]
+    with (
+        pytest.raises(AssertionError, match="stop escalation"),
+        live.attempt(cli, "300000-1", first),
+    ):
+        pytest.fail("incomplete case allowed escalation")
+
+
+def test_ac11_harness_failed_filesystem_cleanup_is_pending(tmp_path, monkeypatch):
+    directory = _synthetic_stage(tmp_path, monkeypatch)
+    temporary = tmp_path / "owned"
+    temporary.mkdir()
+
+    def refuse(path):
+        assert path == temporary
+        raise PermissionError("fixture")
+
+    with monkeypatch.context() as faults:
+        faults.setattr(live.shutil, "rmtree", refuse)
+        with pytest.raises(AssertionError, match="unclean"):
+            with live.attempt("antigravity", "full", temporary) as (report, *_):
+                report.update(launches=1, eligible=True, status="whole")
+    saved = live.read_case(directory, "antigravity", "full")
+    assert saved["process_cleanup"] and not saved["filesystem_cleanup"]
+    assert saved["inspection_required"] and saved["cleanup_error"] == "PermissionError"
+    assert not saved["eligible"] and saved["status"] == "pending"
+
+
+def test_ac11_harness_damaged_claim_never_reopens_a_slot(tmp_path, monkeypatch):
+    directory = _synthetic_stage(tmp_path, monkeypatch)
+    directory.mkdir(parents=True, mode=0o700)
+    (directory / "antigravity-full.attempt").touch()
+    (directory / "antigravity-full.inspected").write_text("no original identity")
+    record = live.read_case(directory, "antigravity", "full")
+    assert record["inspection_required"] and record["status"] == "pending"
+    with pytest.raises(FileExistsError), live.attempt("antigravity", "full", tmp_path):
+        pytest.fail("unbound original was retried")
+    for label in ("skip", "300000-1"):
+        with (
+            pytest.raises(AssertionError, match="unbound"),
+            live.attempt("antigravity", label, tmp_path),
+        ):
+            pytest.fail("unbound prefix allowed more dispatches")
+    assert not (directory / "antigravity-skip.attempt").exists()
+
+
+def test_ac13_harness_independent_skip_agrees_with_directed_reads(tmp_path):
+    targets = tuple((tmp_path / name, name.encode()) for name in ("a", "b", "c"))
+    clean = (targets[0], targets[2])
+    live.check_omission(targets, None, independent=False)
+    live.check_omission(targets, clean, independent=True)
+    for conflict in (
+        None,
+        targets,
+        targets[:1],
+        clean[::-1],
+        (*clean, (targets[1][0], b"")),
+    ):
+        with pytest.raises(AssertionError, match="contradictory"):
+            live.check_omission(targets, conflict, independent=True)
+
+
+def test_ac6_harness_interleaved_workspace_and_long_report(tmp_path):
+    root = tmp_path / "reviews" / "attempt" / "private"
+    root.mkdir(parents=True)
+    index, chosen = root / "index", root / "report"
+    index.write_text('{"path":"report"}')
+    text = '{"text":"receipt c521", "rest":"' + "x" * 3000 + '"}'
+    chosen.write_text(text)
+    (tmp_path / "tests").mkdir()
+    config = tmp_path / ".heddle.yaml"
+    config.write_text("test")
+
+    def pair(tool, key, params, body):
+        return [
+            json.dumps(
+                dict(
+                    type="assistant",
+                    message=dict(
+                        content=[dict(type="tool_use", name=tool, id=key, input=params)]
+                    ),
+                )
+            ).encode(),
+            json.dumps(
+                dict(
+                    type="user",
+                    message=dict(
+                        content=[
+                            dict(type="tool_result", tool_use_id=key, content=body)
+                        ]
+                    ),
+                )
+            ).encode(),
+        ]
+
+    first = pair("Read", "index", dict(file_path=str(index)), index.read_text())
+    others = [
+        *pair(
+            "Glob",
+            "glob",
+            dict(path=str(tmp_path / "tests"), pattern="*.py"),
+            "test.py",
+        ),
+        *pair(
+            "Grep", "grep", dict(path=str(tmp_path / "tests"), pattern="AC-3"), "check"
+        ),
+        *pair("Read", "config", dict(file_path=str(config)), "test"),
+    ]
+
+    def check(body, workspace):
+        raw = b"\n".join(
+            first
+            + workspace
+            + pair("Read", "receipt", dict(file_path=str(chosen)), body)
+        )
+        live.directed_tools(
+            "claude",
+            raw,
+            {index, chosen},
+            workspace=tmp_path,
+            parents={chosen: index},
+            needed={index: {("path", "report")}, chosen: {("receipt", "c521")}},
+        )
+
+    check("     1→" + text[:2000], others)
+    denied = pair("Bash", "denied", dict(command="git status"), "Denied")
+    result = json.loads(denied[1])
+    result["message"]["content"][0]["is_error"] = True
+    check(text, [denied[0], json.dumps(result).encode()])
+    with pytest.raises(AssertionError):
+        check("     1→" + text[:2000].replace("c521", "lost"), others)
+    with pytest.raises(AssertionError):
+        check(
+            text, pair("Grep", "extra", dict(path=str(root), pattern="decoy"), "none")
+        )
+    with pytest.raises(AssertionError):
+        check(
+            text,
+            pair("Glob", "extra", dict(path=str(tmp_path), pattern="**/*"), "none"),
+        )
+
+
+def test_ac6_harness_antigravity_done_does_not_establish_child_request(tmp_path):
+    parent, child = tmp_path / "index", tmp_path / "piece"
+    parent.write_text("piece")
+    child.write_text("entry")
+
+    def event(key, path, state):
+        tool = dict(name="read_file", parameters=dict(Path=str(path)))
+        if state == "DONE":
+            tool["output"] = "1 lines, 5 bytes"
+        return json.dumps(
+            dict(
+                event="step_update",
+                step_update=dict(step_index=key, state=state, tool_info=tool),
+            )
+        ).encode()
+
+    records = [
+        event(1, parent, "ACTIVE"),
+        event(1, parent, "DONE"),
+        event(2, child, "ACTIVE"),
+        event(2, child, "DONE"),
+    ]
+
+    def check(lines):
+        live.directed_tools(
+            "antigravity", b"\n".join(lines), {parent, child}, parents={child: parent}
+        )
+
+    check(records)
+    with pytest.raises(AssertionError, match="missing child request"):
+        check([*records[:2], records[-1]])
+    with pytest.raises(AssertionError, match="navigation order"):
+        check([records[0], records[2], records[1], records[3]])
+
+
+def test_ac6_harness_visible_next_hop_is_a_complete_field(tmp_path):
+    parent = tmp_path / "index"
+    child = tmp_path / "part-1"
+    child.write_text("receipt 31c8.")
+    for key in ("path", "locator"):
+        fields = {(key, child.name)}
+        instruction = {parent: fields, child: {("receipt", "31c8")}}
+        for sibling in ("part-10", "part-20"):
+            raw = json.dumps(
+                {
+                    key: sibling,
+                    "comment": child.name,
+                    "rest": "x" * 2600,
+                    "late": {key: child.name},
+                }
+            )
+            parent.write_text(raw)
+            with pytest.raises(AssertionError, match="next hop"):
+                live.check_navigation_window(instruction)
+            with pytest.raises(AssertionError, match="unusable navigation"):
+                live._usable(
+                    "Read",
+                    dict(file_path=str(parent)),
+                    raw[:2000],
+                    raw.encode(),
+                    navigation=fields,
+                )
+            live._usable(
+                "Read",
+                dict(file_path=str(parent)),
+                raw,
+                raw.encode(),
+                navigation=fields,
+            )
+        parent.write_text(json.dumps({key: child.name, "rest": "x" * 2600}))
+        live.check_navigation_window(instruction)
+    child.write_text("receipt 31c80." + " " * 2500 + "receipt 31c8.")
+    with pytest.raises(AssertionError, match="next hop"):
+        live.check_navigation_window(instruction)
+
+
+def test_ac6_harness_fixture_names_cannot_supply_receipts(tmp_path):
+    from tests.live.test_compact_review_inputs_e2e import access_trace
+
+    root = tmp_path / "reviews" / "attempt" / "private"
+    root.mkdir(parents=True)
+    (tmp_path / "fixtures").mkdir()
+    index, leaf = root / "index", root / "leaf"
+    index.write_text('{"path":"leaf"}')
+    leaf.write_text('"fixtures/7951-aaaa11.txt"')
+    selected = {index, leaf}
+    codes = {"aaaa11": leaf, "bbdd88": None}
+    normal = []
+    for p in (index, leaf):
+        normal.extend(
+            [
+                _codex(f"cat {p}", p.name, kind="item.started"),
+                _codex(f"cat {p}", p.name, p.read_text()),
+            ]
+        )
+
+    def check(extra):
+        raw = b"\n".join([*extra, *normal])
+        files = {p: p.name for p in selected}
+        trace = access_trace("codex", raw, root, files, tmp_path, {"leaf": ["aaaa11"]})
+        live.selective_reads(trace, set(files.values()), set(files.values()))
+        live.directed_tools(
+            "codex",
+            raw,
+            selected,
+            workspace=tmp_path,
+            parents={leaf: index},
+            sources=codes,
+        )
+        return trace["accessed"]
+
+    assert check([_codex("git status", "other", "clean")]) == ["leaf"]
+    for cmd, out in [
+        (
+            "rg --files -g '0019-*' -g '7951-*' fixtures",
+            "fixtures/0019-bbdd88.txt\nfixtures/7951-aaaa11.txt",
+        ),
+        ("find fixtures -name '*.txt'", "no output"),
+        ("git status", "fixtures/7951-aaaa11.txt"),
+        ("git status", "fixtures/0019-bbdd88.txt"),
+    ]:
+        with pytest.raises(AssertionError):
+            check([_codex(cmd, "other", out)])
