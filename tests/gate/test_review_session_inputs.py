@@ -455,6 +455,7 @@ def _native_plan(tmp_path, monkeypatch, proposal):
     from heddle.gate import entry
     from heddle.kernel.model import resolve_snapshot
     from heddle.kernel.project_config import load_project_config
+    from heddle.runtime.intake import research_identity
     from tests.concurrent_review_helpers import edit_state, same_gate_host
     from tests.tiering_review_helpers import V7_FEATURE
 
@@ -486,8 +487,16 @@ def _native_plan(tmp_path, monkeypatch, proposal):
     # Intake may bind a research document outside the feature workspace.
     folder = host / "docs/proposals"
     folder.mkdir(parents=True, exist_ok=True)
-    for name in ("receipts.md", "receipts(v2).md", "two words.md", "shortcut.md"):
+    for name in (
+        "receipts.md",
+        "receipts(v2).md",
+        "two words.md",
+        "shortcut.md",
+        "test\u00a0grant.md",
+        "family\u200dgrant.md",
+    ):
         (folder / name).write_text("## Scope\n\nGrant for a synthetic local journey.\n")
+        assert research_identity(host, f"docs/proposals/{name}")
     config = load_project_config(host)
     snapshot = resolve_snapshot(config, V7_FEATURE)
     ctx = entry.build_gate_context(snapshot, config, GATES[PLAN], cli="codex")
@@ -502,6 +511,34 @@ def _native_plan(tmp_path, monkeypatch, proposal):
     assert run.preflight.fatal_reason is None
     workspace = path.parent.relative_to(host).as_posix()
     return run, workspace
+
+
+def _deleted_test(root, tests_root, deleted):
+    """The test was added after the feature baseline and then deleted again."""
+    from heddle.kernel.state import SourceBaseline
+    from tests.content_identity_helpers import git, git_host
+
+    ctx = _host(git_host(root), SCAFFOLD)
+    ctx.source_baseline = SourceBaseline(
+        "git-commit", git(root, "rev-parse", "HEAD").decode().strip()
+    )
+    if tests_root != "tests":
+        (root / ".heddle.yaml").write_text(f"layout:\n  tests: {tests_root}\n")
+        dest = root / tests_root
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        (root / "tests").rename(dest)
+        ctx.spec_content = ctx.spec_content.replace("tests/", f"{tests_root}/")
+        ctx.spec_path.write_text(ctx.spec_content)
+        ctx.verification_commands = {
+            name: cmd.replace("tests/", f"{tests_root}/")
+            for name, cmd in COMMANDS.items()
+        }
+    path = root / tests_root / deleted
+    path.write_text("def test_refund():\n    assert 8 - 1 == 7\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "Include the earlier test")
+    path.unlink()
+    return ctx
 
 
 def _prepared_diff(ctx, diff):
@@ -616,7 +653,9 @@ class TestPreparation:
             "and the [style guide](../../docs/style.md).\n\n"
             "[Research grant](../../docs/proposals/receipts(v2).md#scope), "
             "[research grant](<../../docs/proposals/two words.md#scope>) "
-            "and [research permission]."
+            "and [research permission].\n\n"
+            "See [research](../../docs/proposals/test%C2%A0grant.md#scope) "
+            "and [research](../../docs/proposals/family%E2%80%8Dgrant.md#scope)."
         )
         run, workspace = _native_plan(tmp_path, monkeypatch, proposal)
         assert _duty_sources(run, "grants", "workspace") == {
@@ -626,6 +665,8 @@ class TestPreparation:
             "docs/proposals/receipts(v2).md#scope",
             "docs/proposals/two words.md#scope",
             "docs/proposals/shortcut.md#scope",
+            "docs/proposals/test\u00a0grant.md#scope",
+            "docs/proposals/family\u200dgrant.md#scope",
         }
 
     def test_ac1_proposal_examples_are_not_grants(self, tmp_path, monkeypatch):
@@ -636,39 +677,43 @@ class TestPreparation:
             "[style guide](../../docs/D90/guide.md)\n\n"
             "A literal example: `[research](dummy.md)`.\n\n"
             "[research](https://example.invalid/research.md) and "
-            "[research](../../../outside.md).\n"
+            "[research](../../../outside.md).\n\n"
+            "See <https://example.invalid/D91/guide> or "
+            "https://example.invalid/D92/notes, "
+            "<D93@example.invalid> and person.D94@example.invalid."
         )
         run, _ = _native_plan(tmp_path, monkeypatch, examples)
         assert not _duty_sources(run, "grants", "workspace")
 
     def test_ac1_mnemonic_git_prefix_keeps_unrepresented_test(self, tmp_path):
         from heddle.gate.diff import resolve_diff
-        from heddle.kernel.state import SourceBaseline
-        from tests.content_identity_helpers import git, git_host
+        from tests.content_identity_helpers import git
 
-        root = git_host(tmp_path / "host")
-        ctx = _host(root, SCAFFOLD)
-        ctx.source_baseline = SourceBaseline(
-            "git-commit", git(root, "rev-parse", "HEAD").decode().strip()
+        # Each pair is the actual deleted name and the left token selected
+        # by the unchanged Git consumer. A token can alias a retained test.
+        cases = (
+            ("default", "tests", "test_refund.py", "tests/test_refund.py"),
+            ("mnemonicPrefix", "tests", "test_refund.py", "c/tests/test_refund.py"),
+            ("noPrefix", "a/tests", "test_refund.py", "tests/test_refund.py"),
+            ("spaces", "tests", "test_value.py copy.py", "tests/test_value.py"),
         )
-        path = root / "tests/test_refund.py"
-        path.write_text("def test_refund():\n    assert 8 - 1 == 7\n")
-        git(root, "add", "-A")
-        git(root, "commit", "-qm", "Include the earlier test")
-        path.unlink()
-        for setting, name in (
-            ("false", "tests/test_refund.py"),
-            ("true", "c/tests/test_refund.py"),
-        ):
-            git(root, "config", "diff.mnemonicPrefix", setting)
+        lost = []
+        for mode, tests_root, deleted, name in cases:
+            root = tmp_path / mode
+            ctx = _deleted_test(root, tests_root, deleted)
+            for flag in ("mnemonicPrefix", "noPrefix"):
+                git(root, "config", f"diff.{flag}", str(mode == flag).lower())
             diff = resolve_diff(None, root, temp_dir=tmp_path)
             assert diff.changed_files == (name,)
             run = _prepared_diff(ctx, diff)
             assert run.preflight.fatal_reason is None
-            assert _block(run.transport.stdin, TESTS) == "tests/test_value.py"
-            assert _duty_sources(run, "changed_files", "required") == {"HEAD"}
+            assert _block(run.transport.stdin, TESTS) == f"{tests_root}/test_value.py"
+            if _duty_sources(run, "changed_files", "required") != {"HEAD"}:
+                lost.append(mode)
+                continue
             assert manifest(run.transport.stdin)["diff"]["changed_files"] == [name]
             assert not _layout(run).files
+        assert not lost, f"Ambiguous changed paths treated as optional: {lost}"
 
     def test_ac1_flat_legacy_rerun_uses_captured_authority(self, tmp_path):
         role = "spec-review"
@@ -697,6 +742,15 @@ class TestPreparation:
         assert _duty_sources(run, "grants", "workspace") == {
             "plans/receipts/state.yaml#D7"
         }
+
+        # Ordinary possessives and compact lists are prose citations too.
+        ctx.plan_content = ctx.plan_content.replace(
+            "D7 permits fixtures.",
+            "D7's local approval and D12/D13 apply. D14,D15 cover collection.",
+        )
+        ctx.plan_path.write_text(ctx.plan_content)
+        refs = _duty_sources(_prepare(ctx), "grants", "workspace")
+        assert refs == {f"plans/receipts/state.yaml#D{i}" for i in (7, 12, 13, 14, 15)}
 
     def test_ac1_frozen_tests_root_controls_classification(self, tmp_path, monkeypatch):
         from heddle.gate import preparation

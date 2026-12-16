@@ -106,6 +106,7 @@ from heddle.kernel.source_manifest import (
     SourceDefinition,
     SourceEvidence,
     build_source_evidence,
+    normalize_paths,
     safe_relative_parts,
 )
 from heddle.kernel.test_bindings import (
@@ -933,7 +934,7 @@ def _movable_lists(
                 for path in lists[name]
                 if path.startswith((f"{root}/", '"'))
             )
-        movable["changed_files"] = movable["changed_files"] and _default_source_prefix(
+        movable["changed_files"] = movable["changed_files"] and _default_headers(
             captured.diff_text
         )
         movable["overlap"] = (
@@ -945,7 +946,9 @@ def _movable_lists(
             # The embedded authoritative diff must account for every path.
             headers = diff_paths(captured.diff_text)
             untracked = lists["untracked_files"]
-            movable["changed_files"] = set(lists["changed_files"]) <= set(headers)
+            movable["changed_files"] = set(lists["changed_files"]) <= set(
+                headers
+            ) and _default_headers(captured.diff_text)
             movable["untracked_files"] = not any(
                 path.startswith('"') for path in untracked
             ) and set(compute_overlap(untracked, owned).files) <= set(headers)
@@ -965,18 +968,30 @@ def _one_line(path: str) -> bool:
     return path.splitlines() == [path]
 
 
-def _default_source_prefix(diff_text: str) -> bool:
-    """Whether every Git header that yields a changed name gives its source side
-    Git's default ``a/`` prefix, the only prefix the changed-name parser removes.
+def _default_headers(diff_text: str) -> bool:
+    """Whether every Git header that yields a changed name affirmatively shows
+    one path, unrenamed, under Git's default ``a/`` and ``b/`` prefixes.
 
-    Under a mnemonic, custom or absent prefix, or in a quoted header, a name's
-    scope cannot be told from the name, so its list keeps its existing route.
+    The changed-name parser keeps a header's first whitespace-separated name
+    without its ``a/``. Only ``diff --git a/<path> b/<path>`` with no other
+    token makes that the path. Under a mnemonic, custom or absent prefix, in a
+    quoted header, or for a rename, a copy or a name holding whitespace, the
+    kept name can alias another path, so its list keeps its existing route. A
+    line that yields no name, such as a supplied list's generated text, has no
+    representation to contradict.
     """
-    return all(
-        parts[2].startswith("a/")
-        for line in diff_text.splitlines()
-        if line.startswith("diff --git ") and len(parts := line.split()) >= 4
-    )
+    for line in diff_text.splitlines():
+        if line.startswith(("rename from ", "copy from ")):
+            return False
+        if line.startswith("diff --git ") and len(parts := line.split()) >= 4:
+            source = parts[2]
+            if (
+                len(parts) != 4
+                or not source.startswith("a/")
+                or parts[3] != "b/" + source[2:]
+            ):
+                return False
+    return True
 
 
 def _review_duties(
@@ -1070,8 +1085,19 @@ def _duty_sources(
 # The proposal ends at the next authored heading of its level or higher, as
 # the plan's section extraction reads it.
 _PROPOSAL_END = re.compile(r"#{1,3} ")
-_DECISION_ID = re.compile(r"(?<![\w-])D[0-9]+(?![\w-])")
+# A decision citation is a whole word of prose: one ID or a slash- or
+# comma-delimited list of IDs, optionally possessive, between any opening and
+# closing punctuation. Every part of the word must belong to that grammar, so
+# no ID is read from inside a URL, an email address or a path.
+_DECISION = re.compile(r"D[0-9]+")
+_DECISION_CITATION = re.compile(
+    r"[(\[\"'“‘]*(D[0-9]+(?:[/,]D[0-9]+)*)(?:['’]s)?[)\]\"'”’.,;:!?]*"
+)
 _RESEARCH = re.compile(r"\bresearch\b", re.IGNORECASE)
+# Inline markup that does not separate the words around it.
+_WORD_MARKUP = frozenset(
+    ("em_open", "em_close", "strong_open", "strong_close", "link_open", "link_close")
+)
 
 
 def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...]:
@@ -1120,44 +1146,62 @@ def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...
 def _inline_grants(
     children: Sequence[Token], plan: str, state: str, brief: str
 ) -> Iterator[str]:
-    """The grant sources one inline run of the proposal cites, in order."""
+    """The grant sources one inline run of the proposal cites.
+
+    Decision IDs are read from the run's prose: its text, including emphasis
+    and explicit link labels, and each code span that is itself a citation. An
+    autolink's text is its destination, so it is not prose.
+    """
+    prose: list[str] = []
     href: str | None = None
     label: list[str] = []
+    autolink = False
     for child in children:
         if child.type == "link_open":
-            href, label = str(child.attrGet("href") or ""), []
-        elif child.type == "link_close" and href is not None:
-            local = _local_reference(href, plan)
-            if local is not None and (
-                _RESEARCH.search(" ".join(label)) or local[0] == brief
-            ):
-                yield f"{local[0]}#{local[1]}" if local[1] else local[0]
-            href = None
-        elif child.type in ("text", "code_inline"):
+            autolink = child.markup == "autolink"
+            if not autolink:
+                href, label = str(child.attrGet("href") or ""), []
+        elif child.type == "link_close":
+            autolink = False
+            if href is not None:
+                local = _local_reference(href, plan)
+                if local is not None and (
+                    _RESEARCH.search(" ".join(label)) or local[0] == brief
+                ):
+                    yield f"{local[0]}#{local[1]}" if local[1] else local[0]
+                href = None
+        if child.type in ("text", "code_inline") and not autolink:
             if href is not None:
                 label.append(child.content)
-            if not state:
-                continue
             if child.type == "text":
-                yield from (
-                    f"{state}#{match.group()}"
-                    for match in _DECISION_ID.finditer(child.content)
-                )
-            elif _DECISION_ID.fullmatch(child.content):
-                yield f"{state}#{child.content}"
+                prose.append(child.content)
+                continue
+            if _DECISION_CITATION.fullmatch(child.content):
+                prose.append(f" {child.content} ")
+                continue
+        # Any other inline element separates the words around it.
+        if child.type not in _WORD_MARKUP:
+            prose.append(" ")
+    if state:
+        for word in "".join(prose).split():
+            if citation := _DECISION_CITATION.fullmatch(word):
+                for decision in _DECISION.findall(citation[1]):
+                    yield f"{state}#{decision}"
 
 
 def _local_reference(href: str, plan: str) -> tuple[str, str] | None:
     """The checkout-relative path and fragment a local link names, or None.
 
-    The parser percent-encodes a destination, so it is split first and then
-    decoded, and only then normalized and held inside the checkout.
+    The parser percent-encodes a destination, so it is split first, decoded
+    strictly as UTF-8, resolved from the plan's directory and then held to the
+    native repository path contract, which keeps it inside the checkout.
     """
     try:
         parts = urlsplit(href)
+        path = unquote(parts.path, errors="strict")
+        fragment = unquote(parts.fragment, errors="strict")
     except ValueError:
         return None
-    path, fragment = unquote(parts.path), unquote(parts.fragment)
     if (
         not plan
         or parts.scheme
@@ -1165,11 +1209,14 @@ def _local_reference(href: str, plan: str) -> tuple[str, str] | None:
         or parts.query
         or not path
         or path.startswith("/")
-        or not (path + fragment).isprintable()
+        or (fragment and not _one_line(fragment))
     ):
         return None
-    local = posixpath.normpath(posixpath.join(posixpath.dirname(plan), path))
-    if local == ".." or local.startswith("../"):
+    try:
+        (local,) = normalize_paths(
+            (posixpath.normpath(posixpath.join(posixpath.dirname(plan), path)),)
+        )
+    except KernelError:
         return None
     return local, fragment
 
