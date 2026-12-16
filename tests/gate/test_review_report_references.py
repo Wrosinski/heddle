@@ -1138,7 +1138,10 @@ def test_ac7_compound_failure_preserves_both_causes(tmp_path, monkeypatch):
     assert any("report-1-1.txt" in item.path for item in outcome.artifacts)
 
 
-def test_ac8_response_write_failure_preserves_damaged_attempt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stat_failure", [False, True])
+def test_ac8_response_write_failure_preserves_damaged_attempt(
+    tmp_path, monkeypatch, stat_failure
+):
     ctx = one_report(tmp_path)
     prepared = prepare(ctx, "claude")
     receipt = "Original receipt from completed review"
@@ -1160,6 +1163,16 @@ def test_ac8_response_write_failure_preserves_damaged_attempt(tmp_path, monkeypa
             raise OSError("selected response write failed")
         return write(path, data)
 
+    stat = Path.stat
+    missed = []
+
+    def metadata(path, *args, **kwargs):
+        if stat_failure and observed and not missed and path.name == "raw.out":
+            missed.append(path)
+            raise OSError("transient response metadata failure")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", metadata)
     monkeypatch.setattr(Path, "write_bytes", fail_selection)
     outcome = run(ctx, prepared)
     assert len(calls) == len(observed) == 1 and isinstance(outcome, GateEngineFailure)
@@ -1175,3 +1188,5 @@ def test_ac8_response_write_failure_preserves_damaged_attempt(tmp_path, monkeypa
     ]
     assert b"selected response write failed" in log
     assert b"report-1-1.txt" in log
+    if stat_failure:
+        assert missed and b"transient response metadata failure" in log

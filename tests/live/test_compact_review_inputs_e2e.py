@@ -59,7 +59,12 @@ from tests.tiering_review_helpers import (
 pytestmark = [pytest.mark.live, pytest.mark.e2e]
 REVIEWERS = {"claude": FABLE, "codex": ASTRA_XHIGH, "antigravity": NEON}
 BIN = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
-STAGES = ("implement-exit", "implement-exit-recheck", "post-review")
+STAGES = (
+    "implement-exit",
+    "implement-exit-recheck",
+    "post-review",
+    "post-review-final",
+)
 
 
 def prepare_lookup(tmp_path, monkeypatch, cli):

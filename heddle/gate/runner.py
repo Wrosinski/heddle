@@ -48,7 +48,7 @@ from heddle.gate.runners.antigravity import (
     execute_antigravity,
 )
 from heddle.gate.runners.claude import execute_claude
-from heddle.gate.runners.codex import execute_codex
+from heddle.gate.runners.codex import execute_codex, verify_codex_navigation
 from heddle.gate.summary import build_summary, write_summary
 from heddle.gate.types import (
     AgyVersion,
@@ -102,6 +102,8 @@ def _launch_input(
         verify_optional_reports(paths, prepared, staged=False)
         launch = replace(prepared, transport=transport, antigravity_route=route)
         yield launch
+        if launch.invocation.exec_config.cli == "codex":
+            verify_codex_navigation(paths, launch)
         verify_optional_reports(paths, launch)
     except BaseException as original:
         # A stuck private directory must not replace the dispatch failure.
@@ -201,10 +203,19 @@ class GateRunner:
                     execution = self._execute(paths, launch.transport.stdin, launch)
             except OptionalReportError as error:
                 details = "\n".join((str(error), *getattr(error, "__notes__", ())))
-                if execution is not None and execution.failure_reason is not None:
+                failure = execution.failure_reason if execution is not None else None
+                category = FailureReason.EXECUTION_FAILURE
+                remedy = "Retry from verified inputs."
+                if failure == FailureReason.OUT_OF_SCOPE_ACCESS:
+                    category = FailureReason.OUT_OF_SCOPE_ACCESS
+                    remedy = (
+                        "Investigate the access recorded in the gate log and correct "
+                        "the review instructions before retrying from verified inputs."
+                    )
+                elif failure is not None:
                     # Preserve the adapter's finding alongside the integrity
                     # failure without triggering an automatic provider retry.
-                    details = f"{execution.failure_reason.value}. {details}"
+                    details = f"{failure.value}. {details}"
                 return self._failure_exit(
                     ctx=resolved_ctx,
                     paths=paths,
@@ -212,10 +223,9 @@ class GateRunner:
                     overlap=overlap,
                     preflight_result=preflight_result,
                     reason=(
-                        f"{FailureReason.EXECUTION_FAILURE.value}: optional report "
+                        f"{category.value}: optional report "
                         f"integrity failure for {paths.temp_dir.name}: "
-                        f"{redact_text(details)}. "
-                        "Retry from verified inputs."
+                        f"{redact_text(details)}. {remedy}"
                     ),
                     execution=execution,
                     rotate_output=False,
@@ -664,8 +674,10 @@ class GateRunner:
         received a response before writing the selected message failed.
         Keep its stream as the lane's cleanup redacted or withheld it."""
         append_log(paths.log, f"ExecutionFailure: {message}")
-        if not (stream_kept and _holds_bytes(paths.raw_out)):
-            paths.raw_out.write_text(message.rstrip() + "\n")
+        if not stream_kept or _stream_missing_or_empty(paths):
+            with paths.raw_out.open("a", encoding="utf-8") as stream:
+                if stream.tell() == 0:
+                    stream.write(message.rstrip() + "\n")
         return ExecutionResult(
             monitor=MonitorResult(
                 exit_code=127,
@@ -752,10 +764,13 @@ def _workflow_control_paths(ctx: GateContext) -> list[str]:
     return paths
 
 
-def _holds_bytes(path: Path) -> bool:
+def _stream_missing_or_empty(paths: GatePaths) -> bool:
     try:
-        return path.stat().st_size > 0
-    except OSError:
+        return paths.raw_out.stat().st_size == 0
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        append_log(paths.log, f"Could not inspect stream, leaving it intact: {error}")
         return False
 
 

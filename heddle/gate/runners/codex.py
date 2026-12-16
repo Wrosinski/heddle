@@ -65,6 +65,18 @@ def _validate_input_index(paths: GatePaths, prepared: PreparedGateRun) -> None:
     )
 
 
+def verify_codex_navigation(paths: GatePaths, prepared: PreparedGateRun) -> None:
+    if len(prepared.transport.stdin) <= CODEX_INLINE_LIMIT:
+        return
+    with (
+        optional_report_operation()
+        if prepared.optional_root_offset is not None
+        else nullcontext()
+    ):
+        _validate_prompt_capture(paths, prepared)
+        _validate_input_index(paths, prepared)
+
+
 def _launch_instructions(paths: GatePaths, captured: bytes, index: bytes) -> str:
     """Derive both pointers from the planned paths, independent of staged bytes."""
     return (
@@ -203,19 +215,8 @@ def execute_codex(
     )
     stdin_source = _codex_stdin(paths, prepared)
 
-    def verify_navigation() -> None:
-        if stdin_source == paths.prompt:
-            return
-        with (
-            optional_report_operation()
-            if prepared.optional_root_offset is not None
-            else nullcontext()
-        ):
-            _validate_prompt_capture(paths, prepared)
-            _validate_input_index(paths, prepared)
-
     def verify_before_spawn() -> None:
-        verify_navigation()
+        verify_codex_navigation(paths, prepared)
         verify_optional_reports(paths, prepared)
 
     monitor = run_monitored(
@@ -226,7 +227,10 @@ def execute_codex(
         env=gate_agent_env(),
         before_spawn=verify_before_spawn,
     )
-    verify_navigation()
+    # With private reports the runner checks navigation after this adapter
+    # returns, so a changed pointer cannot preempt the review-scope audit.
+    if prepared.optional_root_offset is None:
+        verify_codex_navigation(paths, prepared)
     try:
         parsed = read_native_stream(paths.raw_out)
         if paths.last_message.exists():

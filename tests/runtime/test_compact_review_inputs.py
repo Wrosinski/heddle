@@ -1475,7 +1475,8 @@ def test_ac2_recheck_coverage_when_plan_changes_after_round_open(tmp_path, monke
     assert only["run_id"] == run and only["coverage"]["ac_mapping"] == [mapping]
 
 
-def test_ac7_cleanup_preserves_returned_access_violation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault", ["cleanup", "pointer"])
+def test_ac7_cleanup_preserves_returned_access_violation(tmp_path, monkeypatch, fault):
     from heddle.gate import runner
     from tests.gate.test_review_report_references import read_event
     from tests.operational_model_helpers import read
@@ -1490,7 +1491,27 @@ def test_ac7_cleanup_preserves_returned_access_violation(tmp_path, monkeypatch):
         raise PermissionError("private collection cleanup denied")
 
     calls = providers(monkeypatch, host, lambda *_: body, event=prior)
-    monkeypatch.setattr(runner, "discard_optional_reports", blocked)
+    if fault == "cleanup":
+        monkeypatch.setattr(runner, "discard_optional_reports", blocked)
+    else:
+        from heddle.gate.runners import codex
+
+        template = host / ".heddle/overrides/plan-review.prompt.md"
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text("Read the transfer examples.\n" * 40000)
+        monitor = codex.run_monitored
+
+        def damaged(command, raw_out, cfg, *, stdin_source, before_spawn, **kwargs):
+            before_spawn()
+            result = monitor(command, raw_out, cfg, stdin_source=stdin_source, **kwargs)
+            assert str(forbidden) in raw_out.read_text()
+            raw = stdin_source.read_bytes()
+            name = Path(json.loads(raw.splitlines()[1])["input_file"]).name.encode()
+            assert raw.count(name) == 1
+            stdin_source.write_bytes(raw.replace(name, b"absent.md"))
+            return result
+
+        monkeypatch.setattr(codex, "run_monitored", damaged)
     result = run_slot(ROLE, PRIMARY)
     assert not result.ok and int(result.exit_code) == 3 and len(calls) == 1
     attempt = read(state)["review_assignments"]["attempts"][-1]
@@ -1505,7 +1526,46 @@ def test_ac7_cleanup_preserves_returned_access_violation(tmp_path, monkeypatch):
         log.read_text(),
     ):
         assert "out-of-scope-access" in info
-        assert "private collection cleanup denied" in info
+        if fault == "cleanup":
+            assert "private collection cleanup denied" in info
+        else:
+            assert "launch" in info.lower() and "pointer" in info.lower()
+    if fault == "pointer":
+        assert "ReviewScope:" in log.read_text()
+        assert attempt["outcome"]["reason"].startswith("out-of-scope-access")
+        assert "investigate" in attempt["outcome"]["detail"].lower()
+
+
+def test_ac8_preview_excludes_private_paths_in_accepted_references(
+    tmp_path, monkeypatch
+):
+    from tests.structured_review_helpers import evidence, finding
+
+    _, _, _, body = rerun(tmp_path, monkeypatch)
+
+    def respond(cli, text):
+        refs = index(text)
+        name = str(Path(refs["root"]) / refs["entries"][0]["locator"])
+        response = review_content(
+            ROLE, findings=[finding(name, classification="implement")]
+        )
+        response["prior_dispositions"] = body["prior_dispositions"]
+        response["regressions"] = [dict(finding_id=name, evidence=evidence())]
+        return response
+
+    calls = provider_transport(monkeypatch, respond)
+    recorded = run_slot(ROLE, PRIMARY)
+    assert recorded.ok and recorded.data["accepted"]
+    root = index(calls[0][1])["root"]
+    shown = execute(
+        ops.ShowPrompt(ROLE, feature=V7_FEATURE, **SLOT_REVIEWERS[ROLE][PRIMARY])
+    )
+    assert shown.ok and shown.data["delivery"]["optional_bytes"] > 0
+    assert root not in json.dumps(shown.to_envelope())
+    closure = shown.data["review_closure"]
+    assignment = next(row for row in closure["assignments"] if row["role"] == ROLE)
+    assert closure["open_ref_count"] >= assignment["open_ref_count"] > 0
+    assert not assignment["closed"]
 
 
 @pytest.mark.parametrize("command", ["show-prompt", "run-gate", "run-gates"])
@@ -1749,9 +1809,10 @@ def test_ac7_non_regular_source_refuses_without_waiting_for_a_writer(
         signal.signal(signal.SIGALRM, previous)
 
 
+@pytest.mark.parametrize("readable", [True, False])
 @pytest.mark.parametrize("retained", [False, True])
 def test_ac8_recover_verified_response_before_changing_reviewers(
-    tmp_path, monkeypatch, retained
+    tmp_path, monkeypatch, retained, readable
 ):
     from heddle.runtime import gate_run
     from tests.operational_model_helpers import read
@@ -1782,17 +1843,45 @@ def test_ac8_recover_verified_response_before_changing_reviewers(
     assert len(calls) == 1
     before = state.read_bytes()
     proposal = wire_policy(revision=2, overrides={role: entry(role, primary=OPUS)})
-    for dry_run in (True, False):
-        refusal = execute(
-            ops.FeaturePolicy(
-                slug=V7_FEATURE,
-                payload=proposal,
-                expect_revision=read(state)["revision"],
-                dry_run=dry_run,
-            )
-        )
-        assert not refusal.ok and state.read_bytes() == before
-        assert "retry" in json.dumps(refusal.to_envelope()).lower()
+    folder = (state.parent / gate_runs(state)[0]["artifact"]).parent
+    scandir = os.scandir
+
+    def inaccessible(path):
+        if isinstance(path, (Path, str)) and Path(path) == folder:
+            raise PermissionError("directory enumeration denied")
+        return scandir(path)
+
+    mode = folder.stat().st_mode & 0o777
+    try:
+        with monkeypatch.context() as faults:
+            if not readable:
+                folder.chmod(0o300)
+                # Privileged test users can still enumerate mode 0300.
+                if os.access(folder, os.R_OK):
+                    faults.setattr(os, "scandir", inaccessible)
+                with pytest.raises(PermissionError):
+                    list(os.scandir(folder))
+            for dry_run in (True, False):
+                refusal = execute(
+                    ops.FeaturePolicy(
+                        slug=V7_FEATURE,
+                        payload=proposal,
+                        expect_revision=read(state)["revision"],
+                        dry_run=dry_run,
+                    )
+                )
+                assert not refusal.ok and state.read_bytes() == before
+                detail = json.dumps(refusal.to_envelope()).lower()
+                assert "retry" in detail
+                if not readable:
+                    assert "access" in detail or "permission" in detail
+            if not readable:
+                refused = run_slot(role, PRIMARY)
+                assert (
+                    not refused.ok and len(calls) == 1 and state.read_bytes() == before
+                )
+    finally:
+        folder.chmod(mode)
 
     recovered = run_slot(role, PRIMARY)
     assert (

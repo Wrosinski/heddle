@@ -73,6 +73,31 @@ def artifact_identity(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _recovery_entries(workspace: Path, *, attempt: Path | None = None) -> list[Path]:
+    """Only a missing initial reviews directory means there is no work to recover."""
+    directory = workspace / "reviews" if attempt is None else attempt
+    try:
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            if attempt is None:
+                return []
+            raise
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError("expected a directory with no symlink")
+        # Path.glob suppresses scan errors. Finish enumeration before using
+        # any candidate so a partial listing cannot authorize another launch.
+        with os.scandir(directory) as entries:
+            return sorted(directory / entry.name for entry in entries)
+    except OSError as error:
+        relative = directory.relative_to(workspace).as_posix()
+        raise KernelError(
+            code="workspace-invalid",
+            message=f"cannot scan {relative} for unrecorded reviews: {error}",
+            hint=f"restore read and traversal access to directory {relative} and retry",
+        ) from error
+
+
 def unrecorded_review_captures(
     workspace: Path,
     *,
@@ -90,7 +115,9 @@ def unrecorded_review_captures(
     from heddle.gate.retained import MAX_CAPTURE_BYTES, decode_capture
 
     outcomes = []
-    for path in sorted((workspace / "reviews").glob("*.capture.json")):
+    for path in _recovery_entries(workspace):
+        if not path.name.endswith(".capture.json"):
+            continue
         relative = path.relative_to(workspace).as_posix()
         if relative in recorded_paths:
             continue
@@ -173,11 +200,14 @@ def _review_attempt_markers(
     # Other roles are running under independent locks and may clear their
     # markers concurrently. Only inspect the role this caller locked.
     basename = gate_output_basename(gate, None if scope == "feature" else scope, cli)
-    for marker in sorted(
-        (workspace / "reviews").glob(f"{basename}.tmp.*/{REPORTS_PENDING}")
-    ):
+    for directory in _recovery_entries(workspace):
+        if not directory.name.startswith(f"{basename}.tmp."):
+            continue
+        marker = directory / REPORTS_PENDING
         relative = marker.relative_to(workspace).as_posix()
         if relative in recorded_paths:
+            continue
+        if marker not in _recovery_entries(workspace, attempt=directory):
             continue
         _, text = read_contained_utf8_artifact(workspace, relative_path=relative)
         try:
@@ -325,7 +355,9 @@ def unrecorded_review_results(
     from heddle.gate.validation import validate_review_content
 
     outcomes = []
-    for path in sorted((workspace / "reviews").glob("*.review.json")):
+    for path in _recovery_entries(workspace):
+        if not path.name.endswith(".review.json"):
+            continue
         relative = path.relative_to(workspace).as_posix()
         if relative in recorded_paths:
             continue

@@ -13,6 +13,7 @@ read surface — the runtime write-seam allowlist gains no entry.
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from typing import Any, cast
 
 from heddle.contracts import operations as ops
 from heddle.contracts.result import ExitCode, HeddleError, HeddleResult
+from heddle.contracts.review_assignments import AssignmentSource
 from heddle.gate import entry
 from heddle.gate.cli import resolve_gate_execution
 from heddle.gate.preparation import delivery_route, input_contract_for
@@ -126,8 +128,15 @@ def _delivery_projection(prepared: PreparedGateRun) -> dict[str, str | int]:
     }
 
 
-def _preview_policy(policy: dict[str, Any]) -> dict[str, Any]:
-    """Keep pending identities while leaving response diagnostics to recovery."""
+# Canonical finding IDs are free text. Display only the gate IDs documented in
+# prompt-authoring-standards.md, their short forms and the kernel coverage duty.
+_DISPLAY_ID = re.compile(r"@coverage|(?:MR|PR|BR|CX|SP|PL|RA|TS)-[CIM]?[0-9]+")
+
+
+def _preview_policy(
+    policy: dict[str, Any], sources: tuple[AssignmentSource, ...]
+) -> dict[str, Any]:
+    """Keep status visible without quoting private reviewer input."""
     # Validation warnings may quote arbitrary response text and private paths.
     fields = (
         "run_id",
@@ -139,6 +148,13 @@ def _preview_policy(policy: dict[str, Any]) -> dict[str, Any]:
         "review_basis_hash",
         "at",
     )
+    # A finding can recur in inspection duties, explanations and actions even
+    # when absent from open_refs. Reaffirmation spans multiple assignments.
+    restricted = {
+        source.assignment_id
+        for source in sources
+        if any(not _DISPLAY_ID.fullmatch(f.finding_id) for f in source.findings)
+    }
     closure = policy["review_closure"]
     assignments = []
     for row in closure["assignments"]:
@@ -146,8 +162,50 @@ def _preview_policy(policy: dict[str, Any]) -> dict[str, Any]:
             {key: response[key] for key in fields}
             for response in row["retained_responses"]
         ]
+        if (
+            row["assignment_id"] in restricted
+            or (restricted and "reaffirm" in row)
+            # Decision choices can also contain arbitrary provider text.
+            or any(
+                explanation["remedy"]["kind"] == "decision"
+                for explanation in row["evidence_explanations"]
+            )
+        ):
+            row = _assignment_status(row)
         assignments.append({**row, "retained_responses": pending})
-    return {**policy, "review_closure": {**closure, "assignments": assignments}}
+    refs = closure["open_refs"]
+    summary = (
+        {"open_refs": refs}
+        if all(_DISPLAY_ID.fullmatch(finding_id) for _, finding_id in refs)
+        else {"open_ref_count": len(refs)}
+    )
+    return {**policy, "review_closure": {**summary, "assignments": assignments}}
+
+
+def _assignment_status(row: dict[str, Any]) -> dict[str, Any]:
+    fields = (
+        "assignment_id",
+        "role",
+        "scope",
+        "policy_revision",
+        "closed",
+        "rounds_used",
+        "rounds_remaining",
+        "calls_completed",
+        "missing_slots",
+        "next_step",
+        "stop_reason",
+        "decision_id",
+        "decision_ids",
+        "evidence_state",
+        "evidence_basis",
+        "authorized_round",
+        "acceptance",
+    )
+    return {
+        **{key: row[key] for key in fields if key in row},
+        "open_ref_count": len(row["open_refs"]),
+    }
 
 
 def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
@@ -279,7 +337,8 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                 )
                 if snapshot.state.feature_policy is not None:
                     policy_data = _preview_policy(
-                        projection(config, snapshot, source_observations=captures)
+                        projection(config, snapshot, source_observations=captures),
+                        snapshot.state.review_assignments.sources,
                     )
             prepared_data = {
                 "delivery": _delivery_projection(prepared),

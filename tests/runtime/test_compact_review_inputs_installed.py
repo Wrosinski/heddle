@@ -46,6 +46,7 @@ def stage_directory():
         "implement-exit",
         "implement-exit-recheck",
         "post-review",
+        "post-review-final",
     }
     assert root.is_dir() and root.is_absolute() and not root.stat().st_mode & 0o077
     dest = root / "installed"

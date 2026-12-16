@@ -301,7 +301,10 @@ and UTF-8 byte counts for the required capture (`required_bytes`), separate
 system prompt (`system_bytes`) and optional reports (`optional_bytes`).
 The preview creates no private files. For a response awaiting
 interpretation, the preview shows its identity and digests. Consult the
-retained response for the original validation warnings.
+retained response for the original validation warnings. A reviewer can
+return arbitrary text in a finding ID. When a reference cannot be safely
+displayed, the preview reports `open_ref_count` in place of `open_refs`.
+Use `heddle status` for the detailed references.
 Only the required capture counts toward Antigravity's ceiling. Its ledger,
 index and required source material all count, even on the chunked route.
 Compacting repeat history cannot fix a first-round diff that exceeds the
