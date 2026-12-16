@@ -376,11 +376,13 @@ class PreparedDiff:
 class RenderedText:
     """Runtime text with the UTF-8 bytes it spends on fixed protocol rules and on
     required captured material. Every other byte is assignment and navigation:
-    headings, block markers, labels, pointers and separators."""
+    headings, block markers, labels, pointers and separators. ``duties`` names,
+    in order, each required duty whose material the text actually carries."""
 
     text: str
     fixed: int = 0
     required: int = 0
+    duties: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

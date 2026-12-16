@@ -132,7 +132,7 @@ SOURCES = {
         ("milestone_diff", "changed_files", "untracked_files", "overlap"),
         "receipt.diff",
     ),
-    "grants": "docs/grants.md#D7",
+    "grants": "plans/receipts/state.yaml#D7",
     "tests": "tests/",
     "relevant_tests": TESTS,
     "verification": "assignment-1",
@@ -261,11 +261,11 @@ def _host(root, role, *, purpose="discovery", reports=None, log=LOG, extra=""):
         prior_completed_runs=len(reports),
         prior_decisions=[
             dict(
-                id="D7",
-                title="Receipt grant",
+                id="D8",
+                title="Receipt format",
                 status="resolved",
                 resolution="Use the local journal",
-                resolution_source="docs/grants.md#D7",
+                resolution_source="user",
                 origin_run_id=RUN,
                 origin_finding_id="PL-R2",
             )
@@ -419,7 +419,339 @@ class _Reads:
         return self.files[name]
 
 
+def _legacy_context(ctx):
+    return replace(
+        ctx,
+        review_assignment=None,
+        assignment_round=None,
+        document_review_round=0,
+        document_review_context="",
+        reviewer_slot=None,
+        required_prior_references=None,
+    )
+
+
+def _assert_required_delta(first, last):
+    a, b = _sizes(first), _sizes(last)
+    delta = len(last.transport.stdin.encode()) - len(first.transport.stdin.encode())
+    assert delta > 0
+    assert b["navigation"] == a["navigation"]
+    assert b["required_inline"] - a["required_inline"] == delta
+
+
+def _duty_sources(run, name, kind):
+    return {
+        r["source"]
+        for r in _records(_layout(run))
+        if (r["name"], r["kind"]) == (name, kind)
+    }
+
+
+def _has_resolution_actor(text):
+    return "resolution source: user" in text or '"resolution_source":"user"' in text
+
+
 class TestPreparation:
+    @pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+    def test_ac3_unicode_lines_in_canonical_report(self, separator):
+        prior = _report(PLAN, note=("x" + separator) * 601)
+        raw = prior.content.encode()
+        assert serialize_review_result(prior.result) == raw
+        files = dict(optional_report_files(7, raw))
+        _check_files(files)
+        entry = dict(
+            locator=optional_report_locator(7),
+            bytes=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+        assert report_body(files, entry) == raw
+
+    @pytest.mark.parametrize("purpose", ["discovery", "verification"])
+    def test_ac2_assignment_bytes_belong_to_navigation(self, tmp_path, purpose):
+        ctx = _host(tmp_path, PLAN, purpose=purpose)
+        first = _prepare(ctx)
+        extra = " more context"
+        current = ctx.assignment_round
+        ctx.assignment_round = replace(current, reason=current.reason + extra)
+        ctx.review_assignment = replace(
+            ctx.review_assignment, rounds=(ctx.assignment_round,)
+        )
+        ctx.document_review_context = ctx.document_review_context.replace(
+            current.reason, current.reason + extra
+        )
+        last = _prepare(ctx)
+        assert current.reason + extra in last.transport.stdin
+        a, b = _sizes(first), _sizes(last)
+        assert b["navigation"] - a["navigation"] == len(extra.encode())
+        assert a["required_inline"] == b["required_inline"]
+
+    @pytest.mark.parametrize("cli", CLIS)
+    @pytest.mark.parametrize("purpose", ["discovery", "legacy"])
+    @pytest.mark.parametrize("status", ["pending", "resolved"])
+    def test_ac2_required_decision_rows_include_separators(
+        self, tmp_path, cli, purpose, status
+    ):
+        ctx = _host(tmp_path, PLAN, purpose=purpose)
+        if purpose == "legacy":
+            ctx = _legacy_context(ctx)
+        example = ctx.prior_decisions[0]
+        if status == "pending":
+            example = {
+                k: v for k, v in example.items() if not k.startswith("resolution")
+            }
+
+        def capture(n):
+            ctx.prior_decisions = [
+                dict(example, id=f"D{i:03}", status=status) for i in range(n)
+            ]
+            return _prepare(ctx, cli)
+
+        first, last = capture(1), capture(51)
+        assert "D050" in last.transport.stdin
+        _assert_required_delta(first, last)
+
+    @pytest.mark.parametrize("cli", CLIS)
+    @pytest.mark.parametrize("route", ["retained", "legacy", "full"])
+    def test_ac2_required_reports_include_framing(self, tmp_path, cli, route):
+        role = SCAFFOLD if route == "full" else PLAN
+        reports = tuple(_report(role, i, unknown=route == "full") for i in range(1, 5))
+
+        def capture(n):
+            if route == "retained":
+                ctx = _host(tmp_path, role)
+                ctx.prior_review_artifacts = reports[:n]
+                ctx.prior_completed_runs = n
+            else:
+                ctx = _host(tmp_path, role, purpose="verification", reports=reports[:n])
+                if route == "legacy":
+                    ctx = _legacy_context(ctx)
+            return _prepare(ctx, cli)
+
+        first, last = capture(1), capture(4)
+        assert all(p.content in last.transport.stdin for p in reports)
+        if route == "full":
+            # At m1 optional report entries still appear in the manifest.
+            # Isolate the mandatory complete-report block from that growth.
+            def manifest_bytes(run):
+                return len(
+                    _block(run.transport.stdin, "GATE RUNTIME MANIFEST").encode()
+                )
+
+            assert _sizes(last)["navigation"] - _sizes(first)["navigation"] == (
+                manifest_bytes(last) - manifest_bytes(first)
+            )
+        else:
+            _assert_required_delta(first, last)
+
+    def test_ac1_proposal_names_native_grant_sources(self, tmp_path, monkeypatch):
+        from heddle.gate import entry
+        from heddle.kernel.model import resolve_snapshot
+        from heddle.kernel.project_config import load_project_config
+        from tests.concurrent_review_helpers import edit_state, same_gate_host
+        from tests.tiering_review_helpers import V7_FEATURE
+
+        host, path = same_gate_host(tmp_path, monkeypatch, role=PLAN)
+        grant = {
+            "id": "D7",
+            "kind": "question",
+            "class": 5,
+            "source": "user",
+            "title": "Permit the synthetic journey?",
+            "status": "resolved",
+            "resolution": {"kind": "disposition"},
+            "resolution_source": "user",
+            "rationale": "Local fixtures only",
+            "routes_to": ["plan.m1"],
+            "created_at": "2026-06-03T10:20Z",
+            "resolved_at": "2026-06-03T14:02Z",
+        }
+        edit_state(path, lambda state: state["decisions"].append(grant))
+        plan = path.with_name("plan.md")
+        plan.write_text(
+            plan.read_text()
+            + (
+                "\n### Integrated Witness Proposal\n\n"
+                "Decision **D7** grants local execution. The research grant is in "
+                "[the research checkpoint](brief.md#local-grant).\n\n"
+                "See the [research grant](../../docs/proposals/receipts.md#scope) "
+                "and the [style guide](../../docs/style.md).\n\n"
+                "### Verification Commands\n\nUnrelated D88.\n"
+            )
+        )
+        path.with_name("brief.md").write_text("## Local grant\n\nApproved local e2e.\n")
+        # Intake may bind a research document outside the feature workspace.
+        research = host / "docs/proposals/receipts.md"
+        research.parent.mkdir(parents=True, exist_ok=True)
+        research.write_text("## Scope\n\nGrant for a synthetic local journey.\n")
+        config = load_project_config(host)
+        snapshot = resolve_snapshot(config, V7_FEATURE)
+        ctx = entry.build_gate_context(snapshot, config, GATES[PLAN], cli="codex")
+        assert not ctx.prior_decisions and not ctx.prior_review_artifacts
+        run = entry.prepare_gate_run(
+            ctx,
+            gate_type=GATES[PLAN],
+            invocation=resolve_gate_execution(
+                GATES[PLAN], GateInvocationOverrides(cli="codex")
+            ),
+        )
+        assert run.preflight.fatal_reason is None
+        workspace = path.parent.relative_to(host).as_posix()
+        assert _duty_sources(run, "grants", "workspace") == {
+            f"{workspace}/state.yaml#D7",
+            f"{workspace}/brief.md#local-grant",
+            "docs/proposals/receipts.md#scope",
+        }
+
+    def test_ac1_prior_resolution_actor_is_not_a_grant(self, tmp_path):
+        ctx = _host(tmp_path, PLAN)
+        ctx.prior_decisions[0]["resolution_source"] = "policy"
+        run = _prepare(ctx)
+        assert "resolution source: policy" in run.transport.stdin
+        assert _duty_sources(run, "grants", "workspace") == {
+            "plans/receipts/state.yaml#D7"
+        }
+
+    def test_ac1_frozen_tests_root_controls_classification(self, tmp_path, monkeypatch):
+        from heddle.gate import preparation
+
+        config = tmp_path / ".heddle.yaml"
+        config.write_text("layout:\n  tests: tests\n")
+        ctx = _host(tmp_path, SCAFFOLD)
+        original = preparation._prepare_variant
+
+        def change_layout(*args, **kwargs):
+            config.write_text("layout:\n  tests: qa\n")
+            return original(*args, **kwargs)
+
+        # Schedule a real host edit between source capture and rendering.
+        monkeypatch.setattr(preparation, "_prepare_variant", change_layout)
+        missing = "tests/test_refund.py"
+        run = _prepare(ctx, changed=(missing,))
+        assert "qa" in config.read_text()
+        assert _block(run.transport.stdin, TESTS) == "tests/test_value.py"
+        assert _duty_sources(run, "changed_files", "required") == {"receipt.diff"}
+        assert manifest(run.transport.stdin)["diff"]["changed_files"] == [missing]
+
+    @pytest.mark.parametrize("quoted", [False, True], ids=["newline", "quoted-header"])
+    def test_ac1_ambiguous_test_paths_stay_required(self, tmp_path, quoted):
+        from heddle.gate.diff import extract_changed_files_text
+        from heddle.kernel.state import SourceBaseline
+        from tests.content_identity_helpers import git, git_host
+
+        root = git_host(tmp_path / "host")
+        ctx = _host(root, SCAFFOLD)
+        ctx.source_baseline = SourceBaseline(
+            "git-commit", git(root, "rev-parse", "HEAD").decode().strip()
+        )
+        if quoted:
+            patch = (
+                r'diff --git "a/tests/test_\303\251.py" "b/tests/test_\303\251.py"'
+                + "\n"
+            )
+            (name,) = extract_changed_files_text(patch)
+            assert name.startswith('"a/tests/')
+            run = _prepare(ctx, changed=(name,), patch=patch)
+            collection = "changed_files"
+        else:
+            ordinary = ("tests/test_a.py", "tests/test_b.py")
+            name = "\n".join(ordinary)
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("def test_receipt():\n    assert 1 + 1 == 2\n")
+            run = _prepare(ctx, untracked=(name,))
+            other = git_host(tmp_path / "other")
+            comparison = _host(other, SCAFFOLD)
+            for path in ordinary:
+                (other / path).write_bytes(target.read_bytes())
+            control = _prepare(comparison, untracked=ordinary)
+            assert _block(run.transport.stdin, TESTS) == _block(
+                control.transport.stdin, TESTS
+            )
+            assert _duty_sources(control, "untracked_files", "optional")
+            collection = "untracked_files"
+        assert _duty_sources(run, collection, "required") == {"receipt.diff"}
+        assert manifest(run.transport.stdin)["diff"][collection] == [name]
+
+    @pytest.mark.parametrize("order", [(0,), (1,), (1, 0), (0, 1)])
+    def test_ac1_overlap_must_be_recoverable_in_order(self, tmp_path, order):
+        paths = ["tests/test_other.py", "tests/test_value.py"]
+        ctx = _host(tmp_path, SCAFFOLD)
+        (tmp_path / paths[0]).write_text("def test_local():\n    assert 2 - 1 == 1\n")
+        ctx.owned_paths = paths
+        ctx.verification_commands = {
+            "test_command": COMMANDS["test_command"] + " " + paths[0]
+        }
+        changed = [paths[i] for i in order]
+        run = _prepare(ctx, changed=tuple(changed))
+        assert _block(run.transport.stdin, TESTS).splitlines() == paths
+        kind = "optional" if changed == paths else "required"
+        assert _duty_sources(run, "overlap", kind) == {"receipt.diff"}
+        if kind == "required":
+            assert manifest(run.transport.stdin)["overlap"]["files"] == changed
+
+    @pytest.mark.parametrize(
+        "role,absent",
+        [
+            (PLAN, {"decisions", "decision_log"}),
+            (SCAFFOLD, {"command_facts"}),
+            (MILESTONE, {"plan_header", "milestone_diff"}),
+        ],
+    )
+    def test_ac1_absent_material_has_no_required_duty(self, tmp_path, role, absent):
+        ctx = _host(tmp_path, role, log="")
+        ctx.prior_decisions.clear()
+        ctx.verification_commands = {}
+        ctx.plan_content = ctx.plan_content.removeprefix(HEADER).lstrip()
+        ctx.plan_path.write_text(ctx.plan_content)
+        run = _prepare(ctx, patch="")
+        for label in (
+            GROUND,
+            "VERIFICATION COMMAND FACTS",
+            "IMPLEMENTATION PLAN YAML HEADER",
+            "AUTHORITATIVE DIFF",
+        ):
+            assert f"===== BEGIN {label} =====" not in run.transport.stdin
+        assert (
+            not {r["name"] for r in _records(_layout(run)) if r["kind"] == "required"}
+            & absent
+        )
+
+    @pytest.mark.parametrize("native", [False, True], ids=["legacy", "full-fallback"])
+    def test_ac1_rerun_lists_required_report_and_targets(self, tmp_path, native):
+        role = SCAFFOLD if native else PLAN
+        prior = _report(role, unknown=native)
+        ctx = _host(tmp_path, role, purpose="verification", reports=(prior,))
+        if not native:
+            ctx = replace(_legacy_context(ctx), required_prior_references=TARGETS)
+        run = _prepare(ctx)
+        assert prior.content in run.transport.stdin and FINDING in run.transport.stdin
+        assert _duty_sources(run, "verification", "required")
+        assert _duty_sources(run, "reports", "required")
+        assert bool(_duty_sources(run, "reports", "optional")) == native
+
+    def test_ac1_provided_diff_label_preserves_backslash(self, tmp_path):
+        from heddle.gate.diff import resolve_diff
+
+        ctx = _host(tmp_path, MILESTONE)
+        # A backslash is literal on POSIX and a separator on Windows.
+        path = tmp_path / r"notes\review.diff"
+        path.parent.mkdir(exist_ok=True)
+        label = path.relative_to(tmp_path).as_posix()
+        path.write_text(_patch("src/example.py"))
+        diff = resolve_diff(diff_path=path, repo_root=tmp_path)
+        assert diff.changed_files == ("src/example.py",)
+        run = prepare_gate_run(
+            ctx,
+            gate_type=ctx.gate_type,
+            invocation=resolve_gate_execution(
+                ctx.gate_type, GateInvocationOverrides(cli="codex")
+            ),
+            prompt=resolve_gate_prompt(ctx, ctx.gate_type, cli="codex"),
+            diff=diff,
+        )
+        assert manifest(run.transport.stdin)["diff"]["source_detail"] == label
+        assert _duty_sources(run, "milestone_diff", "required") == {label}
+
     def test_ac1_survivor_core_system_version_and_basis(self, pair):
         for run in pair:
             cli = run.invocation.exec_config.cli
@@ -750,8 +1082,8 @@ class TestDelivery:
     def test_ac1_ac4_named_blocks_and_role_duties(self, pair):
         for run in pair:
             text = run.transport.stdin
-            assert LOG in text and "docs/grants.md#D7" in text
-            assert "Use the local journal" in text and "D7" in text
+            assert LOG in text and _has_resolution_actor(text)
+            assert "Use the local journal" in text and "D8" in text
             if run.round_number == 2:
                 assert delivered_targets(text) == list(TARGETS)
                 assert "confidential café" not in text
@@ -777,20 +1109,12 @@ class TestDelivery:
         if not decisions:
             ctx.prior_decisions = []
         if purpose == "legacy":
-            ctx = replace(
-                ctx,
-                review_assignment=None,
-                assignment_round=None,
-                document_review_round=0,
-                document_review_context="",
-                reviewer_slot=None,
-                required_prior_references=None,
-            )
+            ctx = _legacy_context(ctx)
         text = _prepare(ctx).transport.stdin
         _decision_block(text, expected)
         assert (LOG in text) == bool(log)
         assert ("Use the local journal" in text) == decisions
-        assert ("docs/grants.md#D7" in text) == decisions
+        assert _has_resolution_actor(text) == decisions
         if purpose == "verification":
             assert delivered_targets(text) == list(TARGETS)
         assert "private_inputs" in manifest(text)

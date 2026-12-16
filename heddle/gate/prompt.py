@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -567,6 +568,7 @@ class RerunLedger:
     entries: tuple[dict[str, Any], ...] = ()
     fixed: int = 0
     required: int = 0
+    duties: tuple[str, ...] = ()
 
 
 def _fixed(text: str) -> RenderedText:
@@ -574,9 +576,15 @@ def _fixed(text: str) -> RenderedText:
     return RenderedText(text, fixed=len(text.encode("utf-8")))
 
 
-def _required(text: str) -> RenderedText:
-    """Captured material the reviewer receives on this existing route."""
-    return RenderedText(text, required=len(text.encode("utf-8")))
+def _required(text: str, duty: str | None = None) -> RenderedText:
+    """Captured material the reviewer receives on this existing route.
+
+    A collection is one call, so its per-item framing and the line breaks
+    between items are required too. ``duty`` names the obligation it carries.
+    """
+    return RenderedText(
+        text, required=len(text.encode("utf-8")), duties=(duty,) if duty else ()
+    )
 
 
 def _labelled(rule: str, label: str, end: str = "") -> RenderedText:
@@ -594,10 +602,60 @@ def _join(parts: Iterable[RenderedText | str], separator: str = "\n") -> Rendere
         separator.join(part.text for part in rendered),
         fixed=sum(part.fixed for part in rendered),
         required=sum(part.required for part in rendered),
+        duties=tuple(dict.fromkeys(duty for part in rendered for duty in part.duties)),
     )
 
 
+# Native history members that carry obligations, each with the duty it names
+# when nonempty. Every other member is the assignment envelope (identifiers,
+# purpose, reason, scope and slots), which is navigation on every round.
+_HISTORY_MEMBERS: Mapping[str, str | None] = {
+    "before_open": None,
+    "current_open_references": None,
+    "decisions": "decisions",
+    "lead_dispositions": None,
+    "reports": None,
+    "required_prior_references": "verification",
+}
+
+
+def _history_json(
+    value: Mapping[str, Any],
+    dumps: Callable[[Any], str],
+    separators: tuple[str, str],
+) -> RenderedText:
+    """A JSON object as ``dumps`` with sorted keys and these separators writes
+    it, each mandatory history member tagged as required."""
+    item, key = separators
+    members = []
+    for name in sorted(value):
+        text = dumps(value[name])
+        body = (
+            _required(text, _HISTORY_MEMBERS[name] if value[name] else None)
+            if name in _HISTORY_MEMBERS
+            else text
+        )
+        members.append(_join((dumps(name) + key, body), separator=""))
+    return _join(("{", _join(members, separator=item), "}"), separator="")
+
+
+def _assignment_context(text: str) -> RenderedText | str:
+    """The native assignment context exactly as delivered, its history tagged.
+
+    Text that does not reproduce exactly stays navigation as a whole.
+    """
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(value, dict):
+        return text
+    tagged = _history_json(value, partial(json.dumps, sort_keys=True), (", ", ": "))
+    return tagged if tagged.text == text else text
+
+
 RELEVANT_TEST_FILES = "RELEVANT TEST FILES"
+WITNESS_PROPOSAL = "### Integrated Witness Proposal"
 _MANIFEST_BEGIN = "===== BEGIN GATE RUNTIME MANIFEST =====\n"
 # Lists carried inline by the manifest are required captured material.
 _MANIFEST_LISTS = (
@@ -875,7 +933,7 @@ def build_rerun_ledger(ctx: GateContext) -> RerunLedger:
         if ref in duties and row["evidence_kind"] == "review"
     )
     reports = []
-    complete: list[RenderedText] = []
+    complete: list[str] = []
     entries = []
     for number, artifact in enumerate(ctx.prior_review_artifacts, start=1):
         report, moved = _compact_report(
@@ -885,21 +943,18 @@ def build_rerun_ledger(ctx: GateContext) -> RerunLedger:
         entries.append(_report_entry(artifact, number, moved))
         if report.get("full_report_required"):
             complete.append(
-                _join(
-                    (
-                        "Required complete report for run "
-                        f"{json.dumps(artifact.run_id)}:",
-                        _required(artifact.content),
-                    )
-                )
+                "Required complete report for run "
+                f"{json.dumps(artifact.run_id)}:\n{artifact.content}"
             )
     history["reports"] = reports
 
     section = _join(
         (
             "===== BEGIN COMPACT REVIEW HISTORY =====",
-            _required(canonical_json(history).decode()),
-            *complete,
+            _history_json(
+                history, lambda value: canonical_json(value).decode(), (",", ":")
+            ),
+            *([_required("\n".join(complete), "reports")] if complete else []),
             "===== END COMPACT REVIEW HISTORY =====",
         )
     )
@@ -935,16 +990,26 @@ def build_rerun_ledger(ctx: GateContext) -> RerunLedger:
         tuple(entries),
         fixed=rendered.fixed,
         required=rendered.required,
+        duties=rendered.duties,
     )
 
 
 def _legacy_ledger(ctx: GateContext) -> RerunLedger:
     """Preserve first-round and non-assignment delivery, including replay."""
     if ctx.document_review_round == 1:
+        artifacts = "\n".join(
+            f'<prior-review-artifact run_id="{a.run_id}">'
+            f"{a.content}</prior-review-artifact>"
+            for a in ctx.prior_review_artifacts
+        )
         rendered = _join(
             (
-                "Native document-review assignment context:\n"
-                + ctx.document_review_context,
+                _join(
+                    (
+                        "Native document-review assignment context:",
+                        _assignment_context(ctx.document_review_context),
+                    )
+                ),
                 _fixed(
                     "This is independent discovery round 1 under the new policy. "
                     "Retained legacy reports are historical obligations, not proof "
@@ -954,33 +1019,20 @@ def _legacy_ledger(ctx: GateContext) -> RerunLedger:
                     "prior_dispositions and regressions are empty. Do not inspect "
                     "the other initial slot."
                 ),
-                *(
-                    _join(
-                        (
-                            f'<prior-review-artifact run_id="{a.run_id}">',
-                            _required(a.content),
-                            "</prior-review-artifact>",
-                        ),
-                        separator="",
-                    )
-                    for a in ctx.prior_review_artifacts
-                ),
+                *([_required(artifacts, "reports")] if artifacts else []),
                 _decision_ground(ctx),
             )
         )
-        return RerunLedger(
-            rendered.text, fixed=rendered.fixed, required=rendered.required
-        )
+        return _ledger(rendered)
     if ctx.prior_completed_runs < 1:
-        ground = _decision_ground(ctx)
-        return RerunLedger(ground.text, fixed=ground.fixed, required=ground.required)
-    heading = "Disposition Rerun Ledger (operator-generated; authoritative)"
+        return _ledger(_decision_ground(ctx))
+    heading: list[RenderedText | str] = [
+        "Disposition Rerun Ledger (operator-generated; authoritative)"
+    ]
     if ctx.document_review_context:
-        heading = (
-            "Native document-review assignment context:\n"
-            + ctx.document_review_context
-            + "\n"
-            + heading
+        heading[:0] = (
+            "Native document-review assignment context:",
+            _assignment_context(ctx.document_review_context),
         )
     lines: list[RenderedText | str] = [
         "===== BEGIN DISPOSITION RERUN LEDGER =====",
@@ -1020,7 +1072,10 @@ def _legacy_ledger(ctx: GateContext) -> RerunLedger:
                         "concerns already resolved by the lead. Preserve "
                         "originating run IDs and finding IDs: "
                     ),
-                    _required(json.dumps(ctx.required_prior_references)),
+                    _required(
+                        json.dumps(ctx.required_prior_references),
+                        "verification" if ctx.required_prior_references else None,
+                    ),
                 ),
                 separator="",
             )
@@ -1029,25 +1084,32 @@ def _legacy_ledger(ctx: GateContext) -> RerunLedger:
     lines.append("")
     if ctx.prior_review_artifacts:
         lines.append("Prior review artifacts (captured before execution):")
-        for artifact in ctx.prior_review_artifacts:
-            lines.extend(
-                (
+        lines.append(
+            _required(
+                "\n".join(
                     f'<prior-review-artifact path="review-event/{artifact.run_id}" '
-                    f'run_id="{artifact.run_id}">',
-                    _required(artifact.content),
-                    "</prior-review-artifact>",
-                )
+                    f'run_id="{artifact.run_id}">\n'
+                    f"{artifact.content}\n</prior-review-artifact>"
+                    for artifact in ctx.prior_review_artifacts
+                ),
+                "reports",
             )
+        )
     else:
         lines.append("Prior review artifacts: none in the captured input.")
     lines.extend(_decision_sections(ctx))
     lines.append("===== END DISPOSITION RERUN LEDGER =====")
     section = _join(lines)
+    return _ledger(_join((*heading, section)), len(section.text.encode()))
+
+
+def _ledger(rendered: RenderedText, ledger_bytes: int = 0) -> RerunLedger:
     return RerunLedger(
-        heading + "\n" + section.text,
-        len(section.text.encode()),
-        fixed=section.fixed,
-        required=section.required,
+        rendered.text,
+        ledger_bytes,
+        fixed=rendered.fixed,
+        required=rendered.required,
+        duties=rendered.duties,
     )
 
 
@@ -1102,7 +1164,7 @@ def _spec_decision_log_section(ctx: GateContext) -> list[RenderedText | str]:
         "Ratified decisions from the Feature Spec (settled ground — "
         "do not re-raise; verbatim from the spec):",
         "",
-        _required(section),
+        _required(section, "decision_log"),
     ]
 
 
@@ -1121,24 +1183,31 @@ def _decision_sections(ctx: GateContext) -> list[RenderedText | str]:
     if adjudicated:
         lines.append("")
         lines.append("Adjudicated decisions (settled — do not re-litigate):")
-        lines.extend(
+        lines.append(
             _required(
-                f"- {decision['id']}: {decision['title']} — RESOLVED: "
-                f"{decision.get('resolution', '')}"
-                + (
-                    f" [resolution source: {decision['resolution_source']}]"
-                    if "resolution_source" in decision
-                    else ""
-                )
+                "\n".join(
+                    f"- {decision['id']}: {decision['title']} — RESOLVED: "
+                    f"{decision.get('resolution', '')}"
+                    + (
+                        f" [resolution source: {decision['resolution_source']}]"
+                        if "resolution_source" in decision
+                        else ""
+                    )
+                    for decision in adjudicated
+                ),
+                "decisions",
             )
-            for decision in adjudicated
         )
     if pending:
         lines.append("")
         lines.append("Pending decisions (do not duplicate):")
-        lines.extend(
-            _required(f"- {decision['id']}: {decision['title']}")
-            for decision in pending
+        lines.append(
+            _required(
+                "\n".join(
+                    f"- {decision['id']}: {decision['title']}" for decision in pending
+                ),
+                "decisions",
+            )
         )
     lines.extend(_spec_decision_log_section(ctx))
     return lines
@@ -1281,7 +1350,7 @@ def _milestone_context(
             [
                 "",
                 f"===== BEGIN IMPLEMENTATION PLAN YAML HEADER: {plan} =====",
-                _required(yaml_header),
+                _required(yaml_header, "plan_header"),
                 "===== END IMPLEMENTATION PLAN YAML HEADER =====",
             ]
         )
@@ -1292,7 +1361,7 @@ def _milestone_context(
                 "",
                 "Resolved input: Current Milestone section",
                 f"===== BEGIN CURRENT MILESTONE SECTION: {plan} =====",
-                _required(ctx.milestone_section),
+                _required(ctx.milestone_section, "milestone_section"),
                 "===== END CURRENT MILESTONE SECTION =====",
             ]
         )
@@ -1316,7 +1385,7 @@ def _milestone_context(
                         "===== BEGIN FEATURE SPEC ACCEPTANCE CRITERIA: "
                         f"{_checkout_label(ctx, ctx.spec_path)} ====="
                     ),
-                    _required(acceptance),
+                    _required(acceptance, "criteria"),
                     "===== END FEATURE SPEC ACCEPTANCE CRITERIA =====",
                 ]
             )
@@ -1327,7 +1396,7 @@ def _milestone_context(
                 "",
                 "Resolved input: Authoritative diff",
                 "===== BEGIN AUTHORITATIVE DIFF =====",
-                _required(diff_text),
+                _required(diff_text, "milestone_diff"),
                 "===== END AUTHORITATIVE DIFF =====",
             ]
         )
@@ -1340,8 +1409,11 @@ def build_test_scaffolding_context(
     diff: DiffResult,
     *,
     relevant_paths: tuple[str, ...] | None = None,
+    tests_root: str | None = None,
 ) -> RenderedText:
-    tests_root = resolve_tests_root(ctx.repo_root)
+    """The scaffolding context. ``tests_root`` is the root frozen at capture."""
+    if tests_root is None:
+        tests_root = resolve_tests_root(ctx.repo_root)
     sections: list[RenderedText | str] = [
         "Resolved authoritative inputs for review-test-scaffolding:",
         *map(
@@ -1381,7 +1453,8 @@ def build_test_scaffolding_context(
                         ensure_ascii=False,
                         sort_keys=True,
                         separators=(",", ":"),
-                    )
+                    ),
+                    "command_facts",
                 ),
                 "===== END VERIFICATION COMMAND FACTS =====",
             ]
@@ -1394,14 +1467,14 @@ def build_test_scaffolding_context(
             [
                 "",
                 f"===== BEGIN IMPLEMENTATION PLAN YAML HEADER: {plan} =====",
-                _required(yaml_header),
+                _required(yaml_header, "plan_sections"),
                 "===== END IMPLEMENTATION PLAN YAML HEADER =====",
             ]
         )
 
     for heading_variants, title in (
         (("## Technical Architecture",), "Technical Architecture"),
-        (("### Integrated Witness Proposal",), "Integrated Witness Proposal"),
+        ((WITNESS_PROPOSAL,), "Integrated Witness Proposal"),
         (("### Verification Commands",), "Verification Commands"),
         (("### Live E2E Test Prerequisites",), "Live E2E Test Prerequisites"),
         (("## AC Coverage Matrix", "### AC Coverage Matrix"), "AC Coverage Matrix"),
@@ -1416,7 +1489,7 @@ def build_test_scaffolding_context(
                 [
                     "",
                     f"===== BEGIN PLAN SECTION: {title} =====",
-                    _required(content),
+                    _required(content, "plan_sections"),
                     f"===== END PLAN SECTION: {title} =====",
                 ]
             )
@@ -1427,7 +1500,7 @@ def build_test_scaffolding_context(
             [
                 "",
                 "===== BEGIN FEATURE SPEC SECTION: Acceptance Criteria =====",
-                _required(acceptance),
+                _required(acceptance, "criteria"),
                 "===== END FEATURE SPEC SECTION: Acceptance Criteria =====",
             ]
         )
@@ -1436,10 +1509,10 @@ def build_test_scaffolding_context(
     if relevant_paths is None:
         from heddle.gate.preparation import declared_scaffold_paths
 
-        relevant_paths = declared_scaffold_paths(ctx, diff)
+        relevant_paths = declared_scaffold_paths(ctx, diff, tests_root=tests_root)
     if relevant_paths:
         # The list is one required body, including the line breaks between paths.
-        sections.append(_required("\n".join(relevant_paths)))
+        sections.append(_required("\n".join(relevant_paths), "relevant_tests"))
     else:
         sections.append(
             "(none resolved from the plan or diff; discover test files via the"

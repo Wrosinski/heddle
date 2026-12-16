@@ -33,6 +33,11 @@ ANTIGRAVITY_CEILING = 250_000
 # 41,664 bytes, so it is returned whole even with six-digit line numbers.
 _CHUNK_BYTES = 36_864
 _CHUNK_LINES = 600
+# agy counts lines at LF. A private piece is also read by tools that split
+# decoded text at every str.splitlines boundary, so it is bounded by all of
+# them, written here as UTF-8 bytes.
+_NEWLINE = re.compile(rb"\n")
+_LINE_BREAKS = re.compile(rb"\r\n|[\n\r\x0b\x0c\x1c-\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9]")
 # agy strips code points in Unicode categories Cf, Co and Cn, and every Cc
 # control except these, before the model sees inline content.
 _STRIPPED_CATEGORIES = frozenset({"Cf", "Co", "Cn"})
@@ -134,7 +139,7 @@ def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]
     ranges over the same pieces, so every file stays within both limits.
     """
     pieces = []
-    for part, chunk in enumerate(_chunk_plan(raw), start=1):
+    for part, chunk in enumerate(_chunk_plan(raw, _LINE_BREAKS), start=1):
         name = f"report-{number}-{part}.txt"
         pieces.append({"path": name, "sha256": chunk.sha256})
         yield name, raw[chunk.start : chunk.end]
@@ -250,7 +255,7 @@ def _value_pieces(
         if len(line) > _CHUNK_BYTES:
             spans.extend(
                 (index, index, line[chunk.start : chunk.end])
-                for chunk in _chunk_plan(line)
+                for chunk in _chunk_plan(line, _LINE_BREAKS)
             )
             first, size = index + 1, 0
             continue
@@ -487,11 +492,15 @@ def _altered_inline(capture: str) -> bool:
     return False
 
 
-def _chunk_plan(raw: bytes) -> tuple[CaptureChunk, ...]:
+def _chunk_plan(
+    raw: bytes, breaks: re.Pattern[bytes] = _NEWLINE
+) -> tuple[CaptureChunk, ...]:
+    """Partition UTF-8 bytes into chunks of at most the chunk limits, counting
+    a line at each ``breaks`` match."""
     chunks = []
     start = 0
     while start < len(raw):
-        end = _chunk_end(raw, start)
+        end = _chunk_end(raw, start, breaks)
         chunks.append(
             CaptureChunk(start, end, hashlib.sha256(raw[start:end]).hexdigest())
         )
@@ -499,24 +508,21 @@ def _chunk_plan(raw: bytes) -> tuple[CaptureChunk, ...]:
     return tuple(chunks)
 
 
-def _chunk_end(raw: bytes, start: int) -> int:
+def _chunk_end(raw: bytes, start: int, breaks: re.Pattern[bytes]) -> int:
     """The end of the chunk starting at ``start``, within both read limits."""
     limit = min(start + _CHUNK_BYTES, len(raw))
-    newline = start - 1
-    for _ in range(_CHUNK_LINES):
-        newline = raw.find(b"\n", newline + 1, limit)
-        if newline < 0:
-            break
-    else:
-        # The line limit comes first: end after the last line it allows.
-        return newline + 1
+    last = -1
+    for count, match in enumerate(breaks.finditer(raw, start, limit), start=1):
+        last = match.end()
+        if count == _CHUNK_LINES:
+            # The line limit comes first: end after the last line it allows.
+            return last
     if limit == len(raw):
         return limit
     # End after the last whole line in the window. A line longer than a
     # chunk is cut at a character boundary instead.
-    last = raw.rfind(b"\n", start, limit)
     if last >= 0:
-        return last + 1
+        return last
     end = limit
     while raw[end] & 0xC0 == 0x80:
         end -= 1

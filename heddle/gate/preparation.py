@@ -13,19 +13,22 @@ import ast
 import hashlib
 import io
 import json
+import posixpath
 import re
 import tokenize
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
+from heddle.contracts.schemas import WORKSPACE_BRIEF
 from heddle.gate.diff import BaselineTestChange, baseline_test_changes
 from heddle.gate.extraction import (
     extract_acceptance_criteria_blocks,
     extract_command_test_paths,
     extract_explicit_test_paths,
+    extract_markdown_section,
     unsupported_command_test_tokens,
     unsupported_explicit_test_tokens,
 )
@@ -46,7 +49,9 @@ from heddle.gate.preflight import preflight
 from heddle.gate.prompt import (
     ANTIGRAVITY_LANE_BLOCK,
     RELEVANT_TEST_FILES,
+    WITNESS_PROPOSAL,
     RerunLedger,
+    _checkout_label,
     build_antigravity_milestone_context,
     build_codex_local_review_instructions,
     build_codex_milestone_context,
@@ -91,6 +96,7 @@ from heddle.io.source import (
     resolve_source_definition,
 )
 from heddle.kernel.managed_regions import authored_plan, authored_plan_observation
+from heddle.kernel.markdown_structure import markdown_lines
 from heddle.kernel.project_config import KernelError
 from heddle.kernel.review_equivalence import equivalence_identity
 from heddle.kernel.source_manifest import (
@@ -294,6 +300,8 @@ class _CapturedReviewInputs:
     manifest: SourceEvidence | None = None
     # The RELEVANT TEST FILES a scaffolding launch carries, in delivered order.
     relevant_tests: tuple[str, ...] = ()
+    # The tests root as resolved once at capture, when the role uses it.
+    tests_root: str | None = None
 
 
 def _capture_review_inputs(
@@ -355,12 +363,21 @@ def _capture_review_inputs(
     owned, source_paths, owned_definition = _owned_content(
         context, contract, allow_empty=allow_missing
     )
+    # Every current and replay variant selects, renders and classifies against
+    # this one resolution, read only for a role whose subject or duties use it.
+    tests_root = (
+        resolve_tests_root(context.repo_root)
+        if "test-scaffolding" in contract.context_builders
+        or "tests" in _WORKSPACE_DUTIES.get(gate_type.name, ())
+        else None
+    )
     projections, scaffold_paths, binding_issues = _context_projections(
         context,
         contract,
         diff,
         _lane_capabilities(exec_config.cli),
         diff_text=diff_text,
+        tests_root=tests_root,
     )
     reviewed = _declared_reviewed_inputs(
         context,
@@ -445,6 +462,7 @@ def _capture_review_inputs(
             else None
         ),
         relevant_tests=scaffold_paths,
+        tests_root=tests_root,
     )
 
 
@@ -639,6 +657,9 @@ def _prepare_variant(
             transport,
             fixed=fixed,
             required=sum(section.required for section in rendered),
+            carried=tuple(
+                dict.fromkeys(duty for section in rendered for duty in section.duties)
+            ),
         ),
     )
     if route is not None and route.kind == "refused":
@@ -683,7 +704,7 @@ def _runtime_sections(
         runtime_sections.append(RenderedText(captured.rule_context))
     if ledger.text:
         runtime_sections.append(
-            RenderedText(ledger.text, ledger.fixed, ledger.required)
+            RenderedText(ledger.text, ledger.fixed, ledger.required, ledger.duties)
         )
     for builder, projection in zip(
         captured.contract.context_builders, captured.projections, strict=True
@@ -775,18 +796,6 @@ _WORKSPACE_DUTIES: Mapping[str, tuple[str, ...]] = MappingProxyType(
         ),
     }
 )
-# Required material that each rendered context block carries.
-_EMBEDDED_DUTIES: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        "test-scaffolding": (
-            "relevant_tests",
-            "command_facts",
-            "plan_sections",
-            "criteria",
-        ),
-        "milestone": ("plan_header", "milestone_section", "criteria", "milestone_diff"),
-    }
-)
 # The authoritative source of each duty, resolved by _duty_sources.
 _DUTY_SOURCES: Mapping[str, str] = MappingProxyType(
     {
@@ -834,12 +843,14 @@ def _review_inputs(
     *,
     fixed: int,
     required: int,
+    carried: tuple[str, ...],
 ) -> ReviewInputs:
     """Describe one prepared variant's inputs without changing its launch.
 
     The sizes measure the current launch, whose private files are the eligible
     reports. The pages are where the movable auxiliary lists and the report
     index go once delivered; until then those lists count as inline.
+    ``carried`` names the required duties whose material the launch carries.
     """
     lists = {
         "changed_files": captured.diff.changed_files,
@@ -880,7 +891,7 @@ def _review_inputs(
     files = (*private_input_pages(collections), *report_files)
     return ReviewInputs(
         sizes=MappingProxyType(sizes),
-        duties=_review_duties(context, captured, gate_type, ledger, movable),
+        duties=_review_duties(context, captured, gate_type, ledger, carried, movable),
         index=PRIVATE_INDEX if collections else None,
         files=MappingProxyType(dict(files)),
         identity=private_input_digest(items) if items else None,
@@ -895,39 +906,55 @@ def _movable_lists(
     """Whether each nonempty auxiliary list can move to a private page.
 
     A list moves only where material that stays inline keeps every duty the
-    list carries (the spec's What moves first). Every other list, including
-    each list of a role without a rule, stays required on its existing route.
+    list carries (the spec's What moves first), and an overlap only as exactly
+    what that material and the inline ownership reproduce, in order. Every
+    other list, including a list with a name whose scope is uncertain and each
+    list of a role without a rule, stays required on its existing route.
     """
     builders = dict(
         zip(captured.contract.context_builders, captured.projections, strict=True)
     )
     movable = dict.fromkeys(lists, False)
-    if "test-scaffolding" in builders:
-        # RELEVANT TEST FILES must already carry each test a list names.
-        tests_root = _normalize_path(resolve_tests_root(context.repo_root))
-        subject = set(captured.relevant_tests)
-        for name, paths in lists.items():
+    owned = context.owned_paths
+    if "test-scaffolding" in builders and captured.tests_root is not None:
+        # RELEVANT TEST FILES must carry each test a list names on a line of
+        # its own. A quoted Git name may be a test, so it never moves.
+        root = _normalize_path(captured.tests_root)
+        subject = captured.relevant_tests
+        preserved = {path for path in subject if _one_line(path)}
+        for name in ("changed_files", "untracked_files"):
             movable[name] = all(
-                path in subject
-                for path in paths
-                if name == "overlap" or path.startswith(f"{tests_root}/")
+                path in preserved
+                for path in lists[name]
+                if path.startswith((f"{root}/", '"'))
             )
+        movable["overlap"] = (
+            len(preserved) == len(subject)
+            and compute_overlap(subject, owned).files == lists["overlap"]
+        )
     elif "milestone" in builders:
         if builders["milestone"].rendered.text:
             # The embedded authoritative diff must account for every path.
             headers = diff_paths(captured.diff_text)
-            owned = context.owned_paths
-            in_scope = compute_overlap(lists["untracked_files"], owned).files
+            untracked = lists["untracked_files"]
             movable["changed_files"] = set(lists["changed_files"]) <= set(headers)
-            movable["untracked_files"] = set(in_scope) <= set(headers)
-            movable["overlap"] = set(lists["overlap"]) == set(
-                compute_overlap(headers, owned).files
+            movable["untracked_files"] = not any(
+                path.startswith('"') for path in untracked
+            ) and set(compute_overlap(untracked, owned).files) <= set(headers)
+            movable["overlap"] = (
+                compute_overlap(headers, owned).files == lists["overlap"]
             )
         else:
-            # Changed paths stay inline beside ownership, so the overlap is
-            # their duplicate intersection.
-            movable["overlap"] = True
+            # Changed paths stay inline beside ownership.
+            movable["overlap"] = (
+                compute_overlap(lists["changed_files"], owned).files == lists["overlap"]
+            )
     return {name: movable[name] for name, paths in lists.items() if paths}
+
+
+def _one_line(path: str) -> bool:
+    """Whether a name reads back as exactly one line of a delivered list."""
+    return path.splitlines() == [path]
 
 
 def _review_duties(
@@ -935,21 +962,18 @@ def _review_duties(
     captured: _CapturedReviewInputs,
     gate_type: GateType,
     ledger: RerunLedger,
+    carried: Sequence[str],
     movable: Mapping[str, bool],
 ) -> tuple[ReviewDuty, ...]:
-    """Name every obligation of this role, round and lane with its source."""
-    required = ["decisions", "decision_log"]
-    if gate_type.requires_milestone:
+    """Name every obligation of this role, round and lane with its source.
+
+    Required duties are those whose material this launch actually carries,
+    the inline ownership and each list that cannot move.
+    """
+    required = list(carried)
+    if gate_type.requires_milestone and context.owned_paths:
         required.append("ownership")
-    for builder, projection in zip(
-        captured.contract.context_builders, captured.projections, strict=True
-    ):
-        if projection.rendered.text:
-            required.extend(_EMBEDDED_DUTIES.get(builder, ()))
     required.extend(name for name, moves in movable.items() if not moves)
-    current = context.assignment_round
-    if current is not None and current.purpose == "verification":
-        required.append("verification")
     optional = [name for name, moves in movable.items() if moves]
     if ledger.entries:
         optional.append("reports")
@@ -957,7 +981,7 @@ def _review_duties(
         tuple[Literal["workspace", "required", "optional"], Sequence[str]], ...
     ] = (
         ("workspace", _WORKSPACE_DUTIES.get(gate_type.name, ())),
-        ("required", required),
+        ("required", tuple(dict.fromkeys(required))),
         ("optional", optional),
     )
     sources = _duty_sources(context, captured)
@@ -973,35 +997,96 @@ def _duty_sources(
     context: GateContext, captured: _CapturedReviewInputs
 ) -> dict[str, tuple[str, ...]]:
     """Checkout-relative authoritative sources. An absent source names none."""
-    detail = captured.diff.source_detail
+    plan = _stable_document_path(context, context.plan_path)
+    state = (
+        _stable_document_path(context, context.workspace_dir / "state.yaml")
+        if context.workspace_dir is not None
+        else ""
+    )
     labels = {
         "spec": _stable_document_path(context, context.spec_path),
-        "plan": _stable_document_path(context, context.plan_path),
-        "state": _stable_document_path(context, context.workspace_dir / "state.yaml")
-        if context.workspace_dir is not None
-        else "",
-        "diff": _stable_document_path(context, context.repo_root / detail)
-        if detail
-        else captured.diff.source,
-        "tests": f"{resolve_tests_root(context.repo_root)}/",
+        "plan": plan,
+        "state": state,
+        # The diff is named as the runtime manifest names it.
+        "diff": _checkout_label(context, captured.diff.source_detail)
+        or captured.diff.source,
+        "tests": f"{captured.tests_root}/" if captured.tests_root is not None else "",
         "relevant_tests": RELEVANT_TEST_FILES,
+        # Without a native assignment, state records the reviewed runs and
+        # their dispositions.
         "assignment": context.review_assignment.id
         if context.review_assignment is not None
-        else "",
+        else state,
     }
     sources: dict[str, tuple[str, ...]] = {
         key: (label,) if label else () for key, label in labels.items()
     }
-    # Each resolved decision's citation is a grant the reviewer reads.
-    sources["grants"] = tuple(
-        dict.fromkeys(
-            decision["resolution_source"]
-            for decision in context.prior_decisions
-            if decision.get("status") == "resolved"
-            and decision.get("resolution_source")
-        )
-    )
+    sources["grants"] = _proposal_grants(context.plan_content, plan, state)
     return sources
+
+
+_DECISION_ID = re.compile(r"(?<![\w-])D[0-9]+(?![\w-])")
+_INLINE_LINK = re.compile(r"\[([^\]]*)\]\(\s*<?([^\s<>()]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+_REFERENCE_LINK = re.compile(r"\[([^\]]+)\]\[([^\]]*)\]")
+_LINK_DEFINITION = re.compile(r" {0,3}\[([^\]]+)\]:[ \t]*<?([^\s<>]+)>?")
+_RESEARCH = re.compile(r"\bresearch\b", re.IGNORECASE)
+
+
+def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...]:
+    """The grant sources the plan's Integrated Witness Proposal cites.
+
+    Each exact decision ID names its ruling in the workspace state. A research
+    reference is a link the proposal labels as research, or any link into the
+    workspace brief, to a local file inside the checkout, resolved from the
+    plan's directory. Other text and links, external URLs and paths escaping
+    the checkout name no grant. Only the captured plan text is read, and a
+    citation confers no access or trust.
+    """
+    proposal = extract_markdown_section(plan_content, WITNESS_PROPOSAL)
+    if not proposal:
+        return ()
+    sources = (
+        [f"{state}#{match.group()}" for match in _DECISION_ID.finditer(proposal)]
+        if state
+        else []
+    )
+    brief = posixpath.join(posixpath.dirname(state), WORKSPACE_BRIEF) if state else ""
+    for text, target in _proposal_links(plan_content, proposal):
+        relative, _, fragment = target.partition("#")
+        if not plan or not relative or ":" in relative or relative.startswith("/"):
+            continue
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(plan), relative))
+        if path.startswith("../") or path == "..":
+            continue
+        if _RESEARCH.search(text) or path == brief:
+            sources.append(f"{path}#{fragment}" if fragment else path)
+    return tuple(dict.fromkeys(sources))
+
+
+def _proposal_links(plan_content: str, proposal: str) -> Iterator[tuple[str, str]]:
+    """Each inline, full or collapsed reference link in the proposal's prose,
+    as its text and target. A reference resolves through the plan's own link
+    definitions. Fenced code and HTML blocks hold no links."""
+
+    definitions: dict[str, str] = {}
+    for line in markdown_lines(plan_content, whole_document=True):
+        if not line.verbatim and (match := _LINK_DEFINITION.match(line.text)):
+            definitions.setdefault(_link_label(match[1]), match[2])
+    text = "".join(
+        "\n" if line.verbatim else line.raw
+        for line in markdown_lines(proposal, whole_document=False)
+    )
+    for match in _INLINE_LINK.finditer(text):
+        yield match[1], match[2]
+    for match in _REFERENCE_LINK.finditer(text):
+        target = definitions.get(_link_label(match[2] or match[1]))
+        if target is not None:
+            yield match[1], target
+
+
+def _link_label(label: str) -> str:
+    """A link label as Markdown matches it: case and spacing are insignificant."""
+    return " ".join(label.split()).casefold()
 
 
 def _review_basis_records(
@@ -1246,6 +1331,7 @@ def _context_projections(
     lane: _LaneCapabilities,
     *,
     diff_text: str,
+    tests_root: str | None = None,
 ) -> tuple[
     tuple[ContextProjection, ...], tuple[str, ...], tuple[TestBindingIssue, ...]
 ]:
@@ -1255,7 +1341,9 @@ def _context_projections(
     bindings: tuple[PrimaryTestBinding, ...] = ()
     for builder in contract.context_builders:
         if builder == "test-scaffolding":
-            subject = reviewed_test_subject(context, prepared_diff, reviewer=True)
+            subject = reviewed_test_subject(
+                context, prepared_diff, reviewer=True, tests_root=tests_root
+            )
             mandatory_paths = subject.mandatory
             bindings = subject.bindings
             binding_issues.extend(subject.binding_issues)
@@ -1264,7 +1352,7 @@ def _context_projections(
             selected = subject.paths
             selected_paths.update(selected)
             rendered = build_test_scaffolding_context(
-                context, prepared_diff, relevant_paths=selected
+                context, prepared_diff, relevant_paths=selected, tests_root=tests_root
             )
             reviewed_inputs = []
             captures: dict[str, ObservedPath] = {}
@@ -1547,6 +1635,7 @@ def reviewed_test_subject(
     cascade: DiffResult | None = None,
     *,
     reviewer: bool,
+    tests_root: str | None = None,
 ) -> ReviewedTestSubject:
     """Select the reviewed-test subject for the reviewer and assignment bases.
 
@@ -1555,8 +1644,11 @@ def reviewed_test_subject(
     root whose content differs from the baseline under review equivalence, so
     history alone never changes it. Without a baseline each surface keeps its
     earlier selection: the reviewer adds the HEAD ``cascade`` and the bindings,
-    the assignment only the declarations.
+    the assignment only the declarations. ``tests_root`` is a root already
+    resolved for this capture; otherwise it is resolved here.
     """
+    if tests_root is None:
+        tests_root = resolve_tests_root(context.repo_root)
     bindings, parse_issues = _required_scaffold_bindings(context)
     issues = list(parse_issues)
     valid_bindings: list[PrimaryTestBinding] = []
@@ -1573,10 +1665,12 @@ def reviewed_test_subject(
     baseline = context.source_baseline
     if baseline is None:
         if reviewer:
-            declared = declared_scaffold_paths(context, cascade)
+            declared = declared_scaffold_paths(context, cascade, tests_root=tests_root)
             selected = set(declared) | binding_paths
         else:
-            declared = declared_scaffold_paths(context, require_existing=False)
+            declared = declared_scaffold_paths(
+                context, require_existing=False, tests_root=tests_root
+            )
             selected = set(declared)
         return ReviewedTestSubject(
             paths=tuple(sorted(selected, key=lambda value: value.encode("utf-8"))),
@@ -1586,7 +1680,7 @@ def reviewed_test_subject(
             binding_issues=tuple(issues),
             baseline_relative=False,
         )
-    tests_root = _normalize_path(resolve_tests_root(context.repo_root))
+    tests_root = _normalize_path(tests_root)
     explicit = set(
         _explicit_scaffold_paths(context, tests_root, require_existing=reviewer)
     )
@@ -1648,9 +1742,12 @@ def declared_scaffold_paths(
     diff: DiffResult | None = None,
     *,
     require_existing: bool = True,
+    tests_root: str | None = None,
 ) -> tuple[str, ...]:
     """Resolve explicit plan declarations and current changed test files once."""
-    tests_root = _normalize_path(resolve_tests_root(context.repo_root))
+    tests_root = _normalize_path(
+        resolve_tests_root(context.repo_root) if tests_root is None else tests_root
+    )
     declared = set(
         _explicit_scaffold_paths(context, tests_root, require_existing=require_existing)
     )
