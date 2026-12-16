@@ -18,9 +18,11 @@ import re
 import tokenize
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import unquote, urlsplit
 
 from heddle.contracts.schemas import WORKSPACE_BRIEF
 from heddle.gate.diff import BaselineTestChange, baseline_test_changes
@@ -28,7 +30,6 @@ from heddle.gate.extraction import (
     extract_acceptance_criteria_blocks,
     extract_command_test_paths,
     extract_explicit_test_paths,
-    extract_markdown_section,
     unsupported_command_test_tokens,
     unsupported_explicit_test_tokens,
 )
@@ -117,6 +118,10 @@ from heddle.kernel.test_bindings import (
     parse_primary_test_bindings,
     resolve_primary_test_binding,
 )
+
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
+    from markdown_it.token import Token
 
 _BASIS_DOMAIN = b"heddle.gate-review-basis/v4"
 _INPUT_DOMAIN = b"heddle.gate-input/v4"
@@ -828,8 +833,8 @@ _DUTY_SOURCES: Mapping[str, str] = MappingProxyType(
         "tests": "tests",
         "relevant_tests": "relevant_tests",
         "grants": "grants",
-        "verification": "assignment",
-        "reports": "assignment",
+        "verification": "verification",
+        "reports": "reports",
     }
 )
 
@@ -928,6 +933,9 @@ def _movable_lists(
                 for path in lists[name]
                 if path.startswith((f"{root}/", '"'))
             )
+        movable["changed_files"] = movable["changed_files"] and _default_source_prefix(
+            captured.diff_text
+        )
         movable["overlap"] = (
             len(preserved) == len(subject)
             and compute_overlap(subject, owned).files == lists["overlap"]
@@ -957,6 +965,20 @@ def _one_line(path: str) -> bool:
     return path.splitlines() == [path]
 
 
+def _default_source_prefix(diff_text: str) -> bool:
+    """Whether every Git header that yields a changed name gives its source side
+    Git's default ``a/`` prefix, the only prefix the changed-name parser removes.
+
+    Under a mnemonic, custom or absent prefix, or in a quoted header, a name's
+    scope cannot be told from the name, so its list keeps its existing route.
+    """
+    return all(
+        parts[2].startswith("a/")
+        for line in diff_text.splitlines()
+        if line.startswith("diff --git ") and len(parts := line.split()) >= 4
+    )
+
+
 def _review_duties(
     context: GateContext,
     captured: _CapturedReviewInputs,
@@ -984,7 +1006,7 @@ def _review_duties(
         ("required", tuple(dict.fromkeys(required))),
         ("optional", optional),
     )
-    sources = _duty_sources(context, captured)
+    sources = _duty_sources(context, captured, gate_type)
     return tuple(
         ReviewDuty(name, source, kind)
         for kind, names in groups
@@ -994,7 +1016,7 @@ def _review_duties(
 
 
 def _duty_sources(
-    context: GateContext, captured: _CapturedReviewInputs
+    context: GateContext, captured: _CapturedReviewInputs, gate_type: GateType
 ) -> dict[str, tuple[str, ...]]:
     """Checkout-relative authoritative sources. An absent source names none."""
     plan = _stable_document_path(context, context.plan_path)
@@ -1012,81 +1034,152 @@ def _duty_sources(
         or captured.diff.source,
         "tests": f"{captured.tests_root}/" if captured.tests_root is not None else "",
         "relevant_tests": RELEVANT_TEST_FILES,
-        # Without a native assignment, state records the reviewed runs and
-        # their dispositions.
-        "assignment": context.review_assignment.id
-        if context.review_assignment is not None
-        else state,
     }
     sources: dict[str, tuple[str, ...]] = {
         key: (label,) if label else () for key, label in labels.items()
     }
-    sources["grants"] = _proposal_grants(context.plan_content, plan, state)
+    if context.review_assignment is not None:
+        sources["verification"] = sources["reports"] = (context.review_assignment.id,)
+    elif state:
+        # Without a native assignment, state records the reviewed runs and
+        # their dispositions.
+        sources["verification"] = sources["reports"] = (state,)
+    else:
+        # A flat capture names the review events it carries, as its rerun
+        # ledger labels them.
+        sources["reports"] = tuple(
+            dict.fromkeys(
+                f"review-event/{artifact.run_id}"
+                for artifact in context.prior_review_artifacts
+            )
+        )
+        sources["verification"] = tuple(
+            dict.fromkeys(
+                f"review-event/{run_id}"
+                for run_id, _ in context.required_prior_references or ()
+            )
+        )
+    sources["grants"] = (
+        _proposal_grants(context.plan_content, plan, state)
+        if "grants" in _WORKSPACE_DUTIES.get(gate_type.name, ())
+        else ()
+    )
     return sources
 
 
+# The proposal ends at the next authored heading of its level or higher, as
+# the plan's section extraction reads it.
+_PROPOSAL_END = re.compile(r"#{1,3} ")
 _DECISION_ID = re.compile(r"(?<![\w-])D[0-9]+(?![\w-])")
-_INLINE_LINK = re.compile(r"\[([^\]]*)\]\(\s*<?([^\s<>()]+)>?(?:\s+\"[^\"]*\")?\s*\)")
-_REFERENCE_LINK = re.compile(r"\[([^\]]+)\]\[([^\]]*)\]")
-_LINK_DEFINITION = re.compile(r" {0,3}\[([^\]]+)\]:[ \t]*<?([^\s<>]+)>?")
 _RESEARCH = re.compile(r"\bresearch\b", re.IGNORECASE)
 
 
 def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...]:
     """The grant sources the plan's Integrated Witness Proposal cites.
 
-    Each exact decision ID names its ruling in the workspace state. A research
-    reference is a link the proposal labels as research, or any link into the
-    workspace brief, to a local file inside the checkout, resolved from the
-    plan's directory. Other text and links, external URLs and paths escaping
-    the checkout name no grant. Only the captured plan text is read, and a
-    citation confers no access or trust.
+    The whole captured plan is parsed as CommonMark, so a reference resolves
+    through any of its link definitions. In the proposal's prose, a decision ID
+    in text, or alone in a code span, names its ruling in the workspace state.
+    A link labelled as research, or any link into the workspace brief, names
+    the local file it resolves to from the plan's directory. Code, HTML and
+    comments, link destinations, external URLs and paths escaping the checkout
+    name nothing. No other file is read, and a citation confers no access.
     """
-    proposal = extract_markdown_section(plan_content, WITNESS_PROPOSAL)
-    if not proposal:
-        return ()
-    sources = (
-        [f"{state}#{match.group()}" for match in _DECISION_ID.finditer(proposal)]
-        if state
-        else []
+    lines = markdown_lines(plan_content, whole_document=True)
+    start = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if not line.verbatim and line.text == WITNESS_PROPOSAL
+        ),
+        None,
     )
+    if start is None:
+        return ()
+    end = next(
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if not lines[index].verbatim
+            and lines[index].text != WITNESS_PROPOSAL
+            and _PROPOSAL_END.match(lines[index].text)
+        ),
+        len(lines),
+    )
+    # Frontmatter, fenced code and HTML blocks hold no citation. Blank lines
+    # replace them, so every line keeps its number.
+    source = "".join("\n" if line.verbatim else line.raw for line in lines)
     brief = posixpath.join(posixpath.dirname(state), WORKSPACE_BRIEF) if state else ""
-    for text, target in _proposal_links(plan_content, proposal):
-        relative, _, fragment = target.partition("#")
-        if not plan or not relative or ":" in relative or relative.startswith("/"):
-            continue
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(plan), relative))
-        if path.startswith("../") or path == "..":
-            continue
-        if _RESEARCH.search(text) or path == brief:
-            sources.append(f"{path}#{fragment}" if fragment else path)
+    sources: list[str] = []
+    for token in _commonmark().parse(source):
+        if token.type == "inline" and token.map and start < token.map[0] < end:
+            sources.extend(_inline_grants(token.children or (), plan, state, brief))
     return tuple(dict.fromkeys(sources))
 
 
-def _proposal_links(plan_content: str, proposal: str) -> Iterator[tuple[str, str]]:
-    """Each inline, full or collapsed reference link in the proposal's prose,
-    as its text and target. A reference resolves through the plan's own link
-    definitions. Fenced code and HTML blocks hold no links."""
+def _inline_grants(
+    children: Sequence[Token], plan: str, state: str, brief: str
+) -> Iterator[str]:
+    """The grant sources one inline run of the proposal cites, in order."""
+    href: str | None = None
+    label: list[str] = []
+    for child in children:
+        if child.type == "link_open":
+            href, label = str(child.attrGet("href") or ""), []
+        elif child.type == "link_close" and href is not None:
+            local = _local_reference(href, plan)
+            if local is not None and (
+                _RESEARCH.search(" ".join(label)) or local[0] == brief
+            ):
+                yield f"{local[0]}#{local[1]}" if local[1] else local[0]
+            href = None
+        elif child.type in ("text", "code_inline"):
+            if href is not None:
+                label.append(child.content)
+            if not state:
+                continue
+            if child.type == "text":
+                yield from (
+                    f"{state}#{match.group()}"
+                    for match in _DECISION_ID.finditer(child.content)
+                )
+            elif _DECISION_ID.fullmatch(child.content):
+                yield f"{state}#{child.content}"
 
-    definitions: dict[str, str] = {}
-    for line in markdown_lines(plan_content, whole_document=True):
-        if not line.verbatim and (match := _LINK_DEFINITION.match(line.text)):
-            definitions.setdefault(_link_label(match[1]), match[2])
-    text = "".join(
-        "\n" if line.verbatim else line.raw
-        for line in markdown_lines(proposal, whole_document=False)
-    )
-    for match in _INLINE_LINK.finditer(text):
-        yield match[1], match[2]
-    for match in _REFERENCE_LINK.finditer(text):
-        target = definitions.get(_link_label(match[2] or match[1]))
-        if target is not None:
-            yield match[1], target
+
+def _local_reference(href: str, plan: str) -> tuple[str, str] | None:
+    """The checkout-relative path and fragment a local link names, or None.
+
+    The parser percent-encodes a destination, so it is split first and then
+    decoded, and only then normalized and held inside the checkout.
+    """
+    try:
+        parts = urlsplit(href)
+    except ValueError:
+        return None
+    path, fragment = unquote(parts.path), unquote(parts.fragment)
+    if (
+        not plan
+        or parts.scheme
+        or parts.netloc
+        or parts.query
+        or not path
+        or path.startswith("/")
+        or not (path + fragment).isprintable()
+    ):
+        return None
+    local = posixpath.normpath(posixpath.join(posixpath.dirname(plan), path))
+    if local == ".." or local.startswith("../"):
+        return None
+    return local, fragment
 
 
-def _link_label(label: str) -> str:
-    """A link label as Markdown matches it: case and spacing are insignificant."""
-    return " ".join(label.split()).casefold()
+@cache
+def _commonmark() -> MarkdownIt:
+    """The shared CommonMark parser, loaded only when a proposal is read."""
+    from markdown_it import MarkdownIt
+
+    return MarkdownIt("commonmark")
 
 
 def _review_basis_records(

@@ -451,6 +451,71 @@ def _has_resolution_actor(text):
     return "resolution source: user" in text or '"resolution_source":"user"' in text
 
 
+def _native_plan(tmp_path, monkeypatch, proposal):
+    from heddle.gate import entry
+    from heddle.kernel.model import resolve_snapshot
+    from heddle.kernel.project_config import load_project_config
+    from tests.concurrent_review_helpers import edit_state, same_gate_host
+    from tests.tiering_review_helpers import V7_FEATURE
+
+    host, path = same_gate_host(tmp_path, monkeypatch, role=PLAN)
+    grant = {
+        "id": "D7",
+        "kind": "question",
+        "class": 5,
+        "source": "user",
+        "title": "Permit the synthetic journey?",
+        "status": "resolved",
+        "resolution": {"kind": "disposition"},
+        "resolution_source": "user",
+        "rationale": "Local fixtures only",
+        "routes_to": ["plan.m1"],
+        "created_at": "2026-06-03T10:20Z",
+        "resolved_at": "2026-06-03T14:02Z",
+    }
+    edit_state(path, lambda state: state["decisions"].append(grant))
+    plan = path.with_name("plan.md")
+    plan.write_text(
+        plan.read_text()
+        + "\n### Integrated Witness Proposal\n\n"
+        + proposal
+        + "\n\n### Verification Commands\n\nUnrelated D88.\n\n"
+        "[research permission]: ../../docs/proposals/shortcut.md#scope\n"
+    )
+    path.with_name("brief.md").write_text("## Local grant\n\nApproved local e2e.\n")
+    # Intake may bind a research document outside the feature workspace.
+    folder = host / "docs/proposals"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("receipts.md", "receipts(v2).md", "two words.md", "shortcut.md"):
+        (folder / name).write_text("## Scope\n\nGrant for a synthetic local journey.\n")
+    config = load_project_config(host)
+    snapshot = resolve_snapshot(config, V7_FEATURE)
+    ctx = entry.build_gate_context(snapshot, config, GATES[PLAN], cli="codex")
+    assert not ctx.prior_decisions and not ctx.prior_review_artifacts
+    run = entry.prepare_gate_run(
+        ctx,
+        gate_type=GATES[PLAN],
+        invocation=resolve_gate_execution(
+            GATES[PLAN], GateInvocationOverrides(cli="codex")
+        ),
+    )
+    assert run.preflight.fatal_reason is None
+    workspace = path.parent.relative_to(host).as_posix()
+    return run, workspace
+
+
+def _prepared_diff(ctx, diff):
+    return prepare_gate_run(
+        ctx,
+        gate_type=ctx.gate_type,
+        invocation=resolve_gate_execution(
+            ctx.gate_type, GateInvocationOverrides(cli="codex")
+        ),
+        prompt=resolve_gate_prompt(ctx, ctx.gate_type, cli="codex"),
+        diff=diff,
+    )
+
+
 class TestPreparation:
     @pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
     def test_ac3_unicode_lines_in_canonical_report(self, separator):
@@ -544,63 +609,85 @@ class TestPreparation:
             _assert_required_delta(first, last)
 
     def test_ac1_proposal_names_native_grant_sources(self, tmp_path, monkeypatch):
-        from heddle.gate import entry
-        from heddle.kernel.model import resolve_snapshot
-        from heddle.kernel.project_config import load_project_config
-        from tests.concurrent_review_helpers import edit_state, same_gate_host
-        from tests.tiering_review_helpers import V7_FEATURE
-
-        host, path = same_gate_host(tmp_path, monkeypatch, role=PLAN)
-        grant = {
-            "id": "D7",
-            "kind": "question",
-            "class": 5,
-            "source": "user",
-            "title": "Permit the synthetic journey?",
-            "status": "resolved",
-            "resolution": {"kind": "disposition"},
-            "resolution_source": "user",
-            "rationale": "Local fixtures only",
-            "routes_to": ["plan.m1"],
-            "created_at": "2026-06-03T10:20Z",
-            "resolved_at": "2026-06-03T14:02Z",
-        }
-        edit_state(path, lambda state: state["decisions"].append(grant))
-        plan = path.with_name("plan.md")
-        plan.write_text(
-            plan.read_text()
-            + (
-                "\n### Integrated Witness Proposal\n\n"
-                "Decision **D7** grants local execution. The research grant is in "
-                "[the research checkpoint](brief.md#local-grant).\n\n"
-                "See the [research grant](../../docs/proposals/receipts.md#scope) "
-                "and the [style guide](../../docs/style.md).\n\n"
-                "### Verification Commands\n\nUnrelated D88.\n"
-            )
+        proposal = (
+            "Decision **D7** grants local execution. The research grant is in "
+            "[the research checkpoint](brief.md#local-grant).\n\n"
+            "See the [research grant](../../docs/proposals/receipts.md#scope) "
+            "and the [style guide](../../docs/style.md).\n\n"
+            "[Research grant](../../docs/proposals/receipts(v2).md#scope), "
+            "[research grant](<../../docs/proposals/two words.md#scope>) "
+            "and [research permission]."
         )
-        path.with_name("brief.md").write_text("## Local grant\n\nApproved local e2e.\n")
-        # Intake may bind a research document outside the feature workspace.
-        research = host / "docs/proposals/receipts.md"
-        research.parent.mkdir(parents=True, exist_ok=True)
-        research.write_text("## Scope\n\nGrant for a synthetic local journey.\n")
-        config = load_project_config(host)
-        snapshot = resolve_snapshot(config, V7_FEATURE)
-        ctx = entry.build_gate_context(snapshot, config, GATES[PLAN], cli="codex")
-        assert not ctx.prior_decisions and not ctx.prior_review_artifacts
-        run = entry.prepare_gate_run(
-            ctx,
-            gate_type=GATES[PLAN],
-            invocation=resolve_gate_execution(
-                GATES[PLAN], GateInvocationOverrides(cli="codex")
-            ),
-        )
-        assert run.preflight.fatal_reason is None
-        workspace = path.parent.relative_to(host).as_posix()
+        run, workspace = _native_plan(tmp_path, monkeypatch, proposal)
         assert _duty_sources(run, "grants", "workspace") == {
             f"{workspace}/state.yaml#D7",
             f"{workspace}/brief.md#local-grant",
             "docs/proposals/receipts.md#scope",
+            "docs/proposals/receipts(v2).md#scope",
+            "docs/proposals/two words.md#scope",
+            "docs/proposals/shortcut.md#scope",
         }
+
+    def test_ac1_proposal_examples_are_not_grants(self, tmp_path, monkeypatch):
+        examples = (
+            "No journey requested.\n\n"
+            "<!-- withdrawn example D88 -->\n\n"
+            "~~~md\nExample decision D89\n~~~\n\n"
+            "[style guide](../../docs/D90/guide.md)\n\n"
+            "A literal example: `[research](dummy.md)`.\n\n"
+            "[research](https://example.invalid/research.md) and "
+            "[research](../../../outside.md).\n"
+        )
+        run, _ = _native_plan(tmp_path, monkeypatch, examples)
+        assert not _duty_sources(run, "grants", "workspace")
+
+    def test_ac1_mnemonic_git_prefix_keeps_unrepresented_test(self, tmp_path):
+        from heddle.gate.diff import resolve_diff
+        from heddle.kernel.state import SourceBaseline
+        from tests.content_identity_helpers import git, git_host
+
+        root = git_host(tmp_path / "host")
+        ctx = _host(root, SCAFFOLD)
+        ctx.source_baseline = SourceBaseline(
+            "git-commit", git(root, "rev-parse", "HEAD").decode().strip()
+        )
+        path = root / "tests/test_refund.py"
+        path.write_text("def test_refund():\n    assert 8 - 1 == 7\n")
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "Include the earlier test")
+        path.unlink()
+        for setting, name in (
+            ("false", "tests/test_refund.py"),
+            ("true", "c/tests/test_refund.py"),
+        ):
+            git(root, "config", "diff.mnemonicPrefix", setting)
+            diff = resolve_diff(None, root, temp_dir=tmp_path)
+            assert diff.changed_files == (name,)
+            run = _prepared_diff(ctx, diff)
+            assert run.preflight.fatal_reason is None
+            assert _block(run.transport.stdin, TESTS) == "tests/test_value.py"
+            assert _duty_sources(run, "changed_files", "required") == {"HEAD"}
+            assert manifest(run.transport.stdin)["diff"]["changed_files"] == [name]
+            assert not _layout(run).files
+
+    def test_ac1_flat_legacy_rerun_uses_captured_authority(self, tmp_path):
+        role = "spec-review"
+        prior = replace(_report(role), path="receipts.spec-review.codex.review.json")
+        ctx = _host(tmp_path, role, purpose="verification", reports=(prior,), log="")
+        (tmp_path / "plans" / prior.path).write_text(prior.content)
+        ctx = replace(
+            _legacy_context(ctx),
+            workspace_dir=None,
+            required_prior_references=TARGETS,
+            prior_decisions=[],
+        )
+        run = _prepare(ctx)
+        assert prior.content in _block(run.transport.stdin, LEDGER)
+        assert delivered_targets(run.transport.stdin) == list(TARGETS)
+        for name in ("verification", "reports"):
+            sources = _duty_sources(run, name, "required")
+            assert sources and all(s and "state.yaml" not in s for s in sources)
+        assert not _duty_sources(run, "reports", "optional")
 
     def test_ac1_prior_resolution_actor_is_not_a_grant(self, tmp_path):
         ctx = _host(tmp_path, PLAN)
@@ -740,15 +827,7 @@ class TestPreparation:
         path.write_text(_patch("src/example.py"))
         diff = resolve_diff(diff_path=path, repo_root=tmp_path)
         assert diff.changed_files == ("src/example.py",)
-        run = prepare_gate_run(
-            ctx,
-            gate_type=ctx.gate_type,
-            invocation=resolve_gate_execution(
-                ctx.gate_type, GateInvocationOverrides(cli="codex")
-            ),
-            prompt=resolve_gate_prompt(ctx, ctx.gate_type, cli="codex"),
-            diff=diff,
-        )
+        run = _prepared_diff(ctx, diff)
         assert manifest(run.transport.stdin)["diff"]["source_detail"] == label
         assert _duty_sources(run, "milestone_diff", "required") == {label}
 

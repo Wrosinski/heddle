@@ -35,9 +35,10 @@ _CHUNK_BYTES = 36_864
 _CHUNK_LINES = 600
 # agy counts lines at LF. A private piece is also read by tools that split
 # decoded text at every str.splitlines boundary, so it is bounded by all of
-# them, written here as UTF-8 bytes.
-_NEWLINE = re.compile(rb"\n")
+# them, written here as UTF-8 bytes. A window without any boundary but LF is
+# counted at LF alone.
 _LINE_BREAKS = re.compile(rb"\r\n|[\n\r\x0b\x0c\x1c-\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9]")
+_OTHER_BREAKS = re.compile(rb"[\r\x0b\x0c\x1c-\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9]")
 # agy strips code points in Unicode categories Cf, Co and Cn, and every Cc
 # control except these, before the model sees inline content.
 _STRIPPED_CATEGORIES = frozenset({"Cf", "Co", "Cn"})
@@ -139,7 +140,7 @@ def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]
     ranges over the same pieces, so every file stays within both limits.
     """
     pieces = []
-    for part, chunk in enumerate(_chunk_plan(raw, _LINE_BREAKS), start=1):
+    for part, chunk in enumerate(_chunk_plan(raw, unicode_lines=True), start=1):
         name = f"report-{number}-{part}.txt"
         pieces.append({"path": name, "sha256": chunk.sha256})
         yield name, raw[chunk.start : chunk.end]
@@ -255,7 +256,7 @@ def _value_pieces(
         if len(line) > _CHUNK_BYTES:
             spans.extend(
                 (index, index, line[chunk.start : chunk.end])
-                for chunk in _chunk_plan(line, _LINE_BREAKS)
+                for chunk in _chunk_plan(line, unicode_lines=True)
             )
             first, size = index + 1, 0
             continue
@@ -492,15 +493,15 @@ def _altered_inline(capture: str) -> bool:
     return False
 
 
-def _chunk_plan(
-    raw: bytes, breaks: re.Pattern[bytes] = _NEWLINE
-) -> tuple[CaptureChunk, ...]:
-    """Partition UTF-8 bytes into chunks of at most the chunk limits, counting
-    a line at each ``breaks`` match."""
+def _chunk_plan(raw: bytes, *, unicode_lines: bool = False) -> tuple[CaptureChunk, ...]:
+    """Partition UTF-8 bytes into chunks of at most the chunk limits.
+
+    Lines end at LF, or with ``unicode_lines`` at every str.splitlines boundary.
+    """
     chunks = []
     start = 0
     while start < len(raw):
-        end = _chunk_end(raw, start, breaks)
+        end = _chunk_end(raw, start, unicode_lines=unicode_lines)
         chunks.append(
             CaptureChunk(start, end, hashlib.sha256(raw[start:end]).hexdigest())
         )
@@ -508,22 +509,46 @@ def _chunk_plan(
     return tuple(chunks)
 
 
-def _chunk_end(raw: bytes, start: int, breaks: re.Pattern[bytes]) -> int:
-    """The end of the chunk starting at ``start``, within both read limits."""
+def _chunk_end(raw: bytes, start: int, *, unicode_lines: bool) -> int:
+    """The end of the chunk starting at ``start``, within both read limits.
+
+    Lines are counted at LF by bytes operations, without a per-line loop. With
+    ``unicode_lines``, only text holding another boundary where it could move
+    the end is counted line by line at every boundary.
+    """
     limit = min(start + _CHUNK_BYTES, len(raw))
-    last = -1
-    for count, match in enumerate(breaks.finditer(raw, start, limit), start=1):
-        last = match.end()
-        if count == _CHUNK_LINES:
-            # The line limit comes first: end after the last line it allows.
-            return last
+    # The remainder after the last line the line limit allows, if any.
+    rest = raw[start:limit].split(b"\n", _CHUNK_LINES)
+    full = len(rest) > _CHUNK_LINES
+    if unicode_lines and _OTHER_BREAKS.search(
+        raw, start, limit - len(rest[-1]) if full else limit
+    ):
+        return _unicode_chunk_end(raw, start, limit)
+    if full:
+        # The line limit comes first: end after the last line it allows.
+        return limit - len(rest[-1])
     if limit == len(raw):
         return limit
     # End after the last whole line in the window. A line longer than a
     # chunk is cut at a character boundary instead.
-    if last >= 0:
-        return last
-    end = limit
+    last = raw.rfind(b"\n", start, limit)
+    return last + 1 if last >= 0 else _character_start(raw, limit)
+
+
+def _unicode_chunk_end(raw: bytes, start: int, limit: int) -> int:
+    """``_chunk_end`` counting a line at every str.splitlines boundary."""
+    last = -1
+    for count, match in enumerate(_LINE_BREAKS.finditer(raw, start, limit), start=1):
+        last = match.end()
+        if count == _CHUNK_LINES:
+            return last
+    if limit == len(raw):
+        return limit
+    return last if last >= 0 else _character_start(raw, limit)
+
+
+def _character_start(raw: bytes, end: int) -> int:
+    """The nearest UTF-8 character boundary at or before ``end``."""
     while raw[end] & 0xC0 == 0x80:
         end -= 1
     return end
