@@ -796,7 +796,7 @@ def _event_pairs(cli, raw):
                 key, (pos if step.get("state") == "ACTIVE" else None, seen)
             )
             assert original == seen, "conflicting tool update"
-            if step.get("state") != "DONE":
+            if step.get("state") not in {"DONE", "ERROR"}:
                 assert not tool.get("error") and not tool.get("output")
                 continue
             del pending[key]
@@ -811,6 +811,7 @@ def _workspace_access(tool, parameters, host, reviews, body):
     import shlex
 
     from heddle.gate.runners.review_scope import (
+        PATTERN_COMMANDS,
         named_words,
         resolve_name,
         reviews_access,
@@ -820,17 +821,19 @@ def _workspace_access(tool, parameters, host, reviews, body):
 
     protected = (reviews, host / "fixtures")
 
-    def ordinary(raw, cwd):
+    def ordinary(raw, cwd, *, recursive=True):
         path = resolve_name(raw, cwd)
         if path is None:
             return False
         for index, part in enumerate(path.parts):
             if any(symbol in part for symbol in "*?[{"):
+                recursive = True
                 path = Path(*path.parts[:index])
                 break
         path = path.resolve()
         return path.is_relative_to(host) and not any(
-            path.is_relative_to(excluded) or excluded.is_relative_to(path)
+            path.is_relative_to(excluded)
+            or (recursive and excluded.is_relative_to(path))
             for excluded in protected
         )
 
@@ -844,6 +847,7 @@ def _workspace_access(tool, parameters, host, reviews, body):
                 "file_path",
                 "path",
                 "searchpath",
+                "searchdirectory",
                 "directorypath",
                 "absolutepath",
                 "notebook_path",
@@ -854,7 +858,9 @@ def _workspace_access(tool, parameters, host, reviews, body):
             return ordinary(
                 parameters["pattern"], host / (parameters.get("path") or "")
             )
-        return bool(paths) and all(ordinary(p, host) for p in paths)
+        return bool(paths) and all(
+            ordinary(p, host, recursive=tool != "list_dir") for p in paths
+        )
 
     command = parameters.get("command") or parameters.get("CommandLine")
     if isinstance(command, list):
@@ -877,54 +883,132 @@ def _workspace_access(tool, parameters, host, reviews, body):
             return False
         program = Path(part.words[0].text).name
         args = [a.text for a in part.words[1:]]
+        recursive = True
+
+        # A filter can hide every filename from the final output. Check each
+        # producer against its own cwd, even when it also receives a pipe.
         if program == "find":
-            # Operands precede the expression. A name pattern is not a path.
             if any(v in {"-exec", "-execdir", "-fprint", "-ok"} for v in args):
                 return False
             assigned = []
             for arg in args:
-                if arg.startswith("-") or arg == "(":
+                if not assigned and arg in {"-H", "-L", "-P"}:
+                    continue
+                if arg.startswith("-") or arg in {"(", "!"}:
                     break
                 assigned.append(arg)
         elif program == "git" and args[:1] == ["status"]:
-            # Status output is subject to the same receipt and access checks.
             assigned = [v for v in args[1:] if not v.startswith("-")]
-        else:
-            words = list(part.words)
-            if program in {"rg", "grep"}:
-                # The CLI accepts these options on either side of the pattern.
-                it = iter(words[1:])
-                words = [words[0]]
-                for word in it:
-                    if word.text in {
-                        "-g",
-                        "--glob",
-                        "-t",
-                        "--type",
-                        "-m",
-                        "-C",
-                        "-A",
-                        "-B",
-                    }:
-                        next(it, None)
-                    else:
-                        words.append(word)
-            assigned = [v.text for v in named_words(tuple(words))]
-        if not assigned:
-            if (
-                part.piped
-                or program == "pwd"
-                or (
-                    program == "ls"
-                    and not any("-R" in arg or arg == "--recursive" for arg in args)
-                )
-                or (program == "git" and args[:1] == ["status"])
-            ):
+            # Normal status summarizes untracked directories. A request
+            # for individual files without a pathspec covers the whole repo.
+            if not assigned:
+                if any(
+                    v in {"--untracked-files", "--untracked-files=all"}
+                    or (_short_option(v, "u") and not v.endswith(("uno", "unormal")))
+                    for v in args[1:]
+                ):
+                    return False
                 continue
-            return False
-        if not all(ordinary(name, part.cwd) for name in assigned):
+        else:
+            words = part.words
+            git = program == "git"
+            if git:
+                if not args or args[0] not in {"ls-files", "grep"}:
+                    return False
+                words = words[1:]
+                program = words[0].text
+            if program in PATTERN_COMMANDS or program in {"ls", "ls-files"}:
+                words, inputs = _scope_words(words)
+                if not all(ordinary(name, part.cwd) for name in inputs):
+                    return False
+            assigned = [v.text for v in named_words(words) if v is not words[0]]
+            if program == "ls":
+                recursive = any(
+                    _short_option(v, "R")
+                    or (v.startswith("--rec") and "--recursive".startswith(v))
+                    for v in args
+                )
+            elif program == "cd":
+                recursive = False
+            elif not assigned:
+                if program == "pwd" or (
+                    part.piped and not git and _reads_stdin(program, args)
+                ):
+                    continue
+                if program not in PATTERN_COMMANDS and program != "ls-files":
+                    return False
+            elif program not in PATTERN_COMMANDS | _STREAM_FILTERS | {
+                "ls-files",
+                "echo",
+                "stat",
+                "file",
+            }:
+                # An unknown command's argument need not be a path at all.
+                return False
+        if not all(
+            ordinary(name, part.cwd, recursive=recursive) for name in assigned or ["."]
+        ):
             return False
     return bool(parts)
+
+
+def _short_option(arg, flag):
+    return arg.startswith("-") and not arg.startswith("--") and flag in arg[1:]
+
+
+def _reads_stdin(program, args):
+    """Only a genuine stream consumer can omit a filesystem root."""
+    if program == "rg":
+        return "--files" not in args
+    if program in {"grep", "egrep", "fgrep"}:
+        return not any(
+            _short_option(v, "r")
+            or _short_option(v, "R")
+            or v in {"--recursive", "--dereference-recursive"}
+            for v in args
+        )
+    return program in _STREAM_FILTERS
+
+
+_STREAM_FILTERS = frozenset("cat head tail sed wc sort uniq cut nl tr".split())
+_SEARCH_VALUES = frozenset(
+    "-g --glob --iglob --include --exclude --exclude-dir -t --type -T --type-not "
+    "-m --max-count -C --context -A --after-context -B --before-context "
+    "--max-depth --max-filesize --sort --sortr --threads -j --encoding".split()
+)
+_LIST_VALUES = frozenset(
+    "-I --ignore --hide --block-size --format --time-style --time "
+    "--quoting-style --indicator-style --sort -w --width".split()
+)
+
+
+def _scope_words(words):
+    """Separate filters and auxiliary inputs from the roots actually searched."""
+    listing = Path(words[0].text).name == "ls"
+    modifiers = _LIST_VALUES if listing else _SEARCH_VALUES
+    remaining = [words[0]]
+    inputs = []
+    args = iter(words[1:])
+    for word in args:
+        if word.text == "--":
+            remaining.extend([word, *args])
+            break
+        if word.text in modifiers:
+            next(args, None)
+            continue
+        remaining.append(word)
+        if listing:
+            continue
+        # Keep the option so named_words knows when no positional pattern
+        # is needed. A pattern file is a read, never a search root.
+        flag, equals, value = word.text.partition("=")
+        if flag in {"--file", "-f", "--ignore-file", "--exclude-from"}:
+            inputs.append(value if equals else next(args, word).text)
+        elif word.text.startswith("-f"):
+            inputs.append(word.text[2:])
+        elif word.text in {"-e", "--regexp"}:
+            remaining.append(next(args, word))
+    return tuple(remaining), inputs
 
 
 def _navigation_render(body, data, needed):

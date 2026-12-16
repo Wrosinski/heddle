@@ -456,6 +456,16 @@ def test_ac6_harness_workspace_and_ordered_index_branches(tmp_path):
         exercise([*records[:3], child[1], *records[4:]])
     for command in (
         "rg AC-3 tests/",
+        "rg -n --iglob '*.py' AC-3 tests/a.py",
+        "rg -n AC-3 tests/a.py --iglob '*.py'",
+        "rg -n AC-3 tests/a.py --iglob='*.py'",
+        "grep -rn --include '*.py' AC-3 tests",
+        "grep -rn AC-3 tests --include '*.py'",
+        "grep -rn AC-3 tests --include='*.py'",
+        "grep --exclude '*.log' -r AC-3 tests",
+        "grep -rn -e AC-3 tests --include '*.py'",
+        "cd tests && rg -n AC-3",
+        "cd tests && rg -n AC-3 --glob '*.py'",
         "rg -n -g '*.py' AC-3 tests/a.py",
         "rg -n AC-3 tests/a.py -g '*.py'",
         "cat tests/a.py | head",
@@ -815,7 +825,9 @@ def test_ac6_harness_interleaved_workspace_and_long_report(tmp_path):
 
 
 def test_ac6_harness_antigravity_done_does_not_establish_child_request(tmp_path):
-    parent, child = tmp_path / "index", tmp_path / "piece"
+    root = tmp_path / "reviews" / "attempt" / "private"
+    root.mkdir(parents=True)
+    parent, child = root / "index", root / "piece"
     parent.write_text("piece")
     child.write_text("entry")
 
@@ -839,10 +851,48 @@ def test_ac6_harness_antigravity_done_does_not_establish_child_request(tmp_path)
 
     def check(lines):
         live.directed_tools(
-            "antigravity", b"\n".join(lines), {parent, child}, parents={child: parent}
+            "antigravity",
+            b"\n".join(lines),
+            {parent, child},
+            parents={child: parent},
+            workspace=tmp_path,
         )
 
+    def workspace(tool, param, state, directory):
+        paths = {param: str(directory)}
+        if tool == "find_by_name":
+            paths["Pattern"] = "*.py"
+        result = dict(name=tool, parameters=paths)
+        if state == "ERROR":
+            result["error"] = {"message": "No such file"}
+        return json.dumps(
+            dict(
+                event="step_update",
+                step_update=dict(step_index=3, state=state, tool_info=result),
+            )
+        ).encode()
+
     check(records)
+    for tool, param, state in (
+        ("find_by_name", "SearchDirectory", "DONE"),
+        ("view_file", "AbsolutePath", "ERROR"),
+    ):
+        check(
+            [
+                *records[:2],
+                workspace(tool, param, state, tmp_path / "tests"),
+                *records[2:],
+            ]
+        )
+        for excluded in (root, tmp_path / "fixtures"):
+            with pytest.raises(AssertionError):
+                check(
+                    [
+                        *records[:2],
+                        workspace(tool, param, state, excluded),
+                        *records[2:],
+                    ]
+                )
     with pytest.raises(AssertionError, match="missing child request"):
         check([*records[:2], records[-1]])
     with pytest.raises(AssertionError, match="navigation order"):
@@ -893,9 +943,10 @@ def test_ac6_harness_visible_next_hop_is_a_complete_field(tmp_path):
 def test_ac6_harness_fixture_names_cannot_supply_receipts(tmp_path):
     from tests.live.test_compact_review_inputs_e2e import access_trace
 
-    root = tmp_path / "reviews" / "attempt" / "private"
+    root = tmp_path / "plans" / "feat" / "reviews" / "attempt" / "private"
     root.mkdir(parents=True)
     (tmp_path / "fixtures").mkdir()
+    (tmp_path / "tests").mkdir()
     index, leaf = root / "index", root / "leaf"
     index.write_text('{"path":"leaf"}')
     leaf.write_text('"fixtures/7951-aaaa11.txt"')
@@ -925,7 +976,63 @@ def test_ac6_harness_fixture_names_cannot_supply_receipts(tmp_path):
         )
         return trace["accessed"]
 
-    assert check([_codex("git status", "other", "clean")]) == ["leaf"]
+    # Keep the observer's final output identical. The scope of each
+    # upstream stage determines whether it could enumerate either tree.
+    for cmd in (
+        "ls -lR | grep -c '[.]txt$'",
+        "ls -l -R | head",
+        "ls --recursive . | head",
+        "ls -lR --ignore .git | wc -l",
+        "ls -I .git -Rl | head",
+        "ls --rec | wc -l",
+        "git ls-files --others | wc -l",
+        "cat tests/a.py | git grep AC-3 | wc -l",
+        "rg -f tests/patterns | head",
+        "grep -rn -f tests/patterns | wc -l",
+        "rg --files --ignore-file tests/example | head",
+        "rg --file=fixtures/patterns tests | head",
+        "cd tests && git status -uall | wc -l",
+        "rg --files --iglob '*.txt' | head",
+        "rg -n AC-3 --glob '*.txt' | wc -l",
+        "grep -rn AC-3 --include '*.txt' | head",
+        "cat tests/a.py | grep -r AC-3",
+        "cat tests/a.py | tree | head",
+        "ls -Ral . | wc -l",
+        "pwd | ls -alR | head",
+        "cat tests/a.py | find | wc -l",
+        "rg --files | wc -l",
+        "cd tests && ls -Rl .. | head",
+        "echo hello | rg --files | head",
+        "ls -R plans | head",
+        "find plans -name '*.md' | wc -l",
+        "git status --untracked-files=all | wc -l",
+    ):
+        with pytest.raises(AssertionError):
+            check([_codex(cmd, "other", "8000")])
+    for cmd in (
+        "ls",
+        "ls .",
+        "ls -la plans/feat",
+        "ls -lR tests | grep -c '[.]txt$'",
+        "ls -l -R tests | head",
+        "ls -lR --ignore .git tests | head",
+        "git ls-files --others tests | wc -l",
+        "git grep AC-3 -- tests | wc -l",
+        "rg -f tests/patterns tests | head",
+        "grep -rn -f tests/patterns tests | wc -l",
+        "rg --files --ignore-file tests/example tests | head",
+        "git status -uall -- tests",
+        "rg --files --iglob '*.py' tests | head",
+        "rg -n AC-3 --glob '*.py' tests | wc -l",
+        "grep -rn AC-3 --include '*.py' tests | head",
+        "cd tests && ls -Rl | head",
+        "cd tests && rg -n AC-3",
+        "cd tests && find -name '*.py'",
+        "git status",
+        "cat tests/a.py | head",
+        "cat tests/a.py | grep -c AC-3",
+    ):
+        assert check([_codex(cmd, "other", "8000")]) == ["leaf"], cmd
     for cmd, out in [
         (
             "rg --files -g '0019-*' -g '7951-*' fixtures",
