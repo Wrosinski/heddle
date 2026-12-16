@@ -340,6 +340,7 @@ tests/fixtures/invalid-states/unknown-top-level-key.yaml
 tests/fixtures/invalid-states/unparsable.yaml
 tests/fixtures/prompt-refinement-candidate.md
 tests/fixtures/pytest-inventory-current.txt.gz.b64
+tests/fixtures/review-session-inputs-v1.json
 tests/fixtures/scaffolds/brief.scaffold.md
 tests/fixtures/scaffolds/feature-spec.scaffold.md
 tests/fixtures/scaffolds/plan.scaffold.md
@@ -505,6 +506,10 @@ tests/gate/test_resource_resolution.py
 tests/gate/test_retired_vocabulary.py
 tests/gate/test_review_recommendations.py
 tests/gate/test_review_report_references.py
+tests/gate/test_review_session_antigravity.py
+tests/gate/test_review_session_claude.py
+tests/gate/test_review_session_codex.py
+tests/gate/test_review_session_inputs.py
 tests/gate/test_review_source_advisory.py
 tests/gate/test_robustness_hardening.py
 tests/gate/test_scaffold_primary_bindings.py
@@ -552,6 +557,7 @@ tests/live/test_antigravity_canary_e2e.py
 tests/live/test_autopilot_e2e.py
 tests/live/test_compact_review_inputs_e2e.py
 tests/live/test_identity_readiness_e2e.py
+tests/live/test_review_session_inputs_e2e.py
 tests/live/test_validation_e2e.py
 tests/live/test_verification_evidence_provenance_e2e.py
 tests/live/test_write_path_e2e.py
@@ -560,6 +566,10 @@ tests/proof_continuity_helpers.py
 tests/proof_runner.py
 tests/pytest_policy.py
 tests/readiness_helpers.py
+tests/review_session_input_helpers.py
+tests/review_session_live_helpers.py
+tests/review_session_trial_cases.py
+tests/review_session_trial_helpers.py
 tests/runtime/adoption_helpers.py
 tests/runtime/authoring_helpers.py
 tests/runtime/command_surface_fixture.py
@@ -650,6 +660,9 @@ tests/runtime/test_review_freshness.py
 tests/runtime/test_review_launch.py
 tests/runtime/test_review_recommendations.py
 tests/runtime/test_review_retention.py
+tests/runtime/test_review_session_inputs.py
+tests/runtime/test_review_session_inputs_installed.py
+tests/runtime/test_review_session_live_guard.py
 tests/runtime/test_reviewed_test_subject.py
 tests/runtime/test_revision_guards.py
 tests/runtime/test_run_gate_envelope.py
