@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
+from heddle.contracts.gate_execution import VALID_OVERRIDE_AXES
 from heddle.contracts.review_assignments import ArtifactRef
 
 # The runtime reaches baseline availability and the re-point through this seam.
@@ -26,8 +29,10 @@ from heddle.gate.diff import (
 from heddle.gate.results import (
     ReviewResult,
     bind_review_result,
+    decode_review_invocation,
     decode_review_result,
     serialize_review_result,
+    strict_json,
 )
 
 # The runtime compares a publication with the binding its launch's preparation
@@ -53,7 +58,7 @@ from heddle.gate.types import (
 from heddle.kernel.project_config import KernelError
 
 if TYPE_CHECKING:
-    from heddle.contracts.review_assignments import RetainedReview
+    from heddle.contracts.review_assignments import RetainedReview, ReviewAssignment
     from heddle.gate.results import ReviewInvocation as ReviewInvocation
     from heddle.gate.retained import CapturedReview as CapturedReview
     from heddle.kernel.model import FeatureSnapshot
@@ -67,6 +72,31 @@ MAX_GATE_ARTIFACT_BYTES = 8 * 1024 * 1024
 def artifact_identity(text: str) -> str:
     """Return SHA-256 over the exact UTF-8 bytes recorded for an artifact."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _recovery_entries(workspace: Path, *, attempt: Path | None = None) -> list[Path]:
+    """Only a missing initial reviews directory means there is no work to recover."""
+    directory = workspace / "reviews" if attempt is None else attempt
+    try:
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            if attempt is None:
+                return []
+            raise
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError("expected a directory with no symlink")
+        # Path.glob suppresses scan errors. Finish enumeration before using
+        # any candidate so a partial listing cannot authorize another launch.
+        with os.scandir(directory) as entries:
+            return sorted(directory / entry.name for entry in entries)
+    except OSError as error:
+        relative = directory.relative_to(workspace).as_posix()
+        raise KernelError(
+            code="workspace-invalid",
+            message=f"cannot scan {relative} for unrecorded reviews: {error}",
+            hint=f"restore read and traversal access to directory {relative} and retry",
+        ) from error
 
 
 def unrecorded_review_captures(
@@ -86,7 +116,9 @@ def unrecorded_review_captures(
     from heddle.gate.retained import MAX_CAPTURE_BYTES, decode_capture
 
     outcomes = []
-    for path in sorted((workspace / "reviews").glob("*.capture.json")):
+    for path in _recovery_entries(workspace):
+        if not path.name.endswith(".capture.json"):
+            continue
         relative = path.relative_to(workspace).as_posix()
         if relative in recorded_paths:
             continue
@@ -114,6 +146,203 @@ def unrecorded_review_captures(
     return tuple(outcomes)
 
 
+def _published_attempt(
+    workspace: Path, directory: Path, invocation: ReviewInvocation, publication: object
+) -> bool:
+    """Distinguish a crash after the create-only link from an incomplete attempt.
+
+    The ordinary publication scanners alone decide whether to reuse the result.
+    """
+    from heddle.gate.retained import MAX_CAPTURE_BYTES, decode_capture
+
+    if not isinstance(publication, dict):
+        return False
+    kind, digest = publication.get("kind"), publication.get("sha256")
+    if (
+        kind not in ("capture", "review")
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
+        return False
+    stem = directory.name.partition(".tmp.")[0]
+    path = directory.parent / f"{stem}.{digest}.{kind}.json"
+    try:
+        info = path.lstat()
+        if (info.st_dev, info.st_ino) != (
+            publication.get("device"),
+            publication.get("inode"),
+        ):
+            return False
+        _, text = read_contained_utf8_artifact(
+            workspace,
+            produced_path=path,
+            maximum=MAX_CAPTURE_BYTES if kind == "capture" else MAX_GATE_ARTIFACT_BYTES,
+        )
+        if artifact_identity(text) != digest:
+            return False
+        decode = decode_capture if kind == "capture" else decode_review_result
+        return decode(text.encode()).invocation == invocation
+    except (OSError, KernelError, ValueError):
+        return False
+
+
+def _review_attempt_markers(
+    workspace: Path,
+    *,
+    feature: str,
+    gate: str,
+    scope: str,
+    cli: str,
+    recorded_paths: set[str],
+) -> Iterator[tuple[Path, ReviewInvocation, dict[str, Any]]]:
+    """Read unrecorded launch markers without consuming recovery evidence."""
+    from heddle.gate.io import REPORTS_PENDING, gate_output_basename
+
+    # Other roles are running under independent locks and may clear their
+    # markers concurrently. Only inspect the role this caller locked.
+    basename = gate_output_basename(gate, None if scope == "feature" else scope, cli)
+    for directory in _recovery_entries(workspace):
+        if not directory.name.startswith(f"{basename}.tmp."):
+            continue
+        marker = directory / REPORTS_PENDING
+        relative = marker.relative_to(workspace).as_posix()
+        if relative in recorded_paths:
+            continue
+        if marker not in _recovery_entries(workspace, attempt=directory):
+            continue
+        _, text = read_contained_utf8_artifact(workspace, relative_path=relative)
+        try:
+            binding = strict_json(text.encode())
+            if not isinstance(binding.get("invocation"), dict):
+                raise ValueError("missing launch invocation")
+            invocation = decode_review_invocation(binding["invocation"])
+        except ValueError as error:
+            raise _artifact_error(
+                f"invalid report attempt {relative}: {error}"
+            ) from error
+        if (
+            invocation.feature == feature
+            and invocation.gate == gate
+            and invocation.scope == scope
+            and invocation.execution.cli == cli
+        ):
+            yield marker, invocation, binding
+
+
+def pending_review_attempt(
+    workspace: Path,
+    *,
+    feature: str,
+    assignment: ReviewAssignment,
+    recorded_paths: set[str],
+) -> tuple[Path, ReviewInvocation] | None:
+    """Find a launch awaiting recovery in this assignment's frozen round."""
+    frozen = assignment.rounds[-1]
+    for slot in frozen.slots:
+        for marker, invocation, binding in _review_attempt_markers(
+            workspace,
+            feature=feature,
+            gate=assignment.role,
+            scope=assignment.scope,
+            cli=slot.reviewer.cli,
+            recorded_paths=recorded_paths,
+        ):
+            if (
+                invocation.assignment_id == assignment.id
+                and invocation.round_number == frozen.number
+                and invocation.reviewer_slot == slot.name
+                and not _published_attempt(
+                    workspace, marker.parent, invocation, binding.get("publication")
+                )
+            ):
+                return marker.parent, invocation
+    return None
+
+
+def unverified_review_failure(
+    workspace: Path, *, prepared: PreparedGateRun, recorded_paths: set[str]
+) -> GateEngineFailure | None:
+    """Under the gate lock, recover a crashed attempt only as a failed run.
+
+    The marker identifies an attempt without a known durable publication.
+    Indexing it with the responses makes the next retry independent of them.
+    Never check regenerated copies on behalf of an earlier launch.
+    """
+    from heddle.gate.io import (
+        discard_optional_reports,
+        redact_text,
+        temporary_artifacts,
+        unredacted_stream,
+    )
+    from heddle.kernel.source_manifest import decode_source_evidence
+
+    for marker, invocation, binding in _review_attempt_markers(
+        workspace,
+        feature=prepared.feature,
+        gate=prepared.gate,
+        scope=prepared.scope,
+        cli=prepared.invocation.exec_config.cli,
+        recorded_paths=recorded_paths,
+    ):
+        directory = marker.parent
+        if _published_attempt(
+            workspace, directory, invocation, binding.get("publication")
+        ):
+            with suppress(OSError):
+                marker.unlink()
+            continue
+        if (
+            invocation.assignment_id != prepared.assignment_id
+            or invocation.round_number != prepared.round_number
+            or invocation.reviewer_slot != prepared.reviewer_slot
+        ):
+            continue
+        axes = binding.get("overridden_axes")
+        manifest = binding.get("basis_manifest")
+        if (
+            not isinstance(axes, list)
+            or not all(
+                isinstance(axis, str) and axis in VALID_OVERRIDE_AXES for axis in axes
+            )
+            or not isinstance(manifest, str)
+        ):
+            relative = marker.relative_to(workspace).as_posix()
+            raise _artifact_error(f"invalid report attempt launch evidence: {relative}")
+        basis = decode_source_evidence(manifest.encode())
+        scratch = temporary_artifacts(directory)
+        if unredacted_stream(scratch["raw_out"]):
+            del scratch["raw_out"]
+        warnings: list[str] = []
+        try:
+            discard_optional_reports(directory)
+        except OSError as error:
+            warnings.append(
+                f"Could not discard private reports for {directory.name}: "
+                f"{redact_text(str(error))}."
+            )
+        reports = _remaining_report_artifacts(workspace, directory, warnings)
+        paths = (marker, *scratch.values())
+        artifacts = _inventory_artifacts(
+            workspace, [(path, "temporary") for path in paths]
+        )
+        return GateEngineFailure(
+            gate_exit=1,
+            reason=(
+                "execution-failure: cannot establish completion and optional report "
+                f"integrity for interrupted attempt {directory.name}. Inspect the "
+                "preserved attempt and retry from verified inputs."
+                + "".join(f" {warning}" for warning in warnings)
+            ),
+            rerun_recommended=None,
+            structure_warnings=(),
+            artifacts=(*artifacts, *reports),
+            interrupted_invocation=invocation,
+            interrupted_basis_manifest=basis,
+            interrupted_explicit_axes=frozenset(axes),
+        )
+    return None
+
+
 def unrecorded_review_results(
     workspace: Path,
     *,
@@ -127,7 +356,9 @@ def unrecorded_review_results(
     from heddle.gate.validation import validate_review_content
 
     outcomes = []
-    for path in sorted((workspace / "reviews").glob("*.review.json")):
+    for path in _recovery_entries(workspace):
+        if not path.name.endswith(".review.json"):
+            continue
         relative = path.relative_to(workspace).as_posix()
         if relative in recorded_paths:
             continue
@@ -279,7 +510,10 @@ def read_contained_utf8_artifact(
     descriptors: list[int] = []
     try:
         directory_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
-        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        # A FIFO without a writer would otherwise block before the fstat check.
+        file_flags = (
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        )
         current = os.open(workspace_dir, directory_flags)
         descriptors.append(current)
         for part in parts[:-1]:
@@ -630,6 +864,45 @@ def machine_projection_from_result(result: ReviewResult) -> dict[str, Any]:
     }
 
 
+class ReviewDecodes:
+    """Share only the pure decode of exact canonical bytes during preparation."""
+
+    def __init__(self) -> None:
+        self._accepted: dict[str, tuple[str, ReviewResult] | None] = {}
+
+    @contextmanager
+    def reading(self, snapshot: FeatureSnapshot) -> Iterator[None]:
+        # Bound storage to one result per accepted source. A lock wait may
+        # change membership. Every reader still opens the file and checks the
+        # digest, event bindings and projection against its own snapshot.
+        self._accepted = {
+            source.run_id: self._accepted.get(source.run_id)
+            for source in snapshot.state.review_assignments.sources
+        }
+        token = _active_decodes.set(self)
+        try:
+            yield
+        finally:
+            _active_decodes.reset(token)
+
+    def clear(self) -> None:
+        self._accepted.clear()
+
+    def _decode(self, run_id: str, text: str) -> ReviewResult:
+        cached = self._accepted.get(run_id)
+        if cached is not None and cached[0] == text:
+            return cached[1]
+        result = decode_review_result(text.encode("utf-8"))
+        if run_id in self._accepted:
+            self._accepted[run_id] = (text, result)
+        return result
+
+
+_active_decodes: ContextVar[ReviewDecodes | None] = ContextVar(
+    "review_decodes", default=None
+)
+
+
 def retained_review_result(
     artifact_text: str,
     run: GateRun,
@@ -643,7 +916,12 @@ def retained_review_result(
     from heddle.gate.validation import validate_review_content
 
     try:
-        result = decode_review_result(artifact_text.encode("utf-8"))
+        decodes = _active_decodes.get()
+        result = (
+            decodes._decode(run.run_id, artifact_text)
+            if decodes is not None
+            else decode_review_result(artifact_text.encode("utf-8"))
+        )
         validate_review_content(
             result.content, version=result.invocation.output_contract_version
         )
@@ -708,6 +986,18 @@ def validate_review_replay(
             "canonical invocation binding differs from the exact prepared replay"
         )
     validate_review(result.content, prepared)
+
+
+@contextmanager
+def gate_lock_for_rebind(
+    workspace: Path, feature: str, gate: str, *, dry_run: bool
+) -> Iterator[None]:
+    """The policy writer holds the state lock, so it must never wait for a gate."""
+    from heddle.gate.io import gate_lock, role_lock_path
+
+    path = role_lock_path(workspace.parent, feature, gate)
+    with gate_lock(path, wait=False, read_only=dry_run):
+        yield
 
 
 @contextmanager
@@ -912,13 +1202,26 @@ def run_gate_for_runtime(
             structure_warnings=tuple(structure_warnings),
             artifacts=_emitted_gate_artifacts(context, summary, primary),
         )
+    reason = str(summary.reason or "execution-failure")
+    reports: tuple[ArtifactRef, ...] = ()
+    if summary.artifacts.prompt:
+        from heddle.gate.io import append_log
+
+        warnings: list[str] = []
+        reports = _remaining_report_artifacts(
+            _workspace_dir(context), Path(summary.artifacts.prompt).parent, warnings
+        )
+        for warning in warnings:
+            reason += f" {warning}"
+            if summary.artifacts.log:
+                append_log(Path(summary.artifacts.log), warning)
     failure_artifacts = _emitted_gate_artifacts(context, summary, None)
     return GateEngineFailure(
         gate_exit=gate_exit,
-        reason=str(summary.reason or "execution-failure"),
+        reason=reason,
         rerun_recommended=rerun,
         structure_warnings=tuple(structure_warnings),
-        artifacts=failure_artifacts,
+        artifacts=(*failure_artifacts, *reports),
     )
 
 
@@ -1047,6 +1350,63 @@ def _emitted_gate_artifacts(
     ):
         if raw:
             candidates.append((Path(raw), role))
+    if produced.prompt:
+        from heddle.gate.io import REPORTS_PENDING
+
+        directory = Path(produced.prompt).parent
+        candidates.append((directory / REPORTS_PENDING, "temporary"))
+    return _inventory_artifacts(workspace, candidates)
+
+
+def _remaining_report_artifacts(
+    workspace: Path, directory: Path, warnings: list[str]
+) -> tuple[ArtifactRef, ...]:
+    """Keep readable private files even when cleanup or another file failed."""
+    from heddle.gate.io import (
+        REPORTS_DIR,
+        open_report_directory,
+        open_report_file,
+        redact_text,
+    )
+
+    reports: list[ArtifactRef] = []
+    try:
+        with open_report_directory(directory) as descriptor:
+            root = (
+                directory.resolve(strict=True).relative_to(
+                    workspace.resolve(strict=True)
+                )
+                / REPORTS_DIR
+            )
+            for name in sorted(os.listdir(descriptor)):
+                relative = (root / name).as_posix()
+                try:
+                    with open_report_file(descriptor, name) as stream:
+                        reports.append(_stream_artifact(stream, relative, "temporary"))
+                except OSError as error:
+                    warnings.append(
+                        redact_text(f"Could not inventory {relative}: {error}.")
+                    )
+    except FileNotFoundError:
+        pass  # The private directory was removed.
+    except (OSError, ValueError) as error:
+        warnings.append(
+            redact_text(f"Could not inventory {directory.name}/{REPORTS_DIR}: {error}.")
+        )
+    return tuple(reports)
+
+
+def _stream_artifact(stream: BinaryIO, relative: str, role: str) -> ArtifactRef:
+    mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
+    digest = hashlib.sha256()
+    while block := stream.read(1024 * 1024):
+        digest.update(block)
+    return ArtifactRef(relative, digest.hexdigest(), cast(Any, role), mode=mode)
+
+
+def _inventory_artifacts(
+    workspace: Path, candidates: list[tuple[Path, str]]
+) -> tuple[ArtifactRef, ...]:
     inventory: list[ArtifactRef] = []
     by_path: dict[str, ArtifactRef] = {}
     for path, role in candidates:
@@ -1069,16 +1429,10 @@ def _emitted_gate_artifacts(
         try:
             with os.fdopen(descriptor, "rb") as stream:
                 descriptor = -1
-                content = stream.read()
+                reference = _stream_artifact(stream, relative, role)
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
-        reference = ArtifactRef(
-            relative,
-            hashlib.sha256(content).hexdigest(),
-            cast(Any, role),
-            mode=stat.S_IMODE(metadata.st_mode),
-        )
         previous = by_path.get(relative)
         if previous is not None:
             if previous.sha256 != reference.sha256:

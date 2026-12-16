@@ -124,9 +124,14 @@ def delivered_targets(text):
     """The verification targets a reviewer invocation was told to account for."""
     import json
 
-    index = text.find(TARGET_MARKER)
-    assert index >= 0, "FAIL AC-4: the invocation carries no verification targets"
-    targets, _end = json.JSONDecoder().raw_decode(text[index + len(TARGET_MARKER) :])
+    _, marker, history = text.partition("===== BEGIN COMPACT REVIEW HISTORY =====\n")
+    if marker:
+        ledger, _ = json.JSONDecoder().raw_decode(history)
+        targets = ledger["required_prior_references"]
+    else:
+        _, marker, legacy = text.partition(TARGET_MARKER)
+        assert marker, "FAIL AC-4: the invocation carries no verification targets"
+        targets, _ = json.JSONDecoder().raw_decode(legacy)
     return [tuple(target) for target in targets]
 
 

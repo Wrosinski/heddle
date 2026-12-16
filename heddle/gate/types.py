@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 if TYPE_CHECKING:
     from heddle.gate.input_navigation import CaptureRoute
-    from heddle.gate.results import ReviewOutputContract, ReviewResult
+    from heddle.gate.results import ReviewInvocation, ReviewOutputContract, ReviewResult
     from heddle.gate.retained import CapturedReview
     from heddle.kernel.source_manifest import SourceEvidence
     from heddle.kernel.state import SourceBaseline
@@ -143,6 +143,9 @@ class GateEngineFailure:
     rerun_recommended: bool | None
     structure_warnings: tuple[str, ...]
     artifacts: tuple[ArtifactRef, ...] = ()
+    interrupted_invocation: ReviewInvocation | None = None
+    interrupted_basis_manifest: SourceEvidence | None = None
+    interrupted_explicit_axes: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.gate_exit == 0:
@@ -422,6 +425,9 @@ class PreparedGateRun:
     # transport.stdin alone; None on every other lane. A pure function of the
     # capture, so the capture's identities cover it.
     antigravity_route: CaptureRoute | None = None
+    # Character offset of the opening JSON quote reserved for the private
+    # report root. Only this span of the logical stdin is bound at launch.
+    optional_root_offset: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "runtime_sections", tuple(self.runtime_sections))
@@ -519,6 +525,9 @@ class GateContext:
     assignment_round: AssignmentRound | None = None
     reviewer_slot: str | None = None
     required_prior_references: tuple[tuple[str, str], ...] | None = None
+    # Current closure can reopen a prior concern after the round's targets
+    # were frozen. It affects evidence selection only.
+    current_open_references: tuple[tuple[str, str], ...] | None = None
 
 
 @dataclass(frozen=True)

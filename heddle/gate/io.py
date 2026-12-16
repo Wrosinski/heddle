@@ -13,12 +13,14 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import BinaryIO, Literal
 
 from heddle.gate.cli import GateArgs
-from heddle.gate.types import GateContext
+from heddle.gate.input_navigation import optional_report_files
+from heddle.gate.results import bind_review_invocation, canonical_json
+from heddle.gate.types import GateContext, PreparedGateRun
 from heddle.io.process import (
     LAUNCH_TOKEN_ENV,
     ProcessIdentity,
@@ -34,6 +36,7 @@ from heddle.kernel.locking import (
     exclusive_descriptor_lock,
 )
 from heddle.kernel.project_config import KernelError
+from heddle.kernel.source_manifest import encode_source_evidence
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,8 @@ class SummaryEmitter:
 IMPL_REVIEW_GATES = {"peer-review-sequential"}
 STALE_TEMP_DIR_MAX_AGE_SECONDS = 48 * 60 * 60
 _REVIEWS_TEMP_IGNORE_ENTRIES = ("*.tmp.*/", ".*.tmp")
+REPORTS_PENDING = "reports.pending"
+REPORTS_DIR = "reports"
 
 
 def build_output_name(ctx: GateContext, args: GateArgs) -> str:
@@ -106,24 +111,29 @@ def _output_basename(
     *,
     include_cli: bool = True,
 ) -> str:
+    return gate_output_basename(
+        ctx.gate_type.name,
+        ctx.milestone if ctx.gate_type.milestone_output_naming else None,
+        args.cli if include_cli else None,
+    )
+
+
+def gate_output_basename(gate: str, milestone: str | None, cli: str | None) -> str:
     """Feature-prefix-free artifact basename: ``<gate>[-m<N>][.<cli>]``.
     Native artifacts live inside the feature's own ``reviews/`` directory,
     so the feature prefix would be redundant there — matching the shape the
     fixture corpus pins."""
-    if ctx.gate_type.name in IMPL_REVIEW_GATES:
-        name = "impl-review"
-    else:
-        name = ctx.gate_type.name
-    if ctx.gate_type.milestone_output_naming and ctx.milestone:
+    name = "impl-review" if gate in IMPL_REVIEW_GATES else gate
+    if milestone:
         # Kernel milestone ids already carry the "m"; legacy
         # frontmatter carried the bare number ("2"). Normalize so neither
         # source yields "-mm2".
-        token = str(ctx.milestone)
+        token = str(milestone)
         if not token.startswith("m"):
             token = f"m{token}"
         name = f"{name}-{token}"
-    if include_cli and args.cli != "claude":
-        name = f"{name}.{args.cli}"
+    if cli and cli != "claude":
+        name = f"{name}.{cli}"
     return name
 
 
@@ -150,11 +160,14 @@ def build_gate_lock_path(ctx: GateContext, args: GateArgs) -> Path:
         if ctx.workspace_dir is not None
         else ctx.repo_root / "plans"
     )
+    return role_lock_path(plans_root, ctx.feature, ctx.gate_type.name)
+
+
+def role_lock_path(plans_root: Path, feature: str, gate: str) -> Path:
     # Exclusion is deliberately broader than artifact naming.  One feature and
     # gate type share a lock across scope, milestone, reviewer, model, CLI and
     # slot changes so mutable identity cannot create same-role overlap.
-    lock_name = f"{ctx.feature}.{ctx.gate_type.name}"
-    return plans_root / LOCKS_DIRNAME / f"{lock_name}.lock"
+    return plans_root / LOCKS_DIRNAME / f"{feature}.{gate}.lock"
 
 
 def reviews_dir(ctx: GateContext) -> Path:
@@ -183,14 +196,27 @@ def gate_artifact_location(ctx: GateContext, args: GateArgs) -> tuple[Path, str]
 
 
 @contextmanager
-def gate_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ensure_lock_ignore(path.parent / ".gitignore")
-    with path.open("a+", encoding="utf-8") as handle:
-        with exclusive_descriptor_lock(
-            handle.fileno(),
-            on_wait=lambda: _emit_gate_lock_wait(path),
-        ):
+def gate_lock(
+    path: Path, *, wait: bool = True, read_only: bool = False
+) -> Iterator[None]:
+    def on_wait() -> None:
+        if not wait:
+            raise KernelError(
+                code="workspace-invalid",
+                message=f"review is active for {path.stem}",
+                hint="retry after the review finishes and the state is recorded",
+            )
+        _emit_gate_lock_wait(path)
+
+    if read_only:
+        if not path.exists():
+            yield
+            return
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_lock_ignore(path.parent / ".gitignore")
+    with path.open("r" if read_only else "a+", encoding="utf-8") as handle:
+        with exclusive_descriptor_lock(handle.fileno(), on_wait=on_wait):
             yield
 
 
@@ -265,11 +291,29 @@ def _ensure_lock_ignore(ignore: Path) -> None:
                 ) from error
 
 
+def temporary_artifacts(temp_dir: Path) -> dict[str, Path]:
+    """Known scratch files eligible for inventory, including after a worker crash."""
+    return {
+        "prompt": temp_dir / "prompt.md",
+        "raw_out": temp_dir / "raw.out",
+        "last_message": temp_dir / "last-message.txt",
+        "json_message": temp_dir / "json-message.txt",
+        "filtered_jsonl": temp_dir / "events.jsonl",
+        "command_output": temp_dir / "command-output.txt",
+    }
+
+
 def build_gate_paths(
     ctx: GateContext, args: GateArgs, *, truncate_log: bool = True
 ) -> GatePaths:
     artifact_dir, output_name = gate_artifact_location(ctx, args)
     artifact_dir.mkdir(parents=True, exist_ok=True)
+    if ctx.workspace_dir is not None and artifact_dir.is_symlink():
+        raise KernelError(
+            code="workspace-invalid",
+            message="the review directory cannot be a symbolic link",
+            hint="restore the feature's own reviews directory and retry",
+        )
     for entry in _REVIEWS_TEMP_IGNORE_ENTRIES:
         _ensure_ignore_entry(artifact_dir / ".gitignore", entry)
     # The recovery pass runs first and alone decides which launch directories
@@ -291,12 +335,7 @@ def build_gate_paths(
     summary = output.with_suffix(".gate-summary.json")
     previous_output = _backup_path(output, ".prev.md")
     previous_summary = _backup_path(summary, ".prev.gate-summary.json")
-    prompt = temp_dir / "prompt.md"
-    raw_out = temp_dir / "raw.out"
-    last_message = temp_dir / "last-message.txt"
-    json_message = temp_dir / "json-message.txt"
-    filtered_jsonl = temp_dir / "events.jsonl"
-    command_output = temp_dir / "command-output.txt"
+    scratch = temporary_artifacts(temp_dir)
 
     if truncate_log:
         log.write_text("")
@@ -305,12 +344,12 @@ def build_gate_paths(
         output=output,
         log=log,
         summary=summary,
-        prompt=prompt,
-        raw_out=raw_out,
-        last_message=last_message,
-        json_message=json_message,
-        filtered_jsonl=filtered_jsonl,
-        command_output=command_output,
+        prompt=scratch["prompt"],
+        raw_out=scratch["raw_out"],
+        last_message=scratch["last_message"],
+        json_message=scratch["json_message"],
+        filtered_jsonl=scratch["filtered_jsonl"],
+        command_output=scratch["command_output"],
         temp_dir=temp_dir,
         previous_output=previous_output,
         previous_summary=previous_summary,
@@ -369,6 +408,116 @@ def cleanup_temp_dir(paths: GatePaths) -> None:
     shutil.rmtree(paths.temp_dir, ignore_errors=True)
 
 
+class OptionalReportError(Exception):
+    """A failure confined to the private report inputs."""
+
+
+@contextmanager
+def optional_report_operation() -> Iterator[None]:
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        raise OptionalReportError(str(error)) from error
+
+
+def write_report_marker(
+    directory: Path,
+    prepared: PreparedGateRun,
+    publication: dict[str, str | int] | None = None,
+) -> None:
+    """Preserve the launch's own identity even when later inputs have changed."""
+    manifest = prepared.reviewer_basis_manifest
+    data = {
+        "invocation": asdict(bind_review_invocation(prepared, prepared.feature)),
+        "overridden_axes": sorted(prepared.invocation.explicit_axes),
+        "basis_manifest": encode_source_evidence(manifest).decode()
+        if manifest
+        else None,
+        "publication": publication,
+    }
+    atomic_write_text(directory / REPORTS_PENDING, canonical_json(data).decode())
+
+
+def _report_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]]:
+    for number, report in enumerate(prepared.prior_reviews, start=1):
+        for name, data in optional_report_files(number, report.content.encode()):
+            yield report.run_id, name, data
+
+
+def publish_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
+    """Write only generated filenames in this attempt's newly created directory."""
+    for source, name, data in _report_files(prepared):
+        try:
+            with (paths.temp_dir / REPORTS_DIR / name).open("xb") as stream:
+                stream.write(data)
+        except OSError as error:
+            raise OSError(f"{source} ({name}): {error}") from error
+
+
+def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
+    """Compare bounded, regular-file reads with the physical launch plan."""
+    with open_report_file(None, str(path)) as stream:
+        if stream.read(len(expected) + 1) != expected:
+            raise ValueError(f"{label} changed ({path.name})")
+
+
+def verify_optional_reports(
+    paths: GatePaths, prepared: PreparedGateRun, *, staged: bool = True
+) -> None:
+    """Compare every piece and pointer with its frozen source, including unread ones."""
+    if prepared.optional_root_offset is None:
+        return
+    with (
+        optional_report_operation(),
+        open_report_directory(paths.temp_dir) as directory,
+    ):
+        if staged:
+            verify_staged_input(
+                paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"
+            )
+        for source, name, data in _report_files(prepared):
+            try:
+                with open_report_file(directory, name) as stream:
+                    if stream.read(len(data) + 1) != data:
+                        raise OSError("bytes differ from the frozen source")
+            except OSError as error:
+                raise OSError(f"{source} ({name}): {error}") from error
+
+
+@contextmanager
+def open_report_directory(temp_dir: Path) -> Iterator[int]:
+    if temp_dir.is_symlink():
+        raise OSError("the attempt directory was replaced by a link")
+    directory = os.open(
+        temp_dir / REPORTS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def open_report_file(directory: int | None, name: str) -> Iterator[BinaryIO]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("expected a private regular file")
+        yield stream
+
+
+def discard_optional_reports(temp_dir: Path) -> None:
+    """Leave response artifacts intact, even if an input was replaced by a link."""
+    if temp_dir.is_symlink():
+        raise OSError("the attempt directory was replaced by a link")
+    directory = temp_dir / REPORTS_DIR
+    if directory.is_symlink():
+        directory.unlink()
+    elif directory.exists():
+        shutil.rmtree(directory)
+
+
 def cleanup_previous_artifacts(paths: GatePaths) -> None:
     for candidate in (paths.previous_output, paths.previous_summary):
         if candidate is None:
@@ -395,11 +544,26 @@ def publish_review_result(
     *,
     workspace: Path,
     kind: Literal["review", "capture"] = "review",
+    prepared: PreparedGateRun | None = None,
 ) -> tuple[GatePaths, tuple[str, ...]]:
     """Publish immutable review/capture JSON; views never own acceptance."""
     output, published_view, warnings = publish_review_artifact(
-        paths.output, canonical, view, workspace=workspace, kind=kind
+        paths.output,
+        canonical,
+        view,
+        workspace=workspace,
+        kind=kind,
+        report_attempt=(paths.temp_dir, prepared)
+        if prepared is not None and prepared.optional_root_offset is not None
+        else None,
     )
+    # Publication is the first durable evidence of the original integrity
+    # check. An interruption before this point must leave the marker intact.
+    try:
+        (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
+    except OSError as error:
+        # The result is durable. Inventory the marker with its other scratch.
+        warnings += (f"could not clear the report attempt marker: {error}",)
     views = (
         (*paths.published_views, published_view)
         if published_view is not None
@@ -423,6 +587,7 @@ def publish_review_artifact(
     *,
     workspace: Path,
     kind: Literal["review", "capture"] = "review",
+    report_attempt: tuple[Path, PreparedGateRun] | None = None,
 ) -> tuple[Path, Path | None, tuple[str, ...]]:
     """One create-only publisher for runner and native interpretation artifacts."""
     parent = output.parent
@@ -463,6 +628,19 @@ def publish_review_artifact(
                     stream.write(payload)
                     stream.flush()
                     os.fsync(stream.fileno())
+            if report_attempt is not None:
+                # The create-only link will share this identity. A prior or
+                # later attempt with identical bytes cannot satisfy this marker.
+                info = os.stat(staged[0], dir_fd=directory, follow_symlinks=False)
+                write_report_marker(
+                    *report_attempt,
+                    {
+                        "kind": kind,
+                        "sha256": digest,
+                        "device": info.st_dev,
+                        "inode": info.st_ino,
+                    },
+                )
             try:
                 os.link(
                     staged[0],
@@ -587,7 +765,11 @@ def cleanup_stale_temp_dirs(
     cutoff = (time.time() if now is None else now) - STALE_TEMP_DIR_MAX_AGE_SECONDS
     removed = 0
     for candidate in plans_dir.glob("*.tmp.*"):
-        if not candidate.is_dir() or candidate.name in retained:
+        if (
+            not candidate.is_dir()
+            or candidate.name in retained
+            or (candidate / REPORTS_PENDING).exists()
+        ):
             continue
         try:
             if candidate.stat().st_mtime >= cutoff:

@@ -106,6 +106,17 @@ def _bytes(value: bytes | None) -> dict[str, Any] | None:
     }
 
 
+def _captured_source(prior: PriorReviewArtifact) -> str:
+    """The v1 canonical representation must reproduce the exact indexed bytes."""
+    canonical = serialize_review_result(prior.result).decode("utf-8")
+    if canonical != prior.content:
+        raise ValueError(
+            f"prior review {prior.run_id} differs from its canonical bytes; "
+            "restore the recorded source and retry"
+        )
+    return canonical
+
+
 def serialize_capture(capture: CapturedReview) -> bytes:
     targets = capture.validation.required_prior_references
     value = {
@@ -124,7 +135,7 @@ def serialize_capture(capture: CapturedReview) -> bytes:
                     "run_id": prior.run_id,
                     "path": prior.path,
                     "input_hash": prior.input_hash,
-                    "result": serialize_review_result(prior.result).decode("utf-8"),
+                    "result": _captured_source(prior),
                 }
                 for prior in capture.validation.prior_reviews
             ],

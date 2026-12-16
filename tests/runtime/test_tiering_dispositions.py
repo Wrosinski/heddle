@@ -8,7 +8,7 @@ from collections import Counter
 import pytest
 import yaml
 
-from tests.operational_model_helpers import read
+from tests.operational_model_helpers import read, write
 from tests.structured_review_helpers import finding
 from tests.tiering_helpers import (
     ASTRA,
@@ -2507,6 +2507,76 @@ def test_policy_amendment_cannot_move_a_pending_stop_to_another_round(
     )
     assert resolution.ok, resolution.to_envelope()
     assert open_round(path).ok
+
+
+def _open_second_round(tmp_path, monkeypatch, run_cli):
+    """Round 1 on the codex primary finds SP-I1; round 2 opens to verify it."""
+    _host, path = current_host(tmp_path, monkeypatch)
+
+    def report(cli, _prompt):
+        items = [finding("SP-I1", classification="implement")] if cli == "codex" else []
+        return review_content(findings=items)
+
+    calls = provider_transport(monkeypatch, report)
+    code, first = gate_command(run_cli, "run-gate", "spec-review")
+    assert code in (0, 4), first
+    origin = runs(path)[0]["run_id"]
+    recorded = dispose(
+        path,
+        [
+            disposition(origin, status="retained"),
+            disposition(origin, "@coverage", status="settled"),
+        ],
+    )
+    assert recorded.ok, recorded.to_envelope()
+    assert open_round(path, reason="Verify the open primary concern").ok
+    return path, calls
+
+
+def _spec_review_rounds(path):
+    (assignment,) = read(path)["review_assignments"]["assignments"]
+    return assignment["rounds"]
+
+
+@pytest.mark.parametrize("route", ["amendment", "retry-of-an-earlier-amendment"])
+def test_an_amendment_moves_a_round_no_reviewer_has_started_to_its_reviewer(
+    route, tmp_path, monkeypatch, run_cli
+):
+    path, calls = _open_second_round(tmp_path, monkeypatch, run_cli)
+    frozen = _spec_review_rounds(path)[1]
+    assert amend(path, entry("spec-review", primary=OPUS), revision=2).ok
+    if route == "retry-of-an-earlier-amendment":
+        # The stored shape an amendment left before it moved unstarted rounds:
+        # revision 2 confirmed, round 2 still frozen at revision 1.
+        state = read(path)
+        state["review_assignments"]["assignments"][0]["rounds"][1] = frozen
+        write(path, state)
+        assert amend(path, entry("spec-review", primary=OPUS), revision=2).ok
+
+    second = _spec_review_rounds(path)[1]
+    assert second["policy_revision"] == 2
+    assert second["slots"] == [{"name": "primary", "reviewer": OPUS}]
+    code, result = gate_command(run_cli, "run-gate", "spec-review")
+    assert code in (0, 4), result
+    assert [call[0] for call in calls] == ["codex", "claude"]
+    invocation = result["data"]["invocation"]
+    assert (invocation["round_number"], invocation["reviewer_slot"]) == (2, "primary")
+    assert invocation["execution"]["model"] == "claude-opus-5-5"
+
+
+def test_an_amendment_leaves_a_started_round_on_its_frozen_reviewer(
+    tmp_path, monkeypatch, run_cli
+):
+    path, calls = _open_second_round(tmp_path, monkeypatch, run_cli)
+    code, result = gate_command(run_cli, "run-gate", "spec-review")
+    assert code in (0, 4), result
+    frozen = _spec_review_rounds(path)[1]
+    assert amend(path, entry("spec-review", primary=OPUS), revision=2).ok
+    second = _spec_review_rounds(path)[1]
+    assert second == frozen
+    assert second["policy_revision"] == 1
+    assert second["slots"] == [{"name": "primary", "reviewer": ASTRA}]
+    assert [call[0] for call in calls] == ["codex", "codex"]
 
 
 def test_ac4_native_amendments_keep_consumption_and_only_explicit_increase_adds_budget(

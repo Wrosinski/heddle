@@ -8,7 +8,7 @@ To enter a feature-work session:
 2. Follow the `next_actions` it returns.
 3. Run `heddle kickoff` only when `orient` routes there.
 
-A review session, which Heddle marks with `HEDDLE_AGENT_SESSION=gate`, is not a feature-work session: Heddle runs and records the review itself, so never run `heddle` in one.
+A review session, which Heddle marks with `HEDDLE_AGENT_SESSION=gate`, is not a feature-work session: Heddle runs and records the review itself, so never run `heddle` in one. Under the feature's `reviews/` directory, read only the inputs Heddle names for this run, including indexed optional reports. Never list or search the tree or open sibling outputs, archives or files from other attempts.
 
 <!-- heddle:end session-entry -->
 

@@ -10,11 +10,15 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 from typing import Literal
 
 CODEX_INLINE_LIMIT = 1_048_576
+# Reserve the same number of ASCII characters and bytes for every launch.
+# The random attempt directory never participates in logical input identity.
+OPTIONAL_ROOT = "run-local-reports".ljust(1024)
 # agy delivers at most 192,000 bytes of its wrapped message (a 15-byte header,
 # the content and a trailer of about 400 bytes). Content up to this many UTF-8
 # bytes is sent inline with margin to spare.
@@ -102,6 +106,57 @@ def navigation_index(text: str, diff_text: str) -> bytes:
         )
         + "\n"
     ).encode("ascii")
+
+
+def optional_report_locator(number: int) -> str:
+    """The one-based manifest order determines every filename, never report data."""
+    return f"report-{number}.json"
+
+
+def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]]:
+    """Expose one report in independently readable pieces plus its own index."""
+    pieces = []
+    for part, chunk in enumerate(_chunk_plan(raw), start=1):
+        name = f"report-{number}-{part}.txt"
+        pieces.append({"path": name, "sha256": chunk.sha256})
+        yield name, raw[chunk.start : chunk.end]
+    index = json.dumps({"pieces": pieces}, separators=(",", ":"))
+    yield optional_report_locator(number), index.encode("ascii")
+
+
+def bind_optional_root(
+    text: str, offset: int, directory: PurePath, checkout: PurePath
+) -> str:
+    """Bind only the reserved JSON span, keeping character and byte counts."""
+    reserved = json.dumps(OPTIONAL_ROOT)
+    if not text.startswith(reserved, offset):
+        raise ValueError("the prepared report directory binding is missing")
+    # Keep ordinary paths absolute. A checkout or a custom plans root can
+    # expand far beyond the reservation under ASCII JSON escaping. The last
+    # form contains only reviews/<generated attempt>/reports.
+    workspace = directory.parents[2]
+    for base, label in (
+        (None, ""),
+        (checkout, "Resolve root from the checkout root containing .heddle.yaml."),
+        (
+            workspace,
+            "Resolve root from this feature's workspace containing state.yaml.",
+        ),
+    ):
+        if base is not None and not directory.is_relative_to(base):
+            continue
+        path = directory if base is None else directory.relative_to(base)
+        # Escape agy's framing characters even in a checkout directory name.
+        root = json.dumps(str(path), ensure_ascii=True).replace("<", r"\u003c")
+        if label:
+            root += ', "root_base": ' + json.dumps(label)
+        if len(root) <= len(reserved):
+            return (
+                text[:offset]
+                + root.ljust(len(reserved))
+                + text[offset + len(reserved) :]
+            )
+    raise ValueError("the generated report locator exceeds the reserved space")
 
 
 def _sections(captured: bytes, diff: bytes) -> list[tuple[int, int, str, str | None]]:

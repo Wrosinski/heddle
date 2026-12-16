@@ -14,6 +14,19 @@ Rerun the recorded verification scope when fresh proof is required; never restam
 old bytes or edit the reference by hand. A v8 workspace is unsupported by the
 current runtime and must remain with its compatible pinned supervisor.
 
+If preparation returns `antigravity-input-too-large`, no provider started
+in that batch. The diagnostic splits the required UTF-8 bytes between the
+ledger and everything else, including the report index and required diff.
+Optional report bodies are outside the 250,000-byte limit. Mandatory chunks
+still count. Use `heddle show-prompt` to reproduce the refusal without a launch.
+Check the required diff and selected sources. For an unstarted round,
+obtain approval for another lane and amend the feature policy as directed.
+If Heddle identifies a pending attempt, run the original slot to recover
+it first. A completed response can still need recording or interpretation.
+Once a round has a recorded attempt, its reviewers stay fixed. Reduce
+editable input such as a verbose template while preserving every required
+source and duty. Preview again before retrying.
+
 ## Exit status of a recorded round
 
 `heddle run-gate` and `heddle run-gates` return `ok: true` once a round is
@@ -270,6 +283,16 @@ separate native stop-resolution and round-open route afterward.
 
 **Remedy:** Correct the reported local or provider failure, verify prerequisites, and retry the same gate configuration.
 
+When the message names an optional report or interrupted attempt, inspect
+the recorded failure and restore the original source if damaged. Heddle
+checks every private copy before launch and after return, even when the
+reviewer opens none. A response without a verified completion is evidence
+of the attempt only. Preserve it for diagnosis. Recreating files cannot
+qualify that response for interpretation. Follow the retry action for the
+failed reviewer. A recorded peer keeps its result. If Heddle could not
+inventory private files, restore local access to the named attempt
+directory and preserve the original diagnostic for inspection.
+
 ## `unsupported-model`
 
 **Status:** emitted
@@ -433,6 +456,11 @@ separate native stop-resolution and round-open route afterward.
 ## `out-of-scope-access`
 
 **Status:** emitted
+
+The check includes literal paths inside a tool command, even in a quoted
+example or a script for a disposable test. Use the existing synthetic
+fixtures to exercise protected paths without naming them in commands.
+Run only the tests authorized for the review.
 
 **Evidence:** The reviewer reached outside its review, and the gate log names the access. On every lane this covers naming or reading other review artifacts under the feature's `reviews/` directory. On the Antigravity lane it also covers agy's data directory, recursive searches rooted at `/`, `~`, `$HOME` or `/home`, running `heddle` by name, path or module, running a process-inspection command, and any denied action in the result's `denied_actions` (the lane's only deny rule is on agy's data directory). No retry or fallback follows.
 

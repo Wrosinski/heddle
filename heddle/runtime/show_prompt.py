@@ -13,6 +13,7 @@ read surface — the runtime write-seam allowlist gains no entry.
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,14 +22,21 @@ from typing import Any, cast
 
 from heddle.contracts import operations as ops
 from heddle.contracts.result import ExitCode, HeddleError, HeddleResult
+from heddle.contracts.review_assignments import AssignmentSource
 from heddle.gate import entry
 from heddle.gate.cli import resolve_gate_execution
-from heddle.gate.preparation import input_contract_for
+from heddle.gate.preparation import delivery_route, input_contract_for
 from heddle.gate.prompt import resolve_gate_prompt
 from heddle.gate.registry import GATES
-from heddle.gate.types import GateContext, GateInvocationOverrides, GateType
+from heddle.gate.types import (
+    GateContext,
+    GateInvocationOverrides,
+    GateType,
+    PreparedGateRun,
+)
 from heddle.kernel.model import is_terminal
 from heddle.kernel.project_config import KernelError, load_project_config_from_cwd
+from heddle.kernel.source_manifest import ObservedPath
 from heddle.runtime.cli_args import parse_gate_options
 from heddle.runtime.diagnostics import envelope_diagnostics, kernel_error_result
 from heddle.runtime.feature_context import (
@@ -106,6 +114,100 @@ def _parse(rest: list[str]) -> tuple[_Parsed | None, HeddleResult | None]:
     )
 
 
+def _delivery_projection(prepared: PreparedGateRun) -> dict[str, str | int]:
+    """Measure the capture before CLI framing and each indexed source once."""
+    transport = prepared.transport
+    optional = (
+        prepared.prior_reviews if prepared.optional_root_offset is not None else ()
+    )
+    return {
+        "route": delivery_route(prepared),
+        "required_bytes": len(transport.stdin.encode()),
+        "system_bytes": len((transport.system or "").encode()),
+        "optional_bytes": sum(len(report.content.encode()) for report in optional),
+    }
+
+
+# Canonical finding IDs are free text. Display only the gate IDs documented in
+# prompt-authoring-standards.md, their short forms and the kernel coverage duty.
+_DISPLAY_ID = re.compile(r"@coverage|(?:MR|PR|BR|CX|SP|PL|RA|TS)-[CIM]?[0-9]+")
+
+
+def _preview_policy(
+    policy: dict[str, Any], sources: tuple[AssignmentSource, ...]
+) -> dict[str, Any]:
+    """Keep status visible without quoting private reviewer input."""
+    # Validation warnings may quote arbitrary response text and private paths.
+    fields = (
+        "run_id",
+        "assignment_id",
+        "round_number",
+        "reviewer_slot",
+        "artifact_sha256",
+        "input_hash",
+        "review_basis_hash",
+        "at",
+    )
+    # A finding can recur in inspection duties, explanations and actions even
+    # when absent from open_refs. Reaffirmation spans multiple assignments.
+    restricted = {
+        source.assignment_id
+        for source in sources
+        if any(not _DISPLAY_ID.fullmatch(f.finding_id) for f in source.findings)
+    }
+    closure = policy["review_closure"]
+    assignments = []
+    for row in closure["assignments"]:
+        pending = [
+            {key: response[key] for key in fields}
+            for response in row["retained_responses"]
+        ]
+        if (
+            row["assignment_id"] in restricted
+            or (restricted and "reaffirm" in row)
+            # Decision choices can also contain arbitrary provider text.
+            or any(
+                explanation["remedy"]["kind"] == "decision"
+                for explanation in row["evidence_explanations"]
+            )
+        ):
+            row = _assignment_status(row)
+        assignments.append({**row, "retained_responses": pending})
+    refs = closure["open_refs"]
+    summary = (
+        {"open_refs": refs}
+        if all(_DISPLAY_ID.fullmatch(finding_id) for _, finding_id in refs)
+        else {"open_ref_count": len(refs)}
+    )
+    return {**policy, "review_closure": {**summary, "assignments": assignments}}
+
+
+def _assignment_status(row: dict[str, Any]) -> dict[str, Any]:
+    fields = (
+        "assignment_id",
+        "role",
+        "scope",
+        "policy_revision",
+        "closed",
+        "rounds_used",
+        "rounds_remaining",
+        "calls_completed",
+        "missing_slots",
+        "next_step",
+        "stop_reason",
+        "decision_id",
+        "decision_ids",
+        "evidence_state",
+        "evidence_basis",
+        "authorized_round",
+        "acceptance",
+    )
+    return {
+        **{key: row[key] for key in fields if key in row},
+        "open_ref_count": len(row["open_refs"]),
+    }
+
+
 def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
     gate_type = GATES.get(parsed.gate)
     if gate_type is None:
@@ -114,7 +216,8 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
             hint="run `heddle help` for the gate surface",
         )
     snapshot = None
-    preflight_projection = None
+    prepared_data: dict[str, Any] = {}
+    policy_data = {}
     if parsed.feature is not None:
         # --feature fills the real spec/plan/milestone/tier tokens from the same
         # GateContext the run path builds.
@@ -208,25 +311,42 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
             )
         else:
             from heddle.runtime.readiness import select_review_milestone
+            from heddle.runtime.review_assignments import (
+                build_review_context,
+                projection,
+            )
 
-            context = entry.build_gate_context(
-                snapshot,
-                config,
-                gate_type,
-                cli=cli,
-                milestone_id=select_review_milestone(config, snapshot, gate_type.name)
-                if gate_type.requires_milestone
-                else None,
-            )
-            prepared = entry.prepare_gate_run(
-                context,
-                gate_type=gate_type,
-                invocation=invocation,
-            )
-            preflight_projection = {
-                "status": prepared.preflight.status,
-                "fatal_reason": prepared.preflight.fatal_reason,
-                "anomalies": list(prepared.preflight.anomalies),
+            captures: dict[str, ObservedPath] = {}
+            with entry.ReviewDecodes().reading(snapshot):
+                context = build_review_context(
+                    snapshot,
+                    config,
+                    gate_type,
+                    cli=cli,
+                    milestone_id=select_review_milestone(
+                        config, snapshot, gate_type.name, source_observations=captures
+                    )
+                    if gate_type.requires_milestone
+                    else None,
+                    source_observations=captures,
+                )
+                prepared = entry.prepare_gate_run(
+                    context,
+                    gate_type=gate_type,
+                    invocation=invocation,
+                )
+                if snapshot.state.feature_policy is not None:
+                    policy_data = _preview_policy(
+                        projection(config, snapshot, source_observations=captures),
+                        snapshot.state.review_assignments.sources,
+                    )
+            prepared_data = {
+                "delivery": _delivery_projection(prepared),
+                "preflight": {
+                    "status": prepared.preflight.status,
+                    "fatal_reason": prepared.preflight.fatal_reason,
+                    "anomalies": list(prepared.preflight.anomalies),
+                },
             }
             prompt_text = prepared.prompt.effective_instructions
             prompt_source = prepared.prompt.template.source
@@ -242,11 +362,6 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                 output_contract_version=prepared.output_contract_version,
                 output_contract_sha256=prepared.output_contract_sha256,
             )
-        policy_data = {}
-        if snapshot is not None and snapshot.state.feature_policy is not None:
-            from heddle.runtime.review_assignments import projection
-
-            policy_data = projection(config, snapshot)
     except (KernelError, OSError, UnicodeDecodeError) as error:
         typed_error = (
             error
@@ -283,11 +398,7 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
             "execution": entry.execution_projection(invocation),
             "prompt_identity": prompt_identity,
             **policy_data,
-            **(
-                {"preflight": preflight_projection}
-                if preflight_projection is not None
-                else {}
-            ),
+            **prepared_data,
         },
         diagnostics=diagnostics,
     )

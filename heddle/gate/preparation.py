@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
+import json
 import re
 import tokenize
 from collections.abc import Callable, Mapping
@@ -31,6 +32,7 @@ from heddle.gate.extraction import (
 from heddle.gate.input_navigation import (
     CODEX_INLINE_LIMIT,
     NAVIGATION_POLICY,
+    OPTIONAL_ROOT,
     CaptureRoute,
     route_antigravity_capture,
 )
@@ -38,6 +40,7 @@ from heddle.gate.overlap import compute_overlap
 from heddle.gate.preflight import preflight
 from heddle.gate.prompt import (
     ANTIGRAVITY_LANE_BLOCK,
+    RerunLedger,
     build_antigravity_milestone_context,
     build_codex_local_review_instructions,
     build_codex_milestone_context,
@@ -143,6 +146,9 @@ class _LaneCapabilities:
     lane_block: str | None = None
     route_capture: Callable[[str], CaptureRoute] | None = None
 
+    def needs_navigation(self, text: str) -> bool:
+        return self.navigation_limit is not None and len(text) > self.navigation_limit
+
 
 _NO_LANE_CAPABILITIES = _LaneCapabilities()
 # One row per lane; adding a lane is a row. A lane without a row takes none of
@@ -177,6 +183,14 @@ _LANE_CAPABILITIES: Mapping[str, _LaneCapabilities] = MappingProxyType(
 def _lane_capabilities(cli: str) -> _LaneCapabilities:
     """The one resolver of a lane's preparation decisions."""
     return _LANE_CAPABILITIES.get(cli, _NO_LANE_CAPABILITIES)
+
+
+def delivery_route(prepared: PreparedGateRun) -> str:
+    """Report the prepared route before binding the private directory."""
+    if prepared.antigravity_route is not None:
+        return prepared.antigravity_route.kind
+    lane = _lane_capabilities(prepared.invocation.exec_config.cli)
+    return "indexed" if lane.needs_navigation(prepared.transport.stdin) else "stdin"
 
 
 def encode_gate_manifest(records: tuple[tuple[str, bytes], ...]) -> bytes:
@@ -521,27 +535,30 @@ def _prepare_variant(
 ) -> PreparedGateRun:
     """Pure rendering and identity over captured sources and disposition data."""
     lane = _lane_capabilities(invocation.exec_config.cli)
-    runtime_sections = _runtime_sections(context, captured, gate_type, lane)
+    ledger = build_rerun_ledger(context)
+    runtime_sections, manifest_index = _runtime_sections(
+        context, captured, gate_type, lane, ledger
+    )
     stdin = "\n\n".join(
         section
         for section in (captured.prompt.transport.stdin, *runtime_sections)
         if section
     ).strip()
-    if lane.navigation_limit is not None and len(stdin) > lane.navigation_limit:
+    if lane.needs_navigation(stdin):
         # This changes review behavior, unlike the transport-only wrapper.
         # Test the original assembled length once: the inline boundary stays put.
         stdin = NAVIGATION_POLICY + "\n\n" + stdin
     route = lane.route_capture(stdin) if lane.route_capture is not None else None
-    if (
-        route is not None
-        and route.kind == "refused"
-        and not (
-            context.reviewer_slot == "primary"
-            and context.assignment_round is not None
-            and neon_milestone_primary(gate_type.name, context.assignment_round)
+    optional_root_offset = None
+    if ledger.entries:
+        # The root is the final field in the generated manifest. Measure back
+        # from the end so navigation and leading whitespace cannot shift it.
+        # Never search the full prompt: a diff or report may quote the marker.
+        manifest = runtime_sections[manifest_index]
+        tail = "\n\n".join(runtime_sections[manifest_index:]).rstrip()
+        optional_root_offset = (
+            len(stdin) - len(tail) + manifest.rindex(json.dumps(OPTIONAL_ROOT))
         )
-    ):
-        raise _antigravity_input_too_large(context, gate_type, route)
     transport = PromptTransport(system=captured.prompt.transport.system, stdin=stdin)
     effective_digest = hashlib.sha256(
         canonical_json({"system": transport.system, "stdin": transport.stdin})
@@ -555,7 +572,7 @@ def _prepare_variant(
             )
         )
     ).hexdigest()
-    return PreparedGateRun(
+    prepared = PreparedGateRun(
         assignment_id=context.review_assignment.id
         if context.review_assignment
         else None,
@@ -598,26 +615,44 @@ def _prepare_variant(
             for item in context.prior_decisions
         ),
         antigravity_route=route,
+        optional_root_offset=optional_root_offset,
     )
+    if (
+        route is not None
+        and route.kind == "refused"
+        and not (
+            context.reviewer_slot == "primary"
+            and context.assignment_round is not None
+            and neon_milestone_primary(gate_type.name, context.assignment_round)
+        )
+    ):
+        raise AntigravityInputTooLarge(prepared, route, ledger.ledger_bytes)
+    return prepared
 
 
-def _antigravity_input_too_large(
-    context: GateContext, gate_type: GateType, route: CaptureRoute
-) -> KernelError:
-    """The refusal of an antigravity capture above the lane's ceiling."""
-    return KernelError(
-        code="antigravity-input-too-large",
-        message=(
-            f"the {gate_type.name} capture for the antigravity lane is "
-            f"{route.size:,} UTF-8 bytes, above the lane's {route.ceiling:,}-byte "
-            "ceiling; no provider was launched"
-        ),
-        hint=(
-            f"amend the feature policy (heddle feature policy {context.feature} "
-            f"--from-file <policy>) so the next round's {gate_type.name} slot "
-            "uses another lane"
-        ),
-    )
+class AntigravityInputTooLarge(KernelError):
+    """Refuse dispatch while preserving the binding needed for recovery."""
+
+    def __init__(
+        self, prepared: PreparedGateRun, route: CaptureRoute, ledger_bytes: int
+    ) -> None:
+        self.prepared = prepared
+        super().__init__(
+            code="antigravity-input-too-large",
+            message=(
+                f"the {prepared.gate} capture for the antigravity lane is "
+                f"{route.size:,} UTF-8 bytes (ledger {ledger_bytes:,}, remaining "
+                f"{route.size - ledger_bytes:,}), above the lane's "
+                f"{route.ceiling:,}-byte ceiling. No provider was launched"
+            ),
+            hint=(
+                "For a started round the reviewer is frozen. Reduce the size of "
+                "the prompt template or other editable inputs while keeping all "
+                "required evidence, then retry. Only for an unstarted round, "
+                f"amend the feature policy (heddle feature policy {prepared.feature} "
+                f"--from-file <policy>) to assign {prepared.gate} to another lane."
+            ),
+        )
 
 
 def _runtime_sections(
@@ -625,13 +660,13 @@ def _runtime_sections(
     captured: _CapturedReviewInputs,
     gate_type: GateType,
     lane: _LaneCapabilities,
-) -> tuple[str, ...]:
+    ledger: RerunLedger,
+) -> tuple[tuple[str, ...], int]:
     runtime_sections: list[str] = []
     if captured.rule_context:
         runtime_sections.append(captured.rule_context)
-    ledger = build_rerun_ledger(context)
-    if ledger:
-        runtime_sections.append(ledger)
+    if ledger.text:
+        runtime_sections.append(ledger.text)
     for builder, projection in zip(
         captured.contract.context_builders, captured.projections, strict=True
     ):
@@ -640,12 +675,14 @@ def _runtime_sections(
     local = lane.local_instructions
     if local is not None and gate_type.name in local.gates:
         runtime_sections.append(local.build(context, gate_type.name))
+    manifest_index = len(runtime_sections)
     runtime_sections.append(
         build_runtime_manifest(
             context,
             captured.diff,
             captured.overlap,
             captured.preflight,
+            ledger,
         )
     )
     if "milestone" in captured.contract.context_builders:
@@ -657,7 +694,7 @@ def _runtime_sections(
             runtime_sections.append(milestone_projection.text)
     if lane.lane_block is not None:
         runtime_sections.append(lane.lane_block)
-    return tuple(runtime_sections)
+    return tuple(runtime_sections), manifest_index
 
 
 def _review_basis_records(

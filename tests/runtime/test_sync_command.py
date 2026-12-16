@@ -46,9 +46,10 @@ SESSION_BODY = (
     "3. Run `heddle kickoff` only when `orient` routes there.\n\n"
     "A review session, which Heddle marks with `HEDDLE_AGENT_SESSION=gate`, "
     "is not a feature-work session: Heddle runs and records the review "
-    "itself, so never run `heddle` in one. A reviewer also stays out of the "
-    "feature's `reviews/` directory, which holds the other reviews; Heddle "
-    "does not credit a review that opens, lists or searches it.\n\n"
+    "itself, so never run `heddle` in one. Under the feature's `reviews/` "
+    "directory, read only the inputs Heddle names for this run, including "
+    "indexed optional reports. Never list or search the tree or open sibling "
+    "outputs, archives or files from other attempts.\n\n"
 )
 CREATED_AGENTS = SESSION_BEGIN + "\n" + SESSION_BODY + SESSION_END + "\n"
 
@@ -758,6 +759,14 @@ def test_ac09_red_created_agents_file_is_exact_block_only_constant(
         "FAIL AC-9: AGENTS.md must be exactly BEGIN + pinned constant + END + "
         "one final LF, with no unmanaged pointer or feature/status prose"
     )
+    agents.write_text(
+        "Host preamble\n" + SESSION_BEGIN + "\nObsolete rule\n" + SESSION_END + "\n"
+    )
+    code, envelope = _json_run(
+        run_cli, envelope_tools, ["sync", "--feature", "demo", "--json"]
+    )
+    assert code == 0, envelope
+    assert agents.read_text() == "Host preamble\n" + CREATED_AGENTS
     winner = agents.read_bytes()
     children_before = {path.name for path in host.iterdir()}
     with pytest.raises((KernelError, FileExistsError, OSError)):

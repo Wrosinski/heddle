@@ -164,6 +164,16 @@ authority for the installed version.
   and the `status: ratified` frontmatter. `heddle init` does not create the
   file and no command checks it.
 
+### Fixed
+
+- A policy amendment now moves an open review round that no reviewer has
+  started onto the amended reviewers, and confirming the current policy again
+  does the same for a round opened before an earlier amendment. Before, such a
+  round kept the reviewers frozen when it opened: after an amendment that moved
+  a slot off the Antigravity lane, as the `antigravity-input-too-large` remedy
+  asks, the refused slot could never run, and no later round could open. A
+  round with any recorded attempt keeps its reviewers.
+
 ## [0.3.0] - 2026-11-23
 
 ### Changed

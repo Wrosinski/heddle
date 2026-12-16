@@ -3,6 +3,9 @@ from __future__ import annotations
 import os
 import shutil
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from heddle.contracts.gate_execution import GATE_CLI_BINARIES
@@ -12,14 +15,24 @@ from heddle.gate.findings import (
     structured_findings,
     structured_verdict,
 )
+from heddle.gate.input_navigation import bind_optional_root, route_antigravity_capture
 from heddle.gate.io import (
+    REPORTS_DIR,
+    REPORTS_PENDING,
     GatePaths,
+    OptionalReportError,
     append_log,
     build_gate_paths,
     cleanup_previous_artifacts,
     cleanup_temp_dir,
+    discard_optional_reports,
+    optional_report_operation,
+    publish_optional_reports,
     publish_review_result,
+    redact_text,
     rotate_existing_artifacts,
+    verify_optional_reports,
+    write_report_marker,
 )
 from heddle.gate.preparation import prepared_validation_error
 from heddle.gate.results import (
@@ -35,7 +48,7 @@ from heddle.gate.runners.antigravity import (
     execute_antigravity,
 )
 from heddle.gate.runners.claude import execute_claude
-from heddle.gate.runners.codex import execute_codex
+from heddle.gate.runners.codex import execute_codex, verify_codex_navigation
 from heddle.gate.summary import build_summary, write_summary
 from heddle.gate.types import (
     AgyVersion,
@@ -57,6 +70,53 @@ from heddle.kernel.project_config import (
     KernelError,
     load_project_config,
 )
+
+
+@contextmanager
+def _launch_input(
+    paths: GatePaths, prepared: PreparedGateRun, checkout: Path
+) -> Iterator[PreparedGateRun]:
+    """Only the physical transport sees the private path. Keep the logical capture."""
+    offset = prepared.optional_root_offset
+    if offset is None:
+        yield prepared
+        return
+    with optional_report_operation():
+        root = paths.temp_dir / REPORTS_DIR
+        text = bind_optional_root(
+            prepared.transport.stdin, offset, root, checkout.resolve()
+        )
+        route = prepared.antigravity_route
+        if route is not None:
+            # Refresh the mandatory chunks' digests after binding the fixed-width root.
+            bound = route_antigravity_capture(text)
+            if (bound.kind, bound.size) != (route.kind, route.size):
+                raise ValueError("the bound input differs from its preflight route")
+            route = bound
+        transport = replace(prepared.transport, stdin=text)
+        write_report_marker(paths.temp_dir, prepared)
+        root.mkdir(mode=0o700)
+    try:
+        with optional_report_operation():
+            publish_optional_reports(paths, prepared)
+        verify_optional_reports(paths, prepared, staged=False)
+        launch = replace(prepared, transport=transport, antigravity_route=route)
+        yield launch
+        if launch.invocation.exec_config.cli == "codex":
+            verify_codex_navigation(paths, launch)
+        verify_optional_reports(paths, launch)
+    except BaseException as original:
+        # A stuck private directory must not replace the dispatch failure.
+        # The failure inventory also records any remaining report pieces.
+        try:
+            discard_optional_reports(paths.temp_dir)
+        except (OSError, ValueError) as cleanup:
+            original.add_note(
+                f"Private report cleanup failed: {redact_text(str(cleanup))}"
+            )
+        raise
+    with optional_report_operation():
+        discard_optional_reports(paths.temp_dir)
 
 
 class GateRunner:
@@ -118,7 +178,6 @@ class GateRunner:
                 append_log(paths.log, f"CleanupWarning: {warning}")
             self._log_start(resolved_ctx, paths, diff)
             prompt_text = prepared.transport.stdin
-            paths.prompt.write_text(prompt_text)
             append_log(paths.log, f"Prompt:    {paths.prompt}")
             if "AUTHORITATIVE INPUT RESOLUTION OVERRIDE FOR CODEX" in prompt_text:
                 append_log(paths.log, "CodexEmbedMilestoneContext: 1")
@@ -137,7 +196,40 @@ class GateRunner:
                     cleanup_temp=True,
                 )
 
-            execution = self._execute(paths, prompt_text, prepared)
+            execution = None
+            try:
+                with _launch_input(paths, prepared, resolved_ctx.repo_root) as launch:
+                    paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
+                    execution = self._execute(paths, launch.transport.stdin, launch)
+            except OptionalReportError as error:
+                details = "\n".join((str(error), *getattr(error, "__notes__", ())))
+                failure = execution.failure_reason if execution is not None else None
+                category = FailureReason.EXECUTION_FAILURE
+                remedy = "Retry from verified inputs."
+                if failure == FailureReason.OUT_OF_SCOPE_ACCESS:
+                    category = FailureReason.OUT_OF_SCOPE_ACCESS
+                    remedy = (
+                        "Investigate the access recorded in the gate log and correct "
+                        "the review instructions before retrying from verified inputs."
+                    )
+                elif failure is not None:
+                    # Preserve the adapter's finding alongside the integrity
+                    # failure without triggering an automatic provider retry.
+                    details = f"{failure.value}. {details}"
+                return self._failure_exit(
+                    ctx=resolved_ctx,
+                    paths=paths,
+                    diff=diff,
+                    overlap=overlap,
+                    preflight_result=preflight_result,
+                    reason=(
+                        f"{category.value}: optional report "
+                        f"integrity failure for {paths.temp_dir.name}: "
+                        f"{redact_text(details)}. {remedy}"
+                    ),
+                    execution=execution,
+                    rotate_output=False,
+                )
             if execution.failure_reason is not None:
                 return self._failure_exit(
                     ctx=resolved_ctx,
@@ -265,6 +357,7 @@ class GateRunner:
                 canonical,
                 view,
                 workspace=ctx.workspace_dir or ctx.repo_root / "plans" / ctx.feature,
+                prepared=prepared,
             )
         except OSError as error:
             append_log(paths.log, f"CanonicalPublicationError: {error}")
@@ -344,6 +437,7 @@ class GateRunner:
                 capture_view(capture),
                 workspace=ctx.workspace_dir or ctx.repo_root / "plans" / ctx.feature,
                 kind="capture",
+                prepared=prepared,
             )
         except (OSError, ValueError) as error:
             append_log(paths.log, f"CaptureStorageError: {error}")
@@ -355,7 +449,9 @@ class GateRunner:
                 preflight_result=preflight_result,
                 reason=FailureReason.CAPTURE_STORAGE.value,
                 execution=execution,
-                validation=ValidationResult(False, [str(error)]),
+                validation=ValidationResult(
+                    False, [str(error)], [redact_text(str(error))]
+                ),
                 rotate_output=False,
                 preserve_artifacts=True,
             )
@@ -412,12 +508,12 @@ class GateRunner:
                     prepared,
                 )
             except OSError as exc:
-                return self._launch_failure(paths, str(exc))
+                return self._launch_failure(paths, str(exc), stream_kept=True)
         if cli == "codex":
             try:
                 return execute_codex(self.args, paths, prepared)
             except OSError as exc:
-                return self._launch_failure(paths, str(exc))
+                return self._launch_failure(paths, str(exc), stream_kept=True)
         if cli == "antigravity":
             try:
                 return execute_antigravity(
@@ -488,6 +584,12 @@ class GateRunner:
         write_summary(paths.summary, summary)
         if log_status:
             append_log(paths.log, f"Status:    failure ({reason})")
+        if execution is not None and (
+            reason == execution.failure_reason or reason == FailureReason.EMPTY_OUTPUT
+        ):
+            # A classified provider failure is final for this physical call.
+            # In particular, entry may retry truncated output immediately.
+            (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
         if cleanup_temp:
             cleanup_temp_dir(paths)
         return summary, 1
@@ -568,12 +670,14 @@ class GateRunner:
         agy_version: AgyVersion | None = None,
         stream_kept: bool = False,
     ) -> ExecutionResult:
-        """A failed launch's result. The message stands in for the raw stream
-        unless the launch's own stream (``stream_kept``) holds bytes, which
-        stay as its cleanup redacted or withheld them."""
+        """A failed launch's result. Even a failed adapter may already have
+        received a response before writing the selected message failed.
+        Keep its stream as the lane's cleanup redacted or withheld it."""
         append_log(paths.log, f"ExecutionFailure: {message}")
-        if not (stream_kept and _holds_bytes(paths.raw_out)):
-            paths.raw_out.write_text(message.rstrip() + "\n")
+        if not stream_kept or _stream_missing_or_empty(paths):
+            with paths.raw_out.open("a", encoding="utf-8") as stream:
+                if stream.tell() == 0:
+                    stream.write(message.rstrip() + "\n")
         return ExecutionResult(
             monitor=MonitorResult(
                 exit_code=127,
@@ -660,10 +764,13 @@ def _workflow_control_paths(ctx: GateContext) -> list[str]:
     return paths
 
 
-def _holds_bytes(path: Path) -> bool:
+def _stream_missing_or_empty(paths: GatePaths) -> bool:
     try:
-        return path.stat().st_size > 0
-    except OSError:
+        return paths.raw_out.stat().st_size == 0
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        append_log(paths.log, f"Could not inspect stream, leaving it intact: {error}")
         return False
 
 

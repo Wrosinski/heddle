@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shlex
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,7 +14,13 @@ from heddle.gate.input_navigation import (
     NAVIGATION_POLICY,
     navigation_index,
 )
-from heddle.gate.io import GatePaths, append_log
+from heddle.gate.io import (
+    GatePaths,
+    append_log,
+    optional_report_operation,
+    verify_optional_reports,
+    verify_staged_input,
+)
 from heddle.gate.results import (
     MAX_STREAM_BYTES,
     TruncatedReviewError,
@@ -39,14 +46,58 @@ from heddle.io.process import MonitorConfig, Termination, run_monitored
 
 
 def _validate_prompt_capture(paths: GatePaths, prepared: PreparedGateRun) -> None:
-    if paths.prompt.read_bytes() != prepared.transport.stdin.encode("utf-8"):
-        raise ValueError("captured Codex prompt changed; prepare the gate again")
+    verify_staged_input(
+        paths.prompt, prepared.transport.stdin.encode("utf-8"), "captured Codex prompt"
+    )
 
 
 def _validate_input_index(paths: GatePaths, prepared: PreparedGateRun) -> None:
     expected = navigation_index(prepared.transport.stdin, prepared.diff_text)
-    if (paths.temp_dir / "input-index.json").read_bytes() != expected:
-        raise ValueError("captured Codex input index changed; prepare the gate again")
+    verify_staged_input(
+        paths.temp_dir / "input-index.json", expected, "captured Codex input index"
+    )
+    verify_staged_input(
+        paths.temp_dir / "launch.md",
+        _launch_instructions(
+            paths, prepared.transport.stdin.encode(), expected
+        ).encode(),
+        "captured Codex launch pointer",
+    )
+
+
+def verify_codex_navigation(paths: GatePaths, prepared: PreparedGateRun) -> None:
+    if len(prepared.transport.stdin) <= CODEX_INLINE_LIMIT:
+        return
+    with (
+        optional_report_operation()
+        if prepared.optional_root_offset is not None
+        else nullcontext()
+    ):
+        _validate_prompt_capture(paths, prepared)
+        _validate_input_index(paths, prepared)
+
+
+def _launch_instructions(paths: GatePaths, captured: bytes, index: bytes) -> str:
+    """Derive both pointers from the planned paths, independent of staged bytes."""
+    return (
+        "This gate's complete captured review input exceeds the inline transport "
+        "limit and is supplied in a local UTF-8 file.\n"
+        + json.dumps(
+            {
+                "input_file": str(paths.prompt.absolute()),
+                "bytes": len(captured),
+                "sha256": hashlib.sha256(captured).hexdigest(),
+                "index_file": str((paths.temp_dir / "input-index.json").absolute()),
+                "index_bytes": len(index),
+                "index_sha256": hashlib.sha256(index).hexdigest(),
+            },
+            ensure_ascii=True,
+        )
+        + "\nVerify both bindings, then use the index's ranges and read_order to "
+        "navigate the exact captured file; paths and offsets are JSON data. "
+        + NAVIGATION_POLICY
+        + " Follow the gate instructions and supplied output schema.\n"
+    )
 
 
 def _codex_stdin(paths: GatePaths, prepared: PreparedGateRun) -> Path:
@@ -63,27 +114,8 @@ def _codex_stdin(paths: GatePaths, prepared: PreparedGateRun) -> Path:
         raise FileExistsError(f"captured Codex launch already exists: {launch}")
     with index_path.open("xb") as handle:
         handle.write(index)
-    instructions = (
-        "This gate's complete captured review input exceeds the inline transport "
-        "limit and is supplied in a local UTF-8 file.\n"
-        + json.dumps(
-            {
-                "input_file": str(paths.prompt.resolve()),
-                "bytes": len(captured),
-                "sha256": identity,
-                "index_file": str(index_path.resolve()),
-                "index_bytes": len(index),
-                "index_sha256": hashlib.sha256(index).hexdigest(),
-            },
-            ensure_ascii=True,
-        )
-        + "\nVerify both bindings, then use the index's ranges and read_order to "
-        "navigate the exact captured file; paths and offsets are JSON data. "
-        + NAVIGATION_POLICY
-        + " Follow the gate instructions and supplied output schema.\n"
-    )
     with launch.open("x", encoding="utf-8") as handle:
-        handle.write(instructions)
+        handle.write(_launch_instructions(paths, captured, index))
     append_log(
         paths.log,
         f"CodexInputDelivery: captured-file/v2 launch={launch} "
@@ -182,18 +214,23 @@ def execute_codex(
         term_grace_s=args.term_grace_seconds,
     )
     stdin_source = _codex_stdin(paths, prepared)
-    if stdin_source != paths.prompt:
-        _validate_input_index(paths, prepared)
+
+    def verify_before_spawn() -> None:
+        verify_codex_navigation(paths, prepared)
+        verify_optional_reports(paths, prepared)
+
     monitor = run_monitored(
         command,
         paths.raw_out,
         config,
         stdin_source=stdin_source,
         env=gate_agent_env(),
+        before_spawn=verify_before_spawn,
     )
-    if stdin_source != paths.prompt:
-        _validate_prompt_capture(paths, prepared)
-        _validate_input_index(paths, prepared)
+    # With private reports the runner checks navigation after this adapter
+    # returns, so a changed pointer cannot preempt the review-scope audit.
+    if prepared.optional_root_offset is None:
+        verify_codex_navigation(paths, prepared)
     try:
         parsed = read_native_stream(paths.raw_out)
         if paths.last_message.exists():

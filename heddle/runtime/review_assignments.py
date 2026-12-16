@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -55,6 +56,7 @@ from heddle.gate.preparation import input_contract_for, reviewed_test_subject
 from heddle.gate.registry import GATES
 from heddle.gate.types import (
     FailureReason,
+    GateContext,
     GateInvocationOverrides,
     GateType,
     ResolvedGateInvocation,
@@ -118,6 +120,45 @@ from heddle.runtime.state_store import (
     read_state_document,
 )
 from heddle.runtime.write_args import parse_write_args, usage_failure
+
+
+def guard_round_rebinds(
+    config: ProjectConfig,
+    state: StateFile,
+    rebinds: tuple[tuple[str, AssignmentRound], ...],
+    *,
+    locks: ExitStack,
+    dry_run: bool,
+) -> None:
+    """Protect physical launches the ledger has not yet recorded as attempts."""
+    from heddle.runtime.gate_run import pending_review_for_rebind
+
+    workspace = feature_state_path(config, state.feature).parent
+    affected = {assignment_id for assignment_id, _ in rebinds}
+    assignments = [
+        row for row in state.review_assignments.assignments if row.id in affected
+    ]
+    for role in dict.fromkeys(row.role for row in assignments):
+        locks.enter_context(
+            entry.gate_lock_for_rebind(workspace, state.feature, role, dry_run=dry_run)
+        )
+    for assignment in assignments:
+        pending = pending_review_for_rebind(config, state, assignment)
+        if pending is None:
+            continue
+        path, invocation = pending
+        raise KernelError(
+            code="workspace-invalid",
+            message=(
+                f"cannot change {invocation.gate} round {invocation.round_number} "
+                f"reviewers with unrecorded attempt {path.name}"
+            ),
+            hint=(
+                f"retry the frozen {invocation.reviewer_slot} slot with "
+                f"heddle run-gate {invocation.gate} --feature {state.feature} "
+                f"--cli {invocation.execution.cli} before amending policy"
+            ),
+        )
 
 
 def neon_fallback_note(assignment: ReviewAssignment, failed: GateRun) -> Diagnostic:
@@ -503,7 +544,14 @@ def validate_sources(access: ReviewEvidenceAccess) -> dict[str, entry.ReviewResu
             access.root / access.workspace, relative_path=run.artifact
         )
         if hashlib.sha256(text.encode()).hexdigest() != run.artifact_sha256:
-            raise core.invalid(f"canonical source bytes changed: {source.run_id}")
+            raise KernelError(
+                code="workspace-invalid",
+                message=(
+                    "review assignment: canonical source bytes changed: "
+                    f"{source.run_id}"
+                ),
+                hint=f"restore the exact recorded bytes of {run.artifact} and retry",
+            )
         result = entry.retained_review_result(
             text,
             run,
@@ -1808,6 +1856,37 @@ class _Qualification:
             for item in self.snapshot.state.review_assignments.dispositions
             if item.run_id in source_ids
         }
+
+
+def build_review_context(
+    snapshot: FeatureSnapshot,
+    config: ProjectConfig,
+    gate_type: GateType,
+    *,
+    cli: str,
+    milestone_id: str | None,
+    source_observations: dict[str, ObservedPath],
+) -> GateContext:
+    """Freeze current prior duties for preview, launch and capture replay."""
+    context = entry.build_gate_context(
+        snapshot,
+        config,
+        gate_type,
+        cli=cli,
+        milestone_id=milestone_id,
+        source_observations=source_observations,
+    )
+    if context.review_assignment is not None and context.prior_review_artifacts:
+        # A disposition may have lost its evidence since the round opened.
+        # Closure sees the whole assignment, including any current-round peer.
+        prior = {artifact.run_id for artifact in context.prior_review_artifacts}
+        closure = _Qualification(
+            config, snapshot, source_observations=source_observations
+        ).assess(context.review_assignment)
+        context.current_open_references = tuple(
+            ref for ref in closure.open_refs if ref[0] in prior
+        )
+    return context
 
 
 def _snapshot_with_state(

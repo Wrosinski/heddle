@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -29,7 +29,10 @@ from heddle.kernel.project_config import (
     feature_state_path,
     load_project_config_from_cwd,
 )
-from heddle.kernel.review_assignments import secondary_window_refusal
+from heddle.kernel.review_assignments import (
+    secondary_window_refusal,
+    unstarted_round_rebinds,
+)
 from heddle.kernel.state import parse_state_document
 from heddle.runtime import intake
 from heddle.runtime.clock import utc_now_minutes
@@ -107,6 +110,24 @@ def _transform(
     return result
 
 
+def _rebind_unstarted_rounds(
+    config: ProjectConfig, document: dict[str, Any], *, locks: ExitStack, dry_run: bool
+) -> None:
+    """Apply the confirmed slots, including on an exact retry of a policy."""
+    state = parse_state_document(
+        document, source=feature_state_path(config, document["feature"])
+    )
+    rebinds = unstarted_round_rebinds(state)
+    if not rebinds:
+        return
+    from heddle.runtime.review_assignments import guard_round_rebinds
+
+    guard_round_rebinds(config, state, rebinds, locks=locks, dry_run=dry_run)
+    stored = {row["id"]: row for row in document["review_assignments"]["assignments"]}
+    for assignment_id, row in rebinds:
+        stored[assignment_id]["rounds"][row.number - 1] = ops.decoded_payload(row)
+
+
 def _validate_new_selection(row: GatePolicy) -> None:
     """Refuse a confirmed reviewer whose model does not suit its lane.
 
@@ -180,21 +201,27 @@ def _change_state(
     def transform(document: dict[str, Any]) -> dict[str, Any]:
         nonlocal changed
         changed = _transform(config, document, operation, utc_now_minutes())
+        if isinstance(operation, ops.FeaturePolicy) and "review_assignments" in changed:
+            _rebind_unstarted_rounds(
+                config, changed, locks=locks, dry_run=operation.dry_run
+            )
         return changed
 
-    if getattr(operation, "dry_run", False):
-        with state_recording_lock(path):
-            current = read_state_document(path)
-            if current["revision"] != before["revision"]:
-                raise Conflict("state revision changed during policy preview")
-            after = transform(current)
-            parse_state_document(after, source=path)
-            revision, wrote = current["revision"], after != current
-    else:
-        committed = commit_state(
-            path, expect_revision=before["revision"], transform=transform
-        )
-        revision, wrote = committed.revision, committed.wrote
+    # Keep any affected gate locks through publication of the new slots.
+    with ExitStack() as locks:
+        if getattr(operation, "dry_run", False):
+            with state_recording_lock(path):
+                current = read_state_document(path)
+                if current["revision"] != before["revision"]:
+                    raise Conflict("state revision changed during policy preview")
+                after = transform(current)
+                parse_state_document(after, source=path)
+                revision, wrote = current["revision"], after != current
+        else:
+            committed = commit_state(
+                path, expect_revision=before["revision"], transform=transform
+            )
+            revision, wrote = committed.revision, committed.wrote
     return _result(operation, changed, revision, wrote=wrote)
 
 

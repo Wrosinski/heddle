@@ -1128,6 +1128,53 @@ def secondary_window_refusal(state: StateFile, incoming: ConfirmedPolicy) -> str
     return None
 
 
+def unstarted_round_rebinds(
+    state: StateFile,
+) -> tuple[tuple[str, AssignmentRound], ...]:
+    """Open rounds no reviewer has started, re-frozen at the confirmed policy.
+
+    A round freezes its reviewer slots when it opens, but nothing depends on
+    that freeze until an attempt is recorded in it. So the confirmed policy
+    decides an unstarted round's reviewers, and an amendment moves it onto
+    the amended slots. A round with any attempt keeps its slots. Round 1 is
+    written only with its first attempt, so it keeps its originating revision.
+    """
+    if state.feature_policy is None:
+        return ()
+    revision = state.feature_policy.revision
+    started = {
+        (row.assignment_id, row.round_number)
+        for row in state.review_assignments.attempts
+    } | {
+        (run.assignment_id, run.round_number)
+        for fact in state.gates
+        for run in fact.runs
+        if run.assignment_id is not None
+    }
+    rebinds = []
+    for assignment in state.review_assignments.assignments:
+        if not assignment.rounds or assignment_sealed(state, assignment):
+            continue
+        row = assignment.rounds[-1]
+        if (
+            row.number == 1
+            or row.policy_revision == revision
+            or (assignment.id, row.number) in started
+        ):
+            continue
+        policy = selected_policy(state, assignment.role)
+        if policy.mode == "off" or (
+            policy.limit is not None and row.number > policy.limit
+        ):
+            continue
+        slots = round_slots(policy, row.number)
+        if slots != row.slots:
+            rebinds.append(
+                (assignment.id, replace(row, policy_revision=revision, slots=slots))
+            )
+    return tuple(rebinds)
+
+
 def scope_identity(
     assignment: ReviewAssignment, change: ReviewScopeChange | None
 ) -> str:
