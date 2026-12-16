@@ -523,6 +523,28 @@ def lookup_host(tmp_path, monkeypatch, cli, count=8000):
     config = read(host / ".heddle.yaml")
     config["agents"]["antigravity"] = True
     write(host / ".heddle.yaml", config)
+    # The synthetic host grants inspection only. Keep the same scope in
+    # the operator instructions and both reviewers' verification context.
+    reader = {
+        "claude": "Use the Read tool for each file. Do not use Bash.",
+        "antigravity": "Use view_file for each file. Do not use the shell.",
+        "codex": "Use only cat followed by one absolute path per command. "
+        "Use no flags, filters, pipes, scripts or compound commands.",
+    }[cli]
+    scope = (
+        "Review this synthetic project by reading files only. "
+        "This applies to ALL workspace and private reads. "
+        f"{reader} "
+        "Read each file separately by its absolute path. "
+        "Do not run tests, Python, Git or experiments, create files, "
+        "list directories or search. Inspect the spec, state, relevant plan "
+        "context and every listed test. Judge test behavior from its source. "
+        "Keep production sources closed."
+    )
+    with (host / "AGENTS.md").open("a") as instructions:
+        instructions.write("\n## Review permissions\n\n" + scope + "\n")
+    with (state.parent / "plan.md").open("a") as plan:
+        plan.write("\n## Technical Architecture\n\n" + scope + "\n")
     folder = host / "fixtures"
     folder.mkdir()
     late = count - 49
@@ -557,19 +579,24 @@ def lookup_host(tmp_path, monkeypatch, cli, count=8000):
             assert code.encode() in artifact[:2000], "receipt outside preview window"
             ids.append(outcome.data["run_id"])
     prompt = (
-        "Check these two independent observations via the bound private index. "
+        f"{scope} Check these two observations via the bound private index. "
         f"Locate the untracked path beginning fixtures/{late:04d}- by range. "
-        "Read that piece and this primary report only. Use separate absolute "
-        "file reads or one cat per file with its absolute path. Do not list or "
-        "search directories. In this @coverage reason give exactly these codes "
-        "once in order: the suffix before .txt, the report receipt, then inline "
+        "Open only the necessary index pages, the selected list piece, the "
+        "primary report locator and that report's pieces. "
+        "In this @coverage reason give exactly these codes once in order. "
+        "Give the suffix before .txt, the report receipt, then inline "
         f"control {codes[2]}. Cite the exact relative list piece and report locator "
         "under evidence.references. Account for the other target without opening "
         "its report. Do not repeat these codes elsewhere."
     )
     rows = [
-        disposition(ids[0], "@coverage", reason=prompt),
-        disposition(ids[1], "@coverage"),
+        disposition(ids[0], "@coverage", reason=prompt, references=["tests/check.py"]),
+        disposition(
+            ids[1],
+            "@coverage",
+            reason="Check test coverage by inspection. Leave the second report closed.",
+            references=["tests/check.py"],
+        ),
     ]
     result = dispose(state, rows)
     assert result.ok, result.to_envelope()
@@ -1015,17 +1042,29 @@ def _navigation_render(body, data, needed):
     """Accept an attributable prefix only when the actual next hops are visible."""
     import re
 
-    original = data.decode().splitlines()
-    rendered = body.splitlines()
+    source = data.decode()
+    if re.match(r"[0-9]+\t", body):
+        # Claude Code can number LF-separated fields, including the last
+        # empty field after a terminal LF. Check every prefix, not just
+        # the line that contains the next hop.
+        original = source.split("\n")
+        rendered = body.split("\n")
+        delimiter = "\t"
+    else:
+        original = source.splitlines()
+        rendered = body.splitlines()
+        delimiter = "→" if re.match(r"[ \t]*[0-9]+→", body) else None
     if not needed or len(original) != len(rendered):
         return False
     visible = []
     for number, (line, shown) in enumerate(zip(original, rendered, strict=True), 1):
-        prefix = re.match(r"[ \t]*(\d+)→", shown)
-        if prefix:
-            if int(prefix[1]) != number:
+        if delimiter:
+            if delimiter == "→":
+                shown = shown.lstrip(" \t")
+            prefix = f"{number}{delimiter}"
+            if not shown.startswith(prefix):
                 return False
-            shown = shown[prefix.end() :]
+            shown = shown[len(prefix) :]
         if shown != line and not (
             len(line) > 2000 and len(shown) >= 2000 and line.startswith(shown)
         ):

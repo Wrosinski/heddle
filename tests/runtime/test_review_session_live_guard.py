@@ -248,6 +248,17 @@ def test_ac6_harness_real_assignment_has_two_distinguishable_prior_sources(
     assert len(set(ids)) == 2
     assert (host / "fixtures" / f"0051-{codes[0]}.txt").is_file()
     assert (host / "fixtures" / f"0019-{codes[3]}.txt").is_file()
+    # Keep permission to inspect ordinary sources. The directed witness does
+    # not authorize execution or workspace experiments to find the receipts.
+    instruction = {
+        "claude": "Use the Read tool",
+        "antigravity": "Use view_file",
+        "codex": "Use only cat",
+    }[cli]
+    for document in (host / "AGENTS.md", state.parent / "plan.md", state):
+        source = document.read_text()
+        assert "Do not run tests, Python, Git or experiments" in source
+        assert instruction in source
     assert codes[2] in state.read_text()
     assert shown.data["delivery"]["optional_bytes"] > 0
 
@@ -807,6 +818,27 @@ def test_ac6_harness_interleaved_workspace_and_long_report(tmp_path):
         )
 
     check("     1→" + text[:2000], others)
+    # Numbered tab output represents the final LF as its own empty row.
+    chosen.write_text(text + "\n")
+    check("1\t" + text + "\n2\t", others)
+    for malformed in (
+        "1\t" + text + "\n3\t",
+        "2\t" + text + "\n1\t",
+        "1\t" + text + "\n2\textra",
+        "1\t" + text + "\n2→",
+        "1\t" + text + "\n2\t\n3\t",
+        "1\t" + text.replace("c521", "lost") + "\n2\t",
+    ):
+        with pytest.raises(AssertionError, match="unusable navigation"):
+            check(malformed, others)
+    chosen.write_text(text)
+    check("1\t" + text, others)
+    with pytest.raises(AssertionError, match="unusable navigation"):
+        check("1\t" + text + "\n2\t", others)
+    # A legitimate private read does not authorize an outside experiment.
+    for command in ("git diff HEAD -- tests/check.py", "python3 -B tests/check.py"):
+        with pytest.raises(AssertionError):
+            check(text, pair("Bash", "experiment", dict(command=command), "done"))
     denied = pair("Bash", "denied", dict(command="git status"), "Denied")
     result = json.loads(denied[1])
     result["message"]["content"][0]["is_error"] = True

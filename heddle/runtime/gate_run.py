@@ -50,7 +50,9 @@ from heddle.contracts.schemas import (
 from heddle.gate import entry
 from heddle.gate.preparation import (
     AntigravityInputTooLarge,
+    delivery_projection,
     gate_scope,
+    legacy_input_hash,
     prepared_validation_error,
 )
 from heddle.gate.registry import GATES, VERDICT_PRODUCING_GATES
@@ -116,6 +118,10 @@ _WORKER_EXIT_GRACE_S = 5.0
 # Advice about the selected review inputs' Git status. It is printed before a
 # gate runs or reuses a result, so the human summary does not repeat it.
 _LAUNCH_ADVICE_CODE = "review-input-git-status"
+# An unrecorded publication that a fresh provider call will not reuse.
+_UPGRADE_ADVICE_CODE = "unrecorded-review-incompatible"
+# The one refusal a batch reaches only after recording recovered attempts.
+_SIZE_REFUSAL_CODE = "antigravity-input-too-large"
 _LOG_SUFFIX = ".log"
 _SUMMARY_SUFFIX = ".gate-summary.json"
 _PHASE6_ACTIONABLE_KEYS = (
@@ -397,6 +403,9 @@ class _BatchMember:
     duration_s: int | None = None
     # The model-fallback rerun of a failed member, when one ran.
     fallback: HeddleResult | None = None
+    # A recovered member whose new launch is over the lane's size limit: the
+    # batch records the earlier attempt, then refuses the whole new batch.
+    size_refusal: AntigravityInputTooLarge | None = None
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -541,7 +550,8 @@ def _prepare_batch_members(
 
     A member whose preparation refuses refuses the batch with the refusal its
     standalone ``run-gate`` would return, naming that member and the slots
-    the set left out.
+    the set left out. A size refusal first records every member's earlier
+    attempt that preparation recovered, as each standalone retry would.
     """
     snapshot, config = resolved.snapshot, resolved.config
     try:
@@ -563,6 +573,7 @@ def _prepare_batch_members(
     except (KernelError, OSError, UnicodeDecodeError, ValueError, MemoryError) as error:
         return _batch_input_failure(resolved, "batch inputs", error, launch)
     members = []
+    refusal: HeddleResult | None = None
     for launch_member in launch.members:
         parsed = _slot_operation(resolved.feature, launch_member)
         gate_type = GATES[launch_member.role]
@@ -577,11 +588,40 @@ def _prepare_batch_members(
             MemoryError,
         ) as error:
             member = _preparation_failure(resolved, error)
+        if not isinstance(member, HeddleResult) and member.size_refusal is not None:
+            member.launch = launch_member
+            members.append(member)
+            member = _preparation_failure(resolved, member.size_refusal)
         if isinstance(member, HeddleResult):
-            return _naming_member(member, launch_member, launch)
+            if refusal is None:
+                refusal = _naming_member(member, launch_member, launch)
+                assert member.error is not None
+                if member.error.code != _SIZE_REFUSAL_CODE:
+                    return refusal
+            continue
         member.launch = launch_member
         members.append(member)
-    return members
+    if refusal is None:
+        return members
+    return _reconcile_before_refusal(resolved, members, refusal)
+
+
+def _reconcile_before_refusal(
+    resolved: ResolvedSnapshotContext,
+    members: list[_BatchMember],
+    refusal: HeddleResult,
+) -> HeddleResult:
+    """Record each recovered earlier attempt, then refuse the new batch."""
+    recovered = [member for member in members if member.reuse == "recovered"]
+    if not recovered:
+        return refusal
+    publication = _Publication(resolved.snapshot.state.revision)
+    _publish_ready(resolved, recovered, publication)
+    _stop_publication(recovered, publication)
+    return _with_details(
+        refusal,
+        reconciled=[_batch_member_summary(member) for member in recovered],
+    )
 
 
 def _preparation_failure(
@@ -675,10 +715,8 @@ def _prepare_member(
             invocation=invocation,
         )
     except AntigravityInputTooLarge as error:
-        # A standalone retry can reconcile a previous launch without dispatch.
-        # Batch preparation must still refuse every member before any launch.
-        if held_lock_path is None:
-            raise
+        # A retry reconciles a previous launch without dispatch. A batch then
+        # still refuses every member before any launch.
         prepared = error.prepared
         size_refusal = error
     invalid = prepared_validation_error(gate_type, context, prepared)
@@ -731,7 +769,8 @@ def _prepare_member(
         if fact.gate == parsed.gate and fact.scope == scope
         for run in fact.runs
     )
-    recovered = _unrecorded_completion(resolved, parsed, prepared)
+    stale: list[str] = []
+    recovered = _unrecorded_completion(resolved, parsed, prepared, stale=stale)
     if size_refusal is not None and recovered is None:
         raise size_refusal
     if recovered is not None:
@@ -752,8 +791,22 @@ def _prepare_member(
             "recovered",
             preparation_diagnostics,
             recovered,
+            size_refusal=size_refusal,
         )
     context.prepared_run = prepared
+
+    def legacy_identity(run: GateRun) -> str | None:
+        # Only this slot-round's accepted record can predate private delivery.
+        if (
+            prepared.assignment_id is None
+            or run.run_id not in retained
+            or run.effective_prompt_sha256 is None
+            or (run.assignment_id, run.round_number, run.reviewer_slot)
+            != (prepared.assignment_id, prepared.round_number, prepared.reviewer_slot)
+        ):
+            return None
+        return legacy_input_hash(context, prepared, run.effective_prompt_sha256)
+
     reuse = (
         Execute()
         if prepared.preflight.fatal_reason is not None
@@ -761,6 +814,7 @@ def _prepare_member(
             prepared,
             candidates,
             lambda run: retained[run.run_id],
+            legacy_identity,
         )
     )
     if isinstance(reuse, Repair):
@@ -813,6 +867,20 @@ def _prepare_member(
             "exact",
             "completed",
         )
+    # Shown before dispatch: the kept output cannot fill this launch.
+    preparation_diagnostics += tuple(
+        Diagnostic(
+            severity=Severity.ADVISORY,
+            code=_UPGRADE_ADVICE_CODE,
+            message=(
+                f"unrecorded review output {artifact} has an incompatible launch "
+                "identity, probably from an earlier Heddle version. It stays "
+                "unrecorded and this launch makes one new provider call, which "
+                "can cost money. Record completed reviews before upgrading Heddle."
+            ),
+        )
+        for artifact in stale
+    )
     return _BatchMember(
         parsed,
         gate_type,
@@ -905,8 +973,14 @@ def _unrecorded_completion(
     resolved: ResolvedSnapshotContext,
     parsed: RunGate,
     prepared: PreparedGateRun,
+    *,
+    stale: list[str] | None = None,
 ) -> GateOutcome | None:
-    """Resolve a published or interrupted attempt under the gate lock."""
+    """Resolve a published or interrupted attempt under the gate lock.
+
+    ``stale`` collects the artifact of each unrecorded publication of this
+    very launch whose identity alone is incompatible with ``prepared``.
+    """
     snapshot = resolved.snapshot
     workspace = resolved.config.root / snapshot.workspace
     recorded_paths, publications = _unrecorded_publications(
@@ -916,11 +990,20 @@ def _unrecorded_completion(
     # publication is stale makes one provider call, as a recorded run whose
     # input hash changed executes again.
     recorded = _recorded_outcomes(resolved)
-    current = tuple(
-        item
-        for item in publications
-        if not _stale_publication(item, recorded, lambda: prepared)
+    launch = (
+        prepared.feature,
+        prepared.gate,
+        prepared.scope,
+        prepared.assignment_id,
+        prepared.round_number,
+        prepared.reviewer_slot,
     )
+    current = []
+    for item in publications:
+        if not _stale_publication(item, recorded, lambda: prepared):
+            current.append(item)
+        elif stale is not None and _launch(_publication_invocation(item)) == launch:
+            stale.append(item.artifact_relpath)
     if len(current) > 1:
         raise ValueError(
             f"multiple unrecorded {parsed.gate} outputs need reconciliation"
@@ -2841,6 +2924,7 @@ def _gate_result(
     next_actions: tuple[NextAction, ...],
 ) -> HeddleResult:
     """Render recorded or reused evidence; all state observations are supplied."""
+    physical = None
     if isinstance(completion, ReuseResult):
         projection = entry.machine_projection_from_result(completion.result)
         status, findings = projection["status"], projection["findings"]
@@ -2854,6 +2938,7 @@ def _gate_result(
         gate_exit = completion.gate_exit
         failure_reason = str(completion.reason or "unknown failure")
         is_cached = False
+        physical = getattr(completion, "physical_delivery", None)
     from heddle.kernel.review_assignments import (
         retained_responses,
         review_interpretations,
@@ -2951,6 +3036,12 @@ def _gate_result(
                     if artifact_relpath
                     else ""
                 ),
+                # Only a dispatched launch has bound physical counts.
+                **(
+                    {"delivery": delivery_projection(prepared, physical)}
+                    if physical is not None
+                    else {}
+                ),
             },
             diagnostics=diagnostics,
             exit_code=decision.exit_code,
@@ -2999,11 +3090,17 @@ def _failure_guidance_hint(
         output = log_path.name.removesuffix(_LOG_SUFFIX).rpartition(".")[0]
         summary = log_path.with_name(output + _SUMMARY_SUFFIX).as_posix()
         evidence = f"{summary} and {log}" if (workspace / summary).is_file() else log
-    return (
-        f"inspect {evidence}; then consult the `{failure_reason}` "
-        "entry in the installed gate failure guide; run `heddle doctor` to "
-        "check the installed guide before rerunning"
+    guide = (
+        f"consult the `{failure_reason}` entry in the installed gate failure "
+        "guide; run `heddle doctor` to check the installed guide before rerunning"
     )
+    if failure_reason == FailureReason.OUT_OF_SCOPE_ACCESS:
+        # Name only this attempt's evidence, never what the reviewer read.
+        return (
+            f"Investigate the unauthorized read in {evidence}. Correct its cause "
+            f"before a manual retry. Then {guide}"
+        )
+    return f"inspect {evidence}; then {guide}"
 
 
 def _steering_next_actions(feature: str) -> tuple[NextAction, ...]:
@@ -3102,12 +3199,18 @@ def decide_review_reuse(
     prepared: PreparedGateRun,
     candidates: tuple[GateRun, ...],
     read_result: ResultReader,
+    legacy_identity: Callable[[GateRun], str | None] | None = None,
 ) -> ReuseResult | Execute | Repair:
     """Select one same-lane event and validate its captured canonical replay.
 
     The reader supplies the event-bound result from the single contained source
     capture. Changed input executes; no older matching event can hide a newer
     completed input. Errors are attempts, never completed review candidates.
+
+    ``legacy_identity`` gives the identity an accepted event would have had
+    before private delivery under today's facts, or None. An event recorded
+    under exactly that identity replays with its own identity and rendering
+    digest, through the same binding and review checks.
     """
     latest = next(
         (
@@ -3118,11 +3221,21 @@ def decide_review_reuse(
         ),
         None,
     )
-    if latest is None or latest.input_hash != prepared.input_hash:
+    if latest is None:
         return Execute()
+    replay = prepared
+    if latest.input_hash != prepared.input_hash:
+        legacy = legacy_identity(latest) if legacy_identity is not None else None
+        if legacy is None or latest.input_hash != legacy:
+            return Execute()
+        replay = replace(
+            prepared,
+            input_hash=latest.input_hash,
+            effective_prompt_sha256=cast(str, latest.effective_prompt_sha256),
+        )
     try:
         result = read_result(latest)
-        entry.validate_review_replay(result, prepared, prepared.feature)
+        entry.validate_review_replay(result, replay, prepared.feature)
     except (KernelError, OSError, ValueError, MemoryError) as error:
         return Repair(
             error
@@ -3397,7 +3510,7 @@ def _present_preparation_diagnostics(
 ) -> None:
     """Surface advisory preparation facts before any provider dispatch."""
     for diagnostic in diagnostics:
-        if diagnostic.code != _LAUNCH_ADVICE_CODE:
+        if diagnostic.code not in (_LAUNCH_ADVICE_CODE, _UPGRADE_ADVICE_CODE):
             continue
         print(
             f"note: {diagnostic.code}: {diagnostic.message}",
@@ -3434,6 +3547,6 @@ def _render_human(result: HeddleResult) -> None:
                 f"{row.get('status') or 'reported'}{cached}"
             )
     for diagnostic in result.diagnostics:
-        if diagnostic.code == _LAUNCH_ADVICE_CODE:
+        if diagnostic.code in (_LAUNCH_ADVICE_CODE, _UPGRADE_ADVICE_CODE):
             continue
         print(f"note: {diagnostic.code}: {diagnostic.message}", file=sys.stderr)

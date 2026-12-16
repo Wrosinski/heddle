@@ -25,7 +25,12 @@ from heddle.contracts.result import ExitCode, HeddleError, HeddleResult
 from heddle.contracts.review_assignments import AssignmentSource
 from heddle.gate import entry
 from heddle.gate.cli import resolve_gate_execution
-from heddle.gate.preparation import delivery_route, input_contract_for
+from heddle.gate.io import reserved_attempt_dir
+from heddle.gate.preparation import (
+    delivery_projection,
+    delivery_route,
+    input_contract_for,
+)
 from heddle.gate.prompt import resolve_gate_prompt
 from heddle.gate.registry import GATES
 from heddle.gate.types import (
@@ -114,18 +119,25 @@ def _parse(rest: list[str]) -> tuple[_Parsed | None, HeddleResult | None]:
     )
 
 
-def _delivery_projection(prepared: PreparedGateRun) -> dict[str, str | int]:
-    """Measure the capture before CLI framing and each indexed source once."""
-    transport = prepared.transport
-    optional = (
-        prepared.prior_reviews if prepared.optional_root_offset is not None else ()
+def _delivery_projection(
+    context: GateContext, prepared: PreparedGateRun
+) -> dict[str, Any]:
+    """Measure the launch before binding, framed at the reserved attempt path.
+
+    A count is estimated when it depends on the path still to be assigned:
+    the chunk and indexed pointers name it, and inline framing escapes the
+    bound private root.
+    """
+    from heddle.gate.runner import physical_delivery
+
+    route = delivery_route(prepared)
+    estimated = route in {"chunked", "indexed"} or (
+        route == "inline" and prepared.optional_root_offset is not None
     )
-    return {
-        "route": delivery_route(prepared),
-        "required_bytes": len(transport.stdin.encode()),
-        "system_bytes": len((transport.system or "").encode()),
-        "optional_bytes": sum(len(report.content.encode()) for report in optional),
-    }
+    reserved = reserved_attempt_dir(context, prepared.invocation.exec_config.cli)
+    return delivery_projection(
+        prepared, physical_delivery(prepared, reserved), estimated=estimated
+    )
 
 
 # Canonical finding IDs are free text. Display only the gate IDs documented in
@@ -341,7 +353,7 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                         snapshot.state.review_assignments.sources,
                     )
             prepared_data = {
-                "delivery": _delivery_projection(prepared),
+                "delivery": _delivery_projection(context, prepared),
                 "preflight": {
                     "status": prepared.preflight.status,
                     "fatal_reason": prepared.preflight.fatal_reason,

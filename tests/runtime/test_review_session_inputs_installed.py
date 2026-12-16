@@ -705,11 +705,11 @@ def _discover(case, binaries, lanes, tokens, report):
     return targets
 
 
-def _one(case, binaries, cli, label, body, **options):
+def _single_launch(case, binaries, cli, label, body, **options):
     _respond(binaries, cli, label, body, **options)
     response = case.run("run-gate", ROLE, *_axes(cli), expected=(0, 4))
     assert response["ok"] and _starts(binaries, label) == [cli]
-    return response["data"]
+    return response
 
 
 def _faults(case, binaries, lanes, targets, report):
@@ -732,13 +732,22 @@ def _faults(case, binaries, lanes, targets, report):
     assert bad.name in json.dumps(refusal) or prior[-1] in json.dumps(refusal)
     report["missing"] = refusal["error"]
     fork = _fork(case, "omitted", lean=True)
-    response = _one(fork, binaries, cli, "omitted", _verify(targets[:-1]))
+    envelope = _single_launch(fork, binaries, cli, "omitted", _verify(targets[:-1]))
+    response = envelope["data"]
     assert not response["accepted"] and response["capture_sha256"]
-    assert "@coverage" in json.dumps(response) and _accepted(fork) == prior
+    assert _accepted(fork) == prior
+    missing_run, missing_finding = targets[-1]
+    assert missing_finding == "@coverage"
+    assert any(
+        item["code"] == "gate-output-structure"
+        and missing_finding in item["message"]
+        and missing_run in item["message"]
+        for item in envelope["diagnostics"]
+    ), envelope
     report["omitted"] = response["run_id"]
     for label in ("damage", "foreign", "both"):
         fork = _fork(case, label, lean=True)
-        other = _one(fork, binaries, peer, "paired_" + label, body)
+        other = _single_launch(fork, binaries, peer, "paired_" + label, body)["data"]
         assert other["accepted"]
         path = _artifact(fork, other["run_id"])
         raw = path.read_bytes()
@@ -822,7 +831,7 @@ def _verification(case, binaries, lanes, targets, tokens, control, name, report)
     paths = [_artifact(case, run) for run in prior]
     body = _verify(targets)
     before = _preview(case, cli)
-    response = _one(case, binaries, cli, "lookup", body, lookup=True)
+    response = _single_launch(case, binaries, cli, "lookup", body, lookup=True)["data"]
     assert response["accepted"]
     obs = _call(binaries, cli, "lookup")
     _delivered(
@@ -839,7 +848,7 @@ def _verification(case, binaries, lanes, targets, tokens, control, name, report)
         body, summary=" ".join([control, name, prior[0], tokens[2]])
     )
     assert all(run in obs["text"] and fid in obs["text"] for run, fid in targets)
-    other = _one(case, binaries, peer, "none", body)
+    other = _single_launch(case, binaries, peer, "none", body)["data"]
     assert other["accepted"]
     untouched = _call(binaries, peer, "none")
     assert not untouched["reads"] and untouched["root"] != obs["root"]

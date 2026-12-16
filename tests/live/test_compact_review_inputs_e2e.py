@@ -38,7 +38,14 @@ from heddle.io.claude_events import model_refusal
 from heddle.runtime.application import execute
 from tests.concurrent_review_helpers import gate_runs
 from tests.gate.test_compact_review_ledger import LANES, ROLE, trace
-from tests.gate.test_review_report_references import index, providers, report_paths
+from tests.gate.test_review_report_references import (
+    index,
+    providers,
+    report_paths,
+)
+from tests.gate.test_review_report_references import (
+    report_entries as entries_from_index,
+)
 from tests.live.test_antigravity_canary_e2e import (
     LAUNCH_VAR,
     patch_everywhere,
@@ -84,9 +91,9 @@ def prepare_lookup(tmp_path, monkeypatch, cli):
         + (
             "\n## Verification evidence\n\n"
             "The two discovery reviewers recorded independent receipt checks. "
-            "Verify their recorded observations using the report locators in the "
-            "runtime manifest. Read each piece separately using the full path "
-            "from the manifest root and the locator. "
+            "Follow private_inputs in the runtime manifest to the reports index, "
+            "then follow the two report locators to verify the observations. "
+            "Read each piece separately using its full path under the private root. "
             "For each original @coverage disposition quote its "
             "receipt codes once each, in order, and the inline control once. "
             "In each disposition's evidence.references include the exact relative "
@@ -567,12 +574,16 @@ def access_trace(
     )
 
 
+def report_entries(text):
+    return entries_from_index(index(text))
+
+
 def observe_files(text):
     refs = index(text)
     root = Path(refs["root"]).resolve(strict=True)
     by_file = {}
     snapshots = {}
-    for row in refs["entries"]:
+    for row in entries_from_index(refs, root):
         files = report_paths(root, row)
         raw = b"".join(p.read_bytes() for p in files)
         assert (
@@ -616,7 +627,7 @@ def guard(
                     Path(r["path"]).read_text()
                     for r in json.loads(pointer.read_bytes())["chunks"]
                 )
-        entries = index(text)["entries"]
+        entries = report_entries(text)
         assert [row["run_id"] for row in entries] == list(expected)
         assert control in text
         assert all(code not in text for codes in expected.values() for code in codes)

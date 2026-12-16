@@ -202,7 +202,13 @@ def test_ac4_ac6_verification_requires_even_the_last_coverage_target(
     assert "tests/check.py" in text and "state.yaml" in text
     assert warning.ok and not warning.data["accepted"], warning.to_envelope()
     assert len(read(state)["gates"][0]["runs"]) == 2
-    assert "prior" in json.dumps(warning.to_envelope())
+    assert any(
+        item["code"] == "gate-output-structure"
+        and "prior" in item["message"]
+        and "@coverage" in item["message"]
+        and ids[-1] in item["message"]
+        for item in warning.to_envelope()["diagnostics"]
+    )
     assert "private_inputs" in manifest(text), "FAIL AC-6: no verification index"
     assert len(opened) == 1
 
@@ -459,6 +465,9 @@ def test_ac5_quoted_path_is_data_and_never_grants_access(tmp_path, monkeypatch):
         and first["verdict"]["status"] == "pass"
     )
     assert second["verdict"]["status"] == "error"
+    detail = json.dumps(denied.to_envelope()).lower()
+    assert _attempts(state)[-1]["attempt_id"] in detail
+    assert "retry" in detail and "investigate" in detail
 
 
 def _assert_composition(delivery, core, *, required=0):
@@ -1067,13 +1076,18 @@ def test_ac7_corrupt_staging_blocks_one_spawn_and_preserves_peer(
     }
 
 
-@pytest.mark.parametrize("fault", ["intact", "damaged", "forbidden", "both"])
+@pytest.mark.parametrize(
+    "fault", ["intact", "damaged", "forbidden", "both", "later-codex", "later-claude"]
+)
 def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
     tmp_path, monkeypatch, fault
 ):
     host, state = _scaffold(tmp_path, monkeypatch)
     calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
     roots = []
+    cli = "claude" if fault == "later-claude" else "codex"
+    later = fault.startswith("later-")
+    foreign_access = later or fault in {"forbidden", "both"}
 
     def truncate(prompt, raw):
         text = prompt.read_text()
@@ -1083,17 +1097,19 @@ def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
             roots.append(root)
         if len(calls) > 1:
             return
-        prefix = b""
-        if fault in {"forbidden", "both"}:
+        access = b""
+        if foreign_access:
             foreign = state.parent / "reviews/archive/foreign.json"
-            events = read_event("codex", None, foreign)
-            prefix = b"".join(json.dumps(ev).encode() + b"\n" for ev in events)
+            events = read_event(cli, None, foreign)
+            access = b"".join(json.dumps(ev).encode() + b"\n" for ev in events)
         if roots and fault in {"damaged", "both"}:
             (root / index).write_bytes(b"no longer the same index")
-        raw.write_bytes(prefix + b'{"type":"item.completed","item":')
+        # A partial line can precede a complete tool event in a merged stream.
+        partial = b'{"type":"item.completed","item":'
+        raw.write_bytes(partial + b"\n" + access if later else access + partial)
 
-    _watch_monitor(monkeypatch, codex, after=truncate)
-    result = run_slot(SCAFFOLD, PRIMARY)
+    _watch_monitor(monkeypatch, claude if cli == "claude" else codex, after=truncate)
+    result = run_slot(SCAFFOLD, SECONDARY if cli == "claude" else PRIMARY)
     (attempt,) = _attempts(state)
     if fault == "intact":
         assert result.ok and result.data["accepted"] and len(calls) == 2, result.error
@@ -1109,7 +1125,7 @@ def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
     assert "truncated-output" in detail
     if fault in {"damaged", "both"}:
         assert manifest(calls[0][1])["private_inputs"]["index"] in detail
-    if fault in {"forbidden", "both"}:
+    if foreign_access:
         assert attempt["outcome"]["reason"].startswith("out-of-scope-access")
 
 
@@ -1351,6 +1367,45 @@ def _legacy(tmp_path, monkeypatch, case):
     monkeypatch.chdir(host)
     calls = provider_transport(monkeypatch, _answer(PLAN, [record["prior_run_id"]]))
     return host, record, record["state"], calls
+
+
+def test_ac9_new_private_list_cannot_replay_an_empty_current_launch(
+    tmp_path, monkeypatch
+):
+    """The legacy upgrade exception cannot admit new work on current records."""
+    from heddle.io import git
+
+    host, state = same_gate_host(tmp_path, monkeypatch, role=SCAFFOLD, window="all")
+    real = git.run_git
+
+    def clean(command, repo_root):
+        if command == ["git", "diff", "HEAD"]:
+            return "", None
+        return real(command, repo_root)
+
+    untracked = []
+    monkeypatch.setattr(git, "run_git", clean)
+    monkeypatch.setattr(
+        git, "discover_untracked_files", lambda repo_root: (untracked[:], None)
+    )
+    observed = _observe_preparations(monkeypatch)
+    calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    first = run_slot(SCAFFOLD, PRIMARY)
+    assert first.ok and first.data["accepted"], first.error
+    original = observed[-1]
+    assert original.review_inputs.index is None
+    original_state = state.read_bytes()
+    (host / "new-aux").touch()
+    untracked.append("new-aux")
+    repeated = run_slot(SCAFFOLD, PRIMARY)
+    current = observed[-1]
+    assert current.review_basis_hash == original.review_basis_hash
+    assert current.input_hash != original.input_hash
+    inputs = current.review_inputs
+    assert items(inputs.files, inputs.index, "untracked_files") == ["new-aux"]
+    assert len(calls) == 1 and state.read_bytes() == original_state
+    assert not repeated.ok, "a new private list must not count as an exact replay"
+    assert "already accepted and its input changed" in repeated.error.message
 
 
 def test_ac10_survivor_recorded_old_review_keeps_current_credit(tmp_path, monkeypatch):

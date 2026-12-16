@@ -32,6 +32,7 @@ from heddle.gate.types import (
 )
 from heddle.gate.validation import validate_review
 from tests.gate.test_tiering_roles import invocation
+from tests.review_session_input_helpers import compact_history as ledger_data
 from tests.structured_review_helpers import disposition, evidence, finding, finding_ref
 from tests.tiering_review_helpers import review_content
 
@@ -399,13 +400,6 @@ def compact(ctx):
     return prompt.build_rerun_ledger(ctx).text
 
 
-def ledger_data(text):
-    """Inspect the JSON carried by the actual ledger, independent of production."""
-    marker = "===== BEGIN COMPACT REVIEW HISTORY =====\n"
-    assert marker in text, "FAIL AC-2: no compact history in required input"
-    return json.JSONDecoder().raw_decode(text.split(marker, 1)[1])[0]
-
-
 def check_history(text, ids, expected, latest, targets):
     data = ledger_data(text)
     reports = data["reports"]
@@ -586,7 +580,15 @@ def test_ac1_discovery_and_legacy_ground(tmp_path, role, cli):
     first = prepare(ctx, cli)
     assert first.scope == ("m1" if role == "milestone-review" else "feature")
     assert first.invocation.exec_config.cli == cli
-    assert "optional_reports" not in first.transport.stdin
+    from tests.review_session_input_helpers import items, manifest
+
+    def no_private_reports(run):
+        assert "optional_reports" not in run.transport.stdin
+        ref = manifest(run.transport.stdin)["private_inputs"]
+        if ref:
+            assert not items(run.review_inputs.files, ref["index"], "reports")
+
+    no_private_reports(first)
     assert "Existing CLI" in first.transport.stdin
     body = review_content(role)
     report = artifact(RUNS[0], body, 1, "primary")
@@ -599,9 +601,10 @@ def test_ac1_discovery_and_legacy_ground(tmp_path, role, cli):
         prior_review_artifacts=(report,),
         prior_completed_runs=1,
     )
-    text = prepare(legacy, cli).transport.stdin
+    rerun = prepare(legacy, cli)
+    text = rerun.transport.stdin
     assert report.content in text and "Existing CLI" in text
-    assert "optional_reports" not in text
+    no_private_reports(rerun)
 
 
 @pytest.mark.parametrize("role", tuple(GATES))

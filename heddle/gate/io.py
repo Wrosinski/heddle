@@ -18,7 +18,6 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal
 
 from heddle.gate.cli import GateArgs
-from heddle.gate.input_navigation import optional_report_files
 from heddle.gate.results import bind_review_invocation, canonical_json
 from heddle.gate.types import GateContext, PreparedGateRun
 from heddle.io.process import (
@@ -178,6 +177,20 @@ def reviews_dir(ctx: GateContext) -> Path:
     if ctx.workspace_dir is not None:
         return ctx.workspace_dir / "reviews"
     return ctx.repo_root / "plans"
+
+
+def reserved_attempt_dir(ctx: GateContext, cli: str) -> Path:
+    """The attempt directory a preview measures with: the real review
+    directory and temporary prefix, with eight placeholder characters where
+    the launch draws its random name."""
+    name = gate_output_basename(
+        ctx.gate_type.name,
+        ctx.milestone if ctx.gate_type.milestone_output_naming else None,
+        cli,
+    )
+    if ctx.workspace_dir is None:
+        name = f"{ctx.feature}.{name}"
+    return reviews_dir(ctx).resolve() / f"{name}.tmp.{'0' * 8}"
 
 
 def gate_artifact_location(ctx: GateContext, args: GateArgs) -> tuple[Path, str]:
@@ -438,15 +451,19 @@ def write_report_marker(
     atomic_write_text(directory / REPORTS_PENDING, canonical_json(data).decode())
 
 
-def _report_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]]:
-    for number, report in enumerate(prepared.prior_reviews, start=1):
-        for name, data in optional_report_files(number, report.content.encode()):
-            yield report.run_id, name, data
+def _private_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]]:
+    """Each frozen private file in delivery order with its planned label,
+    so a failure names the original report run or the collection it serves."""
+    inputs = prepared.review_inputs
+    if inputs is None:
+        return
+    for name, data in inputs.files.items():
+        yield inputs.labels[name], name, data
 
 
 def publish_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
     """Write only generated filenames in this attempt's newly created directory."""
-    for source, name, data in _report_files(prepared):
+    for source, name, data in _private_files(prepared):
         try:
             with (paths.temp_dir / REPORTS_DIR / name).open("xb") as stream:
                 stream.write(data)
@@ -475,7 +492,7 @@ def verify_optional_reports(
             verify_staged_input(
                 paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"
             )
-        for source, name, data in _report_files(prepared):
+        for source, name, data in _private_files(prepared):
             try:
                 with open_report_file(directory, name) as stream:
                     if stream.read(len(data) + 1) != data:

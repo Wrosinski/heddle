@@ -25,7 +25,7 @@ from tests.gate.test_compact_review_ledger import (
     plan_response,
     reason,
 )
-from tests.gate.test_review_report_references import answer, index, manifest
+from tests.gate.test_review_report_references import answer, index
 from tests.runtime.test_review_retention import interpretation
 from tests.runtime.wheel_harness import write_executable
 from tests.secondary_rounds_helpers import windowed
@@ -125,18 +125,21 @@ def external_cli():
             peer = Path.cwd() / control["peer"]
             peer_sha256 = hashlib.sha256(peer.read_bytes()).hexdigest()
             read(peer)
-    metadata = json.JSONDecoder().raw_decode(
-        text.rsplit("===== BEGIN GATE RUNTIME MANIFEST =====\n", 1)[1]
-    )[0]
+    from page_reader import items, manifest, report_parts
+
+    ref = manifest(text)["private_inputs"]
+    entries = []
+    if ref:
+        root = Path(ref["root"])
+        entries = items(root, ref["index"], "reports")
     recovered = {}
     if label in ("retrieve", "damage", "failed-read"):
-        refs = metadata["optional_reports"]
-        for row in refs["entries"]:
-            pointer = Path(refs["root"]) / row["locator"]
-            read(pointer)
+        assert entries
+        for row in entries:
+            read(root / row["locator"])
             data = []
-            for part in json.loads(pointer.read_bytes())["pieces"]:
-                piece = pointer.parent / part["path"]
+            for name in report_parts(root, row):
+                piece = root / name
                 read(piece)
                 data.append(piece.read_bytes())
             recovered[row["run_id"]] = hashlib.sha256(b"".join(data)).hexdigest()
@@ -146,6 +149,7 @@ def external_cli():
         json.dumps(
             dict(
                 text=text,
+                entries=entries,
                 recovered=recovered,
                 route=route,
                 system_bytes=system_size,
@@ -189,6 +193,10 @@ def external_cli():
 
 def install_providers(case, root):
     root.mkdir()
+    shutil.copyfile(
+        Path(__file__).parents[1] / "review_session_input_helpers.py",
+        root / "page_reader.py",
+    )
     program = (
         "#!/usr/bin/env python3\n"
         + inspect.getsource(external_cli)
@@ -301,10 +309,8 @@ def historical_rounds(case, bin_dir, lanes):
         members = result["data"]["members"]
         assert [m["reviewer_slot"] for m in members] == list(SLOTS)
         for cli in lanes:
-            refs = manifest(call(bin_dir, cli, label)["text"]).get("optional_reports")
-            assert (
-                [r["run_id"] for r in refs["entries"]] == ids if ids else refs is None
-            )
+            entries = call(bin_dir, cli, label)["entries"]
+            assert [r["run_id"] for r in entries] == ids
         ids.extend(m["run_id"] for m in members)
         issued.extend(account(case, ids, old=number == 1))
         change(
@@ -605,7 +611,7 @@ def verify_journey(case, tmp_path, cli, report):
     )
     assert other["accepted"]
     assert untouched["recovered"] == {}
-    assert index(untouched["text"])["entries"] == index(text)["entries"]
+    assert untouched["entries"] == arrived["entries"]
     duties = [
         disposition(
             r,

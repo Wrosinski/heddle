@@ -34,7 +34,7 @@ from heddle.gate.io import (
     verify_optional_reports,
     write_report_marker,
 )
-from heddle.gate.preparation import prepared_validation_error
+from heddle.gate.preparation import PHYSICAL_DELIVERY_KEYS, prepared_validation_error
 from heddle.gate.results import (
     TruncatedReviewError,
     bind_review_result,
@@ -47,8 +47,12 @@ from heddle.gate.runners.antigravity import (
     AgyRunFailed,
     execute_antigravity,
 )
+from heddle.gate.runners.antigravity import (
+    transport_sizes as antigravity_transport_sizes,
+)
 from heddle.gate.runners.claude import execute_claude
 from heddle.gate.runners.codex import execute_codex, verify_codex_navigation
+from heddle.gate.runners.codex import transport_sizes as codex_transport_sizes
 from heddle.gate.summary import build_summary, write_summary
 from heddle.gate.types import (
     AgyVersion,
@@ -74,9 +78,16 @@ from heddle.kernel.project_config import (
 
 @contextmanager
 def _launch_input(
-    paths: GatePaths, prepared: PreparedGateRun, checkout: Path
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    checkout: Path,
+    cleanup_failures: list[str],
 ) -> Iterator[PreparedGateRun]:
-    """Only the physical transport sees the private path. Keep the logical capture."""
+    """Only the physical transport sees the private path. Keep the logical capture.
+
+    A final cleanup failure after a returned result is logged and added to
+    ``cleanup_failures`` for the caller to report with any failed outcome.
+    """
     offset = prepared.optional_root_offset
     if offset is None:
         yield prepared
@@ -115,8 +126,41 @@ def _launch_input(
                 f"Private report cleanup failed: {redact_text(str(cleanup))}"
             )
         raise
-    with optional_report_operation():
+    try:
         discard_optional_reports(paths.temp_dir)
+    except (OSError, ValueError) as cleanup:
+        # The verified outcome stands. The attempt inventory lists every
+        # private file that remains.
+        failure = (
+            f"private input cleanup failed for {paths.temp_dir.name}: "
+            f"{redact_text(str(cleanup))}"
+        )
+        append_log(paths.log, f"CleanupWarning: {failure}")
+        cleanup_failures.append(failure)
+
+
+def physical_delivery(prepared: PreparedGateRun, temp_dir: Path) -> dict[str, int]:
+    """The UTF-8 bytes the selected adapter sends on standard input, with its
+    framing, and stages as mandatory transport payload and index files for
+    ``prepared`` launched from ``temp_dir``."""
+    cli = prepared.invocation.exec_config.cli
+    if cli == "antigravity":
+        counts = antigravity_transport_sizes(temp_dir, prepared)
+    elif cli == "codex":
+        counts = codex_transport_sizes(temp_dir, prepared)
+    else:
+        counts = (len(prepared.transport.stdin.encode("utf-8")), 0, 0)
+    return dict(zip(PHYSICAL_DELIVERY_KEYS, counts, strict=True))
+
+
+def _failure_reason(execution: ExecutionResult) -> str:
+    """The adapter's failure, followed by any other it detected."""
+    assert execution.failure_reason is not None
+    if not execution.other_failures:
+        return execution.failure_reason.value
+    return f"{execution.failure_reason.value}: also " + ", ".join(
+        failure.value for failure in execution.other_failures
+    )
 
 
 class GateRunner:
@@ -133,6 +177,11 @@ class GateRunner:
         # production constructor path, and the engine never parses plan
         # frontmatter.
         self._context = context
+        # The bound launch's physical counts, once it is dispatched.
+        self.physical: dict[str, int] | None = None
+        # Private input cleanup failures after the launch returned a result.
+        # A success keeps them as warnings. A failure reports them.
+        self._cleanup_failures: list[str] = []
 
     def run(self) -> tuple[GateSummary, int]:
         resolved_ctx = self._context
@@ -198,8 +247,16 @@ class GateRunner:
 
             execution = None
             try:
-                with _launch_input(paths, prepared, resolved_ctx.repo_root) as launch:
+                with _launch_input(
+                    paths, prepared, resolved_ctx.repo_root, self._cleanup_failures
+                ) as launch:
                     paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
+                    self.physical = physical_delivery(launch, paths.temp_dir)
+                    append_log(
+                        paths.log,
+                        "Delivery:  "
+                        + " ".join(f"{k}={v}" for k, v in self.physical.items()),
+                    )
                     execution = self._execute(paths, launch.transport.stdin, launch)
             except OptionalReportError as error:
                 details = "\n".join((str(error), *getattr(error, "__notes__", ())))
@@ -212,6 +269,10 @@ class GateRunner:
                         "Investigate the access recorded in the gate log and correct "
                         "the review instructions before retrying from verified inputs."
                     )
+                    assert execution is not None
+                    if execution.other_failures:
+                        others = ", ".join(f.value for f in execution.other_failures)
+                        details = f"{others}. {details}"
                 elif failure is not None:
                     # Preserve the adapter's finding alongside the integrity
                     # failure without triggering an automatic provider retry.
@@ -237,7 +298,7 @@ class GateRunner:
                     diff=diff,
                     overlap=overlap,
                     preflight_result=preflight_result,
-                    reason=execution.failure_reason.value,
+                    reason=_failure_reason(execution),
                     execution=execution,
                     rotate_output=False,
                 )
@@ -554,7 +615,13 @@ class GateRunner:
         artifacts as directed, resolve prior findings, write the failure
         summary, and return exit 1. Preflight/execution failures preserve the
         prior completed output; validation failure keeps its historical
-        no-status-log behavior."""
+        no-status-log behavior.
+
+        A private input cleanup failure follows the classified reason, so the
+        failure category stays first and the attempt is never retried."""
+        if self._cleanup_failures:
+            separator = "." if ":" in reason else ":"
+            reason = f"{reason}{separator} " + ". ".join(self._cleanup_failures)
         rotate_existing_artifacts(
             paths,
             include_output=rotate_output,

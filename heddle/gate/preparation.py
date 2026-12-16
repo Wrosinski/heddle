@@ -35,14 +35,15 @@ from heddle.gate.extraction import (
 )
 from heddle.gate.input_navigation import (
     CODEX_INLINE_LIMIT,
+    INDEX_KIND,
     NAVIGATION_POLICY,
     OPTIONAL_ROOT,
     PRIVATE_INDEX,
     CaptureRoute,
     diff_paths,
-    optional_report_files,
     private_input_digest,
     private_input_pages,
+    private_report_files,
     route_antigravity_capture,
 )
 from heddle.gate.overlap import compute_overlap
@@ -125,7 +126,10 @@ if TYPE_CHECKING:
     from markdown_it.token import Token
 
 _BASIS_DOMAIN = b"heddle.gate-review-basis/v4"
-_INPUT_DOMAIN = b"heddle.gate-input/v4"
+# Every current launch, with or without private inputs. The v4 domain only
+# rebuilds the identity an accepted launch had before private delivery.
+_INPUT_DOMAIN = b"heddle.gate-input/v5"
+_LEGACY_INPUT_DOMAIN = b"heddle.gate-input/v4"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DIFF_CONSUMING_CONTEXT_BUILDERS = frozenset({"milestone", "test-scaffolding"})
 
@@ -212,6 +216,63 @@ def delivery_route(prepared: PreparedGateRun) -> str:
         return prepared.antigravity_route.kind
     lane = _lane_capabilities(prepared.invocation.exec_config.cli)
     return "indexed" if lane.needs_navigation(prepared.transport.stdin) else "stdin"
+
+
+# The physical launch: standard input with its framing, then the transport
+# files an adapter stages for mandatory content and their index.
+PHYSICAL_DELIVERY_KEYS = (
+    "physical_stdin_bytes",
+    "transport_payload_bytes",
+    "transport_index_bytes",
+)
+
+
+def delivery_projection(
+    prepared: PreparedGateRun,
+    physical: Mapping[str, int] | None = None,
+    *,
+    estimated: bool = False,
+) -> dict[str, Any]:
+    """One prepared launch's delivery, every count in UTF-8 bytes.
+
+    ``required_bytes`` is the assembled launch text before adapter routing,
+    ``required_volume_bytes`` adds the system text and required files, and
+    ``optional_bytes`` counts the eligible report bodies delivered privately.
+    ``physical`` gives the adapter's counts, None for a launch that is not
+    sent, and ``estimated`` marks counts measured at a reserved attempt path.
+    Workspace duties stay unverified. Nothing private is named.
+    """
+    inputs = prepared.review_inputs
+    transport = prepared.transport
+    required = len(transport.stdin.encode())
+    system = len((transport.system or "").encode())
+    sizes = dict(inputs.sizes) if inputs is not None else {}
+    return {
+        "route": delivery_route(prepared),
+        "required_bytes": required,
+        "system_bytes": system,
+        "optional_bytes": sum(
+            len(data)
+            for name, data in inputs.files.items()
+            if inputs.kinds[name] == "reports"
+        )
+        if inputs is not None
+        else 0,
+        "sizes": sizes,
+        "required_volume_bytes": required + system + sizes.get("required_files", 0),
+        "duties": [
+            {
+                **asdict(duty),
+                **({"verified": False} if duty.kind == "workspace" else {}),
+            }
+            for duty in (inputs.duties if inputs is not None else ())
+        ],
+        "physical_estimated": estimated,
+        **{
+            key: physical[key] if physical is not None else None
+            for key in PHYSICAL_DELIVERY_KEYS
+        },
+    }
 
 
 def encode_gate_manifest(records: tuple[tuple[str, bytes], ...]) -> bytes:
@@ -572,8 +633,9 @@ def _prepare_variant(
     """Pure rendering and identity over captured sources and disposition data."""
     lane = _lane_capabilities(invocation.exec_config.cli)
     ledger = build_rerun_ledger(context)
-    rendered, manifest_index = _runtime_sections(
-        context, captured, gate_type, lane, ledger
+    private = _private_plan(context, captured, ledger)
+    rendered, manifest_index, duties = _runtime_sections(
+        context, captured, gate_type, lane, ledger, private
     )
     runtime_sections = tuple(section.text for section in rendered)
     fixed = sum(section.fixed for section in rendered)
@@ -589,7 +651,7 @@ def _prepare_variant(
         fixed += len(NAVIGATION_POLICY.encode())
     route = lane.route_capture(stdin) if lane.route_capture is not None else None
     optional_root_offset = None
-    if ledger.entries:
+    if private.index is not None:
         # The root is the final field in the generated manifest. Measure back
         # from the end so navigation and leading whitespace cannot shift it.
         # Never search the full prompt: a diff or report may quote the marker.
@@ -606,7 +668,10 @@ def _prepare_variant(
         encode_gate_manifest(
             tuple(
                 _input_records(
-                    context, captured.basis.review_basis_hash, effective_digest
+                    context,
+                    captured.basis.review_basis_hash,
+                    effective_digest,
+                    private.identity,
                 )
             )
         )
@@ -656,16 +721,12 @@ def _prepare_variant(
         antigravity_route=route,
         optional_root_offset=optional_root_offset,
         review_inputs=_review_inputs(
-            context,
             captured,
-            gate_type,
-            ledger,
             transport,
+            private,
+            duties,
             fixed=fixed,
             required=sum(section.required for section in rendered),
-            carried=tuple(
-                dict.fromkeys(duty for section in rendered for duty in section.duties)
-            ),
         ),
     )
     if route is not None and route.kind == "refused":
@@ -695,6 +756,7 @@ class AntigravityInputTooLarge(KernelError):
                 f"amend the feature policy (heddle feature policy {prepared.feature} "
                 f"--from-file <policy>) to assign {prepared.gate} to another lane."
             ),
+            details={"delivery": delivery_projection(prepared)},
         )
 
 
@@ -704,46 +766,56 @@ def _runtime_sections(
     gate_type: GateType,
     lane: _LaneCapabilities,
     ledger: RerunLedger,
-) -> tuple[tuple[RenderedText, ...], int]:
-    runtime_sections: list[RenderedText] = []
+    private: _PrivatePlan,
+) -> tuple[tuple[RenderedText, ...], int, tuple[ReviewDuty, ...]]:
+    """The rendered runtime sections, the manifest's position and the duties.
+
+    The manifest names every duty, so it is built from the other sections'
+    carried material; it carries none of its own.
+    """
+    before: list[RenderedText] = []
     if captured.rule_context:
-        runtime_sections.append(RenderedText(captured.rule_context))
+        before.append(RenderedText(captured.rule_context))
     if ledger.text:
-        runtime_sections.append(
+        before.append(
             RenderedText(ledger.text, ledger.fixed, ledger.required, ledger.duties)
         )
     for builder, projection in zip(
         captured.contract.context_builders, captured.projections, strict=True
     ):
         if builder == "test-scaffolding" and projection.rendered.text:
-            runtime_sections.append(projection.rendered)
+            before.append(projection.rendered)
     local = lane.local_instructions
     if local is not None and gate_type.name in local.gates:
-        runtime_sections.append(local.build(context, gate_type.name))
-    manifest_index = len(runtime_sections)
-    runtime_sections.append(
-        measure_runtime_manifest(
-            build_runtime_manifest(
-                context,
-                captured.diff,
-                captured.overlap,
-                captured.preflight,
-                ledger,
-            )
-        )
-    )
+        before.append(local.build(context, gate_type.name))
+    after: list[RenderedText] = []
     if "milestone" in captured.contract.context_builders:
         milestone_projection = captured.projections[
             captured.contract.context_builders.index("milestone")
         ]
         # Only a lane with a milestone-context builder constructed any text.
         if milestone_projection.rendered.text:
-            runtime_sections.append(milestone_projection.rendered)
+            after.append(milestone_projection.rendered)
     if lane.lane_block is not None:
-        runtime_sections.append(
-            RenderedText(lane.lane_block, fixed=len(lane.lane_block.encode()))
+        after.append(RenderedText(lane.lane_block, fixed=len(lane.lane_block.encode())))
+    carried = tuple(
+        dict.fromkeys(duty for section in (*before, *after) for duty in section.duties)
+    )
+    duties = _review_duties(
+        context, captured, gate_type, ledger, carried, private.movable
+    )
+    manifest = measure_runtime_manifest(
+        build_runtime_manifest(
+            context,
+            captured.diff,
+            captured.overlap,
+            captured.preflight,
+            duties=duties,
+            paged=private.paged,
+            private_index=private.index,
         )
-    return tuple(runtime_sections), manifest_index
+    )
+    return (*before, manifest, *after), len(before), duties
 
 
 _AUXILIARY_LISTS = ("changed_files", "untracked_files", "overlap")
@@ -840,23 +912,32 @@ _DUTY_SOURCES: Mapping[str, str] = MappingProxyType(
 )
 
 
-def _review_inputs(
-    context: GateContext,
-    captured: _CapturedReviewInputs,
-    gate_type: GateType,
-    ledger: RerunLedger,
-    transport: PromptTransport,
-    *,
-    fixed: int,
-    required: int,
-    carried: tuple[str, ...],
-) -> ReviewInputs:
-    """Describe one prepared variant's inputs without changing its launch.
+@dataclass(frozen=True)
+class _PrivatePlan:
+    """The private delivery of one prepared variant, planned once.
 
-    The sizes measure the current launch, whose private files are the eligible
-    reports. The pages are where the movable auxiliary lists and the report
-    index go once delivered; until then those lists count as inline.
-    ``carried`` names the required duties whose material the launch carries.
+    ``movable`` classifies each nonempty auxiliary list and ``paged`` names
+    those that move. ``files`` holds each private file's name, bytes, kind
+    and frozen label in delivery order, ``index`` the root page or None when
+    nothing is private, and ``identity`` the digest of the logical private
+    items. Every file of an earlier report is labelled with its original run
+    ID, and every other file with its collection or the root index.
+    """
+
+    movable: Mapping[str, bool]
+    paged: tuple[str, ...]
+    index: str | None
+    files: tuple[tuple[str, bytes, str, str], ...]
+    identity: str | None
+
+
+def _private_plan(
+    context: GateContext, captured: _CapturedReviewInputs, ledger: RerunLedger
+) -> _PrivatePlan:
+    """Page each movable auxiliary list and the eligible report index.
+
+    Report bodies travel as pieces behind their locators. The identity binds
+    each logical item's name, kind, order and content, never a file name.
     """
     lists = {
         "changed_files": captured.diff.changed_files,
@@ -867,6 +948,7 @@ def _review_inputs(
     collections: list[tuple[str, tuple[Any, ...]]] = [
         (name, lists[name]) for name, moves in movable.items() if moves
     ]
+    paged = tuple(name for name, _ in collections)
     items = [
         (name, name, json.dumps(values).encode("ascii")) for name, values in collections
     ]
@@ -877,13 +959,42 @@ def _review_inputs(
         items.extend(
             (report.path, "reports", report.content.encode()) for report in reports
         )
-    report_files = [
-        file
-        for number, report in enumerate(reports, start=1)
-        for file in optional_report_files(number, report.content.encode())
-    ]
-    optional = sum(len(report.content.encode()) for report in reports)
+    files = (
+        *private_input_pages(collections),
+        *(
+            (name, data, kind, report.run_id)
+            for number, report in enumerate(reports, start=1)
+            for name, data, kind in private_report_files(
+                number, report.content.encode()
+            )
+        ),
+    )
+    return _PrivatePlan(
+        movable=MappingProxyType(movable),
+        paged=paged,
+        index=PRIVATE_INDEX if collections else None,
+        files=files,
+        identity=private_input_digest(items) if items else None,
+    )
+
+
+def _review_inputs(
+    captured: _CapturedReviewInputs,
+    transport: PromptTransport,
+    private: _PrivatePlan,
+    duties: tuple[ReviewDuty, ...],
+    *,
+    fixed: int,
+    required: int,
+) -> ReviewInputs:
+    """Describe one prepared variant's launch and private inputs.
+
+    The assembled categories partition the launch text. ``optional`` counts
+    the private list and report data once and ``index`` every page, locator
+    and report metadata piece.
+    """
     core = len(captured.prompt.transport.stdin.encode())
+    index = sum(len(data) for _, data, kind, _ in private.files if kind == INDEX_KIND)
     sizes = {
         "core": core,
         "fixed": fixed,
@@ -891,16 +1002,17 @@ def _review_inputs(
         "required_inline": required,
         "required_files": 0,
         "system": len((transport.system or "").encode()),
-        "optional": optional,
-        "index": sum(len(data) for _, data in report_files) - optional,
+        "optional": sum(len(data) for _, data, _, _ in private.files) - index,
+        "index": index,
     }
-    files = (*private_input_pages(collections), *report_files)
     return ReviewInputs(
         sizes=MappingProxyType(sizes),
-        duties=_review_duties(context, captured, gate_type, ledger, carried, movable),
-        index=PRIVATE_INDEX if collections else None,
-        files=MappingProxyType(dict(files)),
-        identity=private_input_digest(items) if items else None,
+        duties=duties,
+        index=private.index,
+        files=MappingProxyType({name: data for name, data, _, _ in private.files}),
+        identity=private.identity,
+        kinds=MappingProxyType({name: kind for name, _, kind, _ in private.files}),
+        labels=MappingProxyType({name: label for name, _, _, label in private.files}),
     )
 
 
@@ -1366,13 +1478,35 @@ def _reviewer_basis_manifest(
     return replace(evidence, components=tuple(components))
 
 
+def legacy_input_hash(
+    context: GateContext, prepared: PreparedGateRun, effective_prompt_sha256: str
+) -> str:
+    """The v4 exact call identity of this launch before private delivery.
+
+    Rebuilt from today's source facts with a recorded launch's own rendering
+    digest. No private input takes part, and no current identity can equal it.
+    """
+    records = _input_records(
+        context,
+        prepared.review_basis_hash,
+        effective_prompt_sha256,
+        domain=_LEGACY_INPUT_DOMAIN,
+    )
+    return hashlib.sha256(encode_gate_manifest(tuple(records))).hexdigest()
+
+
 def _input_records(
     context: GateContext,
     review_basis_hash: str,
     effective_prompt_sha256: str,
+    private_inputs: str | None = None,
+    *,
+    domain: bytes = _INPUT_DOMAIN,
 ) -> list[tuple[str, bytes]]:
+    """The exact call identity's records. ``private_inputs`` digests the
+    logical private items and is recorded only when there are any."""
     records: list[tuple[str, bytes]] = [
-        ("domain", _INPUT_DOMAIN),
+        ("domain", domain),
         ("review_basis_hash", review_basis_hash.encode("ascii")),
         ("effective_prompt_sha256", effective_prompt_sha256.encode("ascii")),
         ("prior_completed_runs", str(context.prior_completed_runs).encode("ascii")),
@@ -1397,6 +1531,8 @@ def _input_records(
                 ),
             )
         )
+    if private_inputs is not None:
+        records.append(("private_inputs", private_inputs.encode("ascii")))
     return records
 
 

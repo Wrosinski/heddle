@@ -205,6 +205,8 @@ class GateUsableReviewCapture:
     artifact: ArtifactRef
     structure_warnings: tuple[str, ...]
     artifacts: tuple[ArtifactRef, ...] = ()
+    # The dispatched launch's physical byte counts; None when not dispatched.
+    physical_delivery: Mapping[str, int] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.artifact.role != "capture":
@@ -247,6 +249,8 @@ class GateCanonicalReview:
     artifact: ArtifactRef
     structure_warnings: tuple[str, ...] = ()
     artifacts: tuple[ArtifactRef, ...] = ()
+    # The dispatched launch's physical byte counts; None when not dispatched.
+    physical_delivery: Mapping[str, int] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.artifact.role != "canonical":
@@ -412,10 +416,16 @@ class ReviewInputs:
     ``navigation`` and ``required_inline`` partition the assembled text;
     ``required_files`` counts mandatory evidence files, ``system`` the separate
     system text, ``optional`` the private report bodies and ``index`` their
-    private locators. ``duties`` names every obligation in order. ``index`` and
-    ``files`` describe the private pages planned for the auxiliary lists and
-    eligible reports, with ``index`` naming the root page or None when nothing
-    is private. ``identity`` digests those private inputs, or is None.
+    private pages, locators and report metadata. ``duties`` names every
+    obligation in order. ``index`` and ``files`` describe the private pages
+    delivered for the paged auxiliary lists and eligible reports, in delivery
+    order, with ``index`` naming the root page or None when nothing is
+    private. ``kinds`` gives each file's kind: ``index`` for pages, locators
+    and report metadata, otherwise its collection. ``labels`` names what each
+    file serves, frozen at planning for diagnostics: the original run ID for
+    an earlier report's locator, pieces and locator pages, otherwise the
+    collection or, for the root page, ``index``. ``identity`` digests the
+    logical private inputs, or is None.
     """
 
     sizes: Mapping[str, int]
@@ -423,6 +433,8 @@ class ReviewInputs:
     index: str | None
     files: Mapping[str, bytes]
     identity: str | None
+    kinds: Mapping[str, str]
+    labels: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -485,8 +497,23 @@ class PreparedGateRun:
 
 
 @dataclass(frozen=True)
+class PrivateInputRecord:
+    """One private file a launch delivered: its generated name, its kind
+    (``index`` or a collection) and its UTF-8 size and digest."""
+
+    name: str
+    kind: str
+    bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class ReviewValidationInputs:
-    """Only the frozen operands used to validate an interpreted current review."""
+    """Only the frozen operands used to validate an interpreted current review.
+
+    ``private_inputs`` lists the launch's private files in delivery order, or
+    is None for a launch, or an older capture, without any.
+    """
 
     gate: str
     ac_ids: tuple[str, ...]
@@ -496,6 +523,7 @@ class ReviewValidationInputs:
     prior_reviews: tuple[PriorReviewArtifact, ...]
     review_decisions: tuple[ReviewDecision, ...]
     required_prior_references: tuple[tuple[str, str], ...] | None = None
+    private_inputs: tuple[PrivateInputRecord, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -705,6 +733,9 @@ class ExecutionResult:
     audit: dict[str, Any] | None = None
     # The launch's context-window facts; None where no reviewer ran.
     context: ContextInfo | None = None
+    # Other failures detected for the same launch, kept after failure_reason
+    # when an out-of-scope access outranks them.
+    other_failures: tuple[FailureReason, ...] = ()
 
 
 @dataclass(frozen=True)

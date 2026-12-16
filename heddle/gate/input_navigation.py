@@ -50,6 +50,11 @@ _RANGE_BYTES = 32_768
 # The root page of an attempt's private inputs. Every other page and piece is
 # reached from it through ordered ranges.
 PRIVATE_INDEX = "index.json"
+# The kind of every private file that only locates other files: a page, a
+# report locator, or a piece of a collection that indexes report bodies.
+INDEX_KIND = "index"
+# Collections whose values describe other private files rather than evidence.
+_METADATA_COLLECTIONS = frozenset({"reports"})
 # Bump when the page layout or the digest framing changes, so a different
 # delivery of the same logical inputs never reuses an earlier call.
 _PRIVATE_DOMAIN = b"heddle.private-inputs/v1"
@@ -139,15 +144,22 @@ def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]
     the page limits is itself paged: it becomes the root of ``report_pieces``
     ranges over the same pieces, so every file stays within both limits.
     """
+    for name, data, _ in private_report_files(number, raw):
+        yield name, data
+
+
+def private_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes, str]]:
+    """``optional_report_files`` with each file's kind: ``reports`` for a piece
+    of the report body and ``INDEX_KIND`` for its locator and locator pages."""
     pieces = []
     for part, chunk in enumerate(_chunk_plan(raw, unicode_lines=True), start=1):
         name = f"report-{number}-{part}.txt"
         pieces.append({"path": name, "sha256": chunk.sha256})
-        yield name, raw[chunk.start : chunk.end]
+        yield name, raw[chunk.start : chunk.end], "reports"
     locator = optional_report_locator(number)
     index = json.dumps({"pieces": pieces}, separators=(",", ":")).encode("ascii")
     if _fits(index):
-        yield locator, index
+        yield locator, index, INDEX_KIND
         return
     rows = [
         _row(
@@ -160,15 +172,15 @@ def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]
         )
         for ordinal, piece in enumerate(pieces, start=1)
     ]
-    pages: list[tuple[str, bytes]] = []
+    pages: list[tuple[str, bytes, str]] = []
     root = _root_page({"report_pieces": rows}, f"report-{number}-index", pages)
-    yield from pages
-    yield locator, root
+    yield from ((name, data, INDEX_KIND) for name, data, _ in pages)
+    yield locator, root, INDEX_KIND
 
 
 def private_input_pages(
     collections: Iterable[tuple[str, Sequence[Any]]],
-) -> tuple[tuple[str, bytes], ...]:
+) -> tuple[tuple[str, bytes, str, str], ...]:
     """Plan bounded pages for ordered collections of JSON values.
 
     The root page, ``PRIVATE_INDEX``, comes first. Its ordered ``ranges`` cover
@@ -179,16 +191,31 @@ def private_input_pages(
     A sorted collection of short strings also labels each range with its
     ``lower`` and ``upper`` value for lookup by name. Every file stays within
     the chunk byte and line limits. Nothing is planned for empty collections.
+
+    Each file carries its kind and then its label. A piece of values takes
+    its collection's name as kind, and a page, or a piece of a collection
+    describing other private files, is ``INDEX_KIND``. The label is the
+    collection a piece or page serves, and ``INDEX_KIND`` for the root.
     """
-    files: list[tuple[str, bytes]] = []
-    tops = {
-        collection: _value_pieces(collection, values, files)
-        for collection, values in collections
-        if values
-    }
+    files: list[tuple[str, bytes, str]] = []
+    pieces: dict[str, str] = {}
+    tops: dict[str, list[_Row]] = {}
+    for collection, values in collections:
+        if not values:
+            continue
+        tops[collection] = _value_pieces(collection, values, files)
+        kind = INDEX_KIND if collection in _METADATA_COLLECTIONS else collection
+        pieces.update((str(row["path"]), kind) for row, _ in tops[collection])
     if not tops:
         return ()
-    return ((PRIVATE_INDEX, _root_page(tops, "index", files)), *files)
+    root = _root_page(tops, "index", files)
+    return (
+        (PRIVATE_INDEX, root, INDEX_KIND, INDEX_KIND),
+        *(
+            (name, data, pieces.get(name, INDEX_KIND), label)
+            for name, data, label in files
+        ),
+    )
 
 
 def private_input_digest(items: Iterable[tuple[str, str, bytes]]) -> str:
@@ -235,7 +262,7 @@ def _fits(data: bytes) -> bool:
 
 
 def _value_pieces(
-    collection: str, values: Sequence[Any], files: list[tuple[str, bytes]]
+    collection: str, values: Sequence[Any], files: list[tuple[str, bytes, str]]
 ) -> list[_Row]:
     """Pack one serialized value per line into pieces, returning their ranges."""
     encoded = [_line(value) for value in values]
@@ -266,7 +293,7 @@ def _value_pieces(
     rows = []
     for number, (start, end, data) in enumerate(spans, start=1):
         name = f"{collection}-{number}.txt"
-        files.append((name, data))
+        files.append((name, data, collection))
         labels = {"lower": values[start], "upper": values[end]} if labelled else {}
         rows.append(
             _row(
@@ -284,7 +311,7 @@ def _value_pieces(
 def _root_page(
     collections: Mapping[str, list[_Row]],
     prefix: str,
-    files: list[tuple[str, bytes]],
+    files: list[tuple[str, bytes, str]],
 ) -> bytes:
     """The page holding every collection's top ranges, deepening the longest
     collection by one level of pages until the root fits."""
@@ -301,8 +328,13 @@ def _root_page(
     return root
 
 
-def _group(rows: list[_Row], prefix: str, files: list[tuple[str, bytes]]) -> list[_Row]:
-    """Pack consecutive ranges into pages, returning one range per page."""
+def _group(
+    rows: list[_Row], prefix: str, files: list[tuple[str, bytes, str]]
+) -> list[_Row]:
+    """Pack consecutive ranges into pages, returning one range per page.
+
+    Each page is labelled with the collection its ranges cover.
+    """
     parents: list[_Row] = []
     start = 0
     while start < len(rows):
@@ -314,8 +346,8 @@ def _group(rows: list[_Row], prefix: str, files: list[tuple[str, bytes]]) -> lis
                 break
             size, end = grown, end + 1
         name = f"{prefix}-{len(parents) + 1}.json"
-        files.append((name, _page(rows[start:end])))
         head, tail = rows[start][0], rows[end - 1][0]
+        files.append((name, _page(rows[start:end]), str(head["collection"])))
         labels = (
             {"lower": head["lower"], "upper": tail["upper"]} if "lower" in head else {}
         )

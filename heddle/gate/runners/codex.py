@@ -18,12 +18,14 @@ from heddle.gate.io import (
     GatePaths,
     append_log,
     optional_report_operation,
+    temporary_artifacts,
     verify_optional_reports,
     verify_staged_input,
 )
 from heddle.gate.results import (
     MAX_STREAM_BYTES,
     TruncatedReviewError,
+    complete_stream_events,
     read_bounded,
 )
 from heddle.gate.runners.codex_diagnostics import build_bundle
@@ -59,7 +61,7 @@ def _validate_input_index(paths: GatePaths, prepared: PreparedGateRun) -> None:
     verify_staged_input(
         paths.temp_dir / "launch.md",
         _launch_instructions(
-            paths, prepared.transport.stdin.encode(), expected
+            paths.temp_dir, prepared.transport.stdin.encode(), expected
         ).encode(),
         "captured Codex launch pointer",
     )
@@ -77,17 +79,29 @@ def verify_codex_navigation(paths: GatePaths, prepared: PreparedGateRun) -> None
         _validate_input_index(paths, prepared)
 
 
-def _launch_instructions(paths: GatePaths, captured: bytes, index: bytes) -> str:
+def transport_sizes(temp_dir: Path, prepared: PreparedGateRun) -> tuple[int, int, int]:
+    """The UTF-8 bytes on standard input, of the staged input and of its index
+    for ``prepared`` launched from ``temp_dir``; the last two are 0 inline."""
+    text = prepared.transport.stdin
+    captured = text.encode("utf-8")
+    if len(text) <= CODEX_INLINE_LIMIT:
+        return len(captured), 0, 0
+    index = navigation_index(text, prepared.diff_text)
+    launch = _launch_instructions(temp_dir, captured, index).encode("utf-8")
+    return len(launch), len(captured), len(index)
+
+
+def _launch_instructions(temp_dir: Path, captured: bytes, index: bytes) -> str:
     """Derive both pointers from the planned paths, independent of staged bytes."""
     return (
         "This gate's complete captured review input exceeds the inline transport "
         "limit and is supplied in a local UTF-8 file.\n"
         + json.dumps(
             {
-                "input_file": str(paths.prompt.absolute()),
+                "input_file": str(temporary_artifacts(temp_dir)["prompt"].absolute()),
                 "bytes": len(captured),
                 "sha256": hashlib.sha256(captured).hexdigest(),
-                "index_file": str((paths.temp_dir / "input-index.json").absolute()),
+                "index_file": str((temp_dir / "input-index.json").absolute()),
                 "index_bytes": len(index),
                 "index_sha256": hashlib.sha256(index).hexdigest(),
             },
@@ -115,7 +129,7 @@ def _codex_stdin(paths: GatePaths, prepared: PreparedGateRun) -> Path:
     with index_path.open("xb") as handle:
         handle.write(index)
     with launch.open("x", encoding="utf-8") as handle:
-        handle.write(_launch_instructions(paths, captured, index))
+        handle.write(_launch_instructions(paths.temp_dir, captured, index))
     append_log(
         paths.log,
         f"CodexInputDelivery: captured-file/v2 launch={launch} "
@@ -248,6 +262,11 @@ def execute_codex(
             if isinstance(error, TruncatedReviewError)
             else FailureReason.INVALID_OUTPUT_STRUCTURE
         )
+        others: tuple[FailureReason, ...] = ()
+        if _reaches_reviews(args, paths, complete_stream_events(paths.raw_out)):
+            # Access outranks the stream failure, which stays a cause and
+            # therefore permits no retry.
+            failure, others = FailureReason.OUT_OF_SCOPE_ACCESS, (failure,)
         return ExecutionResult(
             monitor=monitor,
             cli_exit=monitor.exit_code,
@@ -258,6 +277,7 @@ def execute_codex(
             codex_diagnostics=None,
             json_message_path=None,
             context=_codex_context(paths),
+            other_failures=others,
         )
     bundle = build_bundle(
         raw_out=paths.raw_out,

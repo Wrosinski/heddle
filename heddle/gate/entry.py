@@ -1096,6 +1096,9 @@ def run_gate_for_runtime(
         _archive_attempt(summary, attempt)
 
     output_path = Path(summary.io.output) if summary.io.output else None
+    # Private files a failed cleanup left behind, logged before the log is
+    # published, are inventoried with every outcome.
+    leftovers, leftover_warnings = _private_leftovers(context, summary)
     if gate_exit == 0 and summary.retained_review is not None:
         from heddle.gate.retained import serialize_capture
 
@@ -1111,7 +1114,8 @@ def run_gate_for_runtime(
             capture=summary.retained_review,
             artifact=primary,
             structure_warnings=tuple(summary.output_contract.structure_warnings),
-            artifacts=artifacts,
+            artifacts=(*artifacts, *leftovers),
+            physical_delivery=runner.physical,
         )
     report_findings: list[dict] = []
     artifact_sha256: str | None
@@ -1188,29 +1192,37 @@ def run_gate_for_runtime(
             result=summary.review_result,
             artifact=primary,
             structure_warnings=tuple(structure_warnings),
-            artifacts=_emitted_gate_artifacts(context, summary, primary),
+            artifacts=(*_emitted_gate_artifacts(context, summary, primary), *leftovers),
+            physical_delivery=runner.physical,
         )
     reason = str(summary.reason or "execution-failure")
-    reports: tuple[ArtifactRef, ...] = ()
-    if summary.artifacts.prompt:
-        from heddle.gate.io import append_log
-
-        warnings: list[str] = []
-        reports = _remaining_report_artifacts(
-            _workspace_dir(context), Path(summary.artifacts.prompt).parent, warnings
-        )
-        for warning in warnings:
-            reason += f" {warning}"
-            if summary.artifacts.log:
-                append_log(Path(summary.artifacts.log), warning)
+    reason += "".join(f" {warning}" for warning in leftover_warnings)
     failure_artifacts = _emitted_gate_artifacts(context, summary, None)
     return GateEngineFailure(
         gate_exit=gate_exit,
         reason=reason,
         rerun_recommended=rerun,
         structure_warnings=tuple(structure_warnings),
-        artifacts=(*failure_artifacts, *reports),
+        artifacts=(*failure_artifacts, *leftovers),
     )
+
+
+def _private_leftovers(
+    context: GateContext, summary: GateSummary
+) -> tuple[tuple[ArtifactRef, ...], list[str]]:
+    """The attempt's remaining private files, each inventory failure logged."""
+    if not summary.artifacts.prompt:
+        return (), []
+    from heddle.gate.io import append_log
+
+    warnings: list[str] = []
+    reports = _remaining_report_artifacts(
+        _workspace_dir(context), Path(summary.artifacts.prompt).parent, warnings
+    )
+    if summary.artifacts.log:
+        for warning in warnings:
+            append_log(Path(summary.artifacts.log), warning)
+    return reports, warnings
 
 
 def _findings_dict(findings: FindingsInfo | None) -> dict[str, Any]:

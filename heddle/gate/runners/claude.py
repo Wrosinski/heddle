@@ -18,6 +18,7 @@ from heddle.gate.results import (
     MAX_STREAM_BYTES,
     TruncatedReviewError,
     canonical_json,
+    complete_stream_events,
 )
 from heddle.gate.runners.context_window import (
     log_context,
@@ -194,6 +195,7 @@ def execute_claude(
         before_spawn=lambda: verify_optional_reports(paths, prepared),
     )
     failure_reason: FailureReason | None
+    other_failures: tuple[FailureReason, ...] = ()
     response_warning = None
     response_channel = "claude.structured_output"
     try:
@@ -206,6 +208,11 @@ def execute_claude(
             if isinstance(error, TruncatedReviewError)
             else FailureReason.INVALID_OUTPUT_STRUCTURE
         )
+        if _reaches_reviews(paths, complete_stream_events(paths.raw_out)):
+            # Access outranks the stream failure, which stays a cause and
+            # therefore permits no retry.
+            other_failures = (failure_reason,)
+            failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
     else:
         failure_reason = classify_claude(monitor, paths.raw_out, events)
         _log_model_change(paths, events)
@@ -261,6 +268,7 @@ def execute_claude(
         response_warning=response_warning,
         response_channel=response_channel,
         context=context,
+        other_failures=other_failures,
     )
 
 

@@ -34,6 +34,7 @@ from heddle.gate.types import (
     ExecutionResult,
     PreparedGateRun,
     PriorReviewArtifact,
+    PrivateInputRecord,
     PromptTransport,
     ReviewDecision,
     ReviewValidationInputs,
@@ -85,6 +86,7 @@ def capture_review(
             prepared.prior_reviews,
             prepared.review_decisions,
             prepared.required_prior_references,
+            _private_inputs(prepared),
         ),
         read_bounded(execution.raw_out_path, MAX_STREAM_BYTES),
         read_bounded(selected, MAX_REVIEW_BYTES)
@@ -94,6 +96,44 @@ def capture_review(
         or f"{invocation.execution.cli}.native-selected-response",
         (warning,),
     )
+
+
+def _private_inputs(
+    prepared: PreparedGateRun,
+) -> tuple[PrivateInputRecord, ...] | None:
+    """Each private file's name, kind, size and digest, in delivery order."""
+    inputs = prepared.review_inputs
+    if inputs is None or not inputs.files:
+        return None
+    return tuple(
+        PrivateInputRecord(
+            name, inputs.kinds[name], len(data), hashlib.sha256(data).hexdigest()
+        )
+        for name, data in inputs.files.items()
+    )
+
+
+def _decode_private_inputs(rows: Any) -> tuple[PrivateInputRecord, ...]:
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("invalid captured private inputs")
+    records = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"name", "kind", "bytes", "sha256"}
+            or not all(
+                isinstance(row[key], str) and row[key] for key in ("name", "kind")
+            )
+            or type(row["bytes"]) is not int
+            or row["bytes"] < 1
+            or not isinstance(row["sha256"], str)
+            or len(row["sha256"]) != 64
+        ):
+            raise ValueError("invalid captured private input record")
+        records.append(PrivateInputRecord(**row))
+    if len({record.name for record in records}) != len(records):
+        raise ValueError("captured private input names must be distinct")
+    return tuple(records)
 
 
 def _bytes(value: bytes | None) -> dict[str, Any] | None:
@@ -119,6 +159,7 @@ def _captured_source(prior: PriorReviewArtifact) -> str:
 
 def serialize_capture(capture: CapturedReview) -> bytes:
     targets = capture.validation.required_prior_references
+    private = capture.validation.private_inputs
     value = {
         "schema": CAPTURE_SCHEMA,
         "invocation": asdict(capture.invocation),
@@ -143,6 +184,13 @@ def serialize_capture(capture: CapturedReview) -> bytes:
                 asdict(d) for d in capture.validation.review_decisions
             ],
             **({"required_prior_references": targets} if targets is not None else {}),
+            # Absent from a capture of a launch without private inputs, as
+            # from every capture written before they existed.
+            **(
+                {"private_inputs": [asdict(record) for record in private]}
+                if private is not None
+                else {}
+            ),
         },
         "completion": {"exit_code": 0, "termination": "completed"},
         "response": {
@@ -229,6 +277,9 @@ def decode_capture(raw: bytes) -> CapturedReview:
                 tuple(prior_reviews),
                 tuple(ReviewDecision(**d) for d in validation["review_decisions"]),
                 targets,
+                _decode_private_inputs(validation["private_inputs"])
+                if "private_inputs" in validation
+                else None,
             ),
             _decode_bytes(response["raw_stream"], MAX_STREAM_BYTES),
             _decode_bytes(response["selected_response"], MAX_REVIEW_BYTES)

@@ -1252,6 +1252,13 @@ class TestDelivery:
             assert delivered_targets(text) == list(TARGETS)
         assert "private_inputs" in manifest(text)
         if expected:
+            assert "without material new evidence" in _block(text, expected)
+            # An unconditional ban in the surrounding instructions would
+            # contradict the exception, even with a correct named block.
+            assert (
+                "Never reopen settled ground, including accepted risks, "
+                "or duplicate pending decisions." not in text
+            )
             # Keep the actual exception rule with its context for inspection.
             print(purpose, expected, _block(text, expected), sep="\n")
 

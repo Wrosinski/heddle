@@ -20,6 +20,27 @@ def manifest(text: str) -> dict:
     return data
 
 
+HISTORY_MARKERS = tuple(
+    f"===== BEGIN {name} =====\n"
+    for name in (
+        "DISPOSITION RERUN LEDGER",
+        "ADJUDICATED DECISION GROUND",
+        "COMPACT REVIEW HISTORY",
+    )
+)
+
+
+def history_marker(text):
+    """Assigned history begins with JSON. First rounds and flat reruns do not."""
+    return next((marker for marker in HISTORY_MARKERS if marker + "{" in text), None)
+
+
+def compact_history(text):
+    marker = history_marker(text)
+    assert marker, "FAIL missing prior review history and verification targets"
+    return json.JSONDecoder().raw_decode(text.split(marker, 1)[1])[0]
+
+
 def private_root(text: str, checkout: Path, workspace: Path) -> Path | None:
     data = manifest(text)
     assert "private_inputs" in data, "FAIL missing private input declaration"

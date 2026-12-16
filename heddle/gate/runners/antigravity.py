@@ -45,7 +45,7 @@ from heddle.gate.io import (
     verify_optional_reports,
     write_launch_record,
 )
-from heddle.gate.prompt import OPTIONAL_REPORT_ACCESS
+from heddle.gate.prompt import PRIVATE_INPUT_ACCESS
 from heddle.gate.results import (
     MAX_EVENT_BYTES,
     MAX_REVIEW_BYTES,
@@ -192,9 +192,9 @@ def _pointer(index: Path) -> str:
             "index order: a chunk left unread fails the review. Your "
             "instructions continue in those chunks; follow them once every "
             "chunk is read.",
-            OPTIONAL_REPORT_ACCESS,
-            "Use only `view_file` for those reports. They cannot substitute for "
-            "mandatory chunks.",
+            PRIVATE_INPUT_ACCESS,
+            "Use only `view_file` for those private inputs. They cannot "
+            "substitute for mandatory chunks.",
             "",
         )
     )
@@ -255,6 +255,19 @@ def plan_transport(temp_dir: Path, prepared: PreparedGateRun) -> Transport:
     ).encode("utf-8")
     return Transport(
         files=files, launch_message=message, schema=schema, chunks=tuple(chunks)
+    )
+
+
+def transport_sizes(temp_dir: Path, prepared: PreparedGateRun) -> tuple[int, int, int]:
+    """The UTF-8 bytes of the launch message, of the mandatory chunks and of
+    their index for ``prepared`` launched from ``temp_dir``; the last two are
+    0 inline."""
+    transport = plan_transport(temp_dir, prepared)
+    index = transport.files.get(temp_dir / CHUNK_INDEX_NAME, b"")
+    return (
+        len(transport.files[transport.launch_message]),
+        sum(len(transport.files[chunk]) for chunk in transport.chunks),
+        len(index),
     )
 
 
