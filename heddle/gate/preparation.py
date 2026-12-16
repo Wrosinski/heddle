@@ -15,11 +15,11 @@ import io
 import json
 import re
 import tokenize
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 from heddle.gate.diff import BaselineTestChange, baseline_test_changes
 from heddle.gate.extraction import (
@@ -33,13 +33,19 @@ from heddle.gate.input_navigation import (
     CODEX_INLINE_LIMIT,
     NAVIGATION_POLICY,
     OPTIONAL_ROOT,
+    PRIVATE_INDEX,
     CaptureRoute,
+    diff_paths,
+    optional_report_files,
+    private_input_digest,
+    private_input_pages,
     route_antigravity_capture,
 )
 from heddle.gate.overlap import compute_overlap
 from heddle.gate.preflight import preflight
 from heddle.gate.prompt import (
     ANTIGRAVITY_LANE_BLOCK,
+    RELEVANT_TEST_FILES,
     RerunLedger,
     build_antigravity_milestone_context,
     build_codex_local_review_instructions,
@@ -47,6 +53,7 @@ from heddle.gate.prompt import (
     build_rerun_ledger,
     build_runtime_manifest,
     build_test_scaffolding_context,
+    measure_runtime_manifest,
     render_template,
     resolve_tests_root,
 )
@@ -63,11 +70,14 @@ from heddle.gate.types import (
     PreparedDiff,
     PreparedGateRun,
     PromptTransport,
+    RenderedText,
     ResolvedGateInvocation,
     ResolvedGatePrompt,
     ReviewBasis,
     ReviewDecision,
+    ReviewDuty,
     ReviewedInput,
+    ReviewInputs,
 )
 from heddle.io.git import (
     GitError,
@@ -111,7 +121,7 @@ _DIFF_CONSUMING_CONTEXT_BUILDERS = frozenset({"milestone", "test-scaffolding"})
 class _MilestoneContextBuilder(Protocol):
     def __call__(
         self, ctx: GateContext, diff: DiffResult, gate_name: str, *, diff_text: str
-    ) -> str: ...
+    ) -> RenderedText: ...
 
 
 @dataclass(frozen=True)
@@ -119,7 +129,7 @@ class _LocalInstructions:
     """A lane's local-workspace instruction section and the gates that carry it."""
 
     gates: frozenset[str]
-    build: Callable[[GateContext, str], str]
+    build: Callable[[GateContext, str], RenderedText]
 
 
 @dataclass(frozen=True)
@@ -282,6 +292,8 @@ class _CapturedReviewInputs:
     diagnostics: tuple[str, ...]
     binding_issues: tuple[TestBindingIssue, ...]
     manifest: SourceEvidence | None = None
+    # The RELEVANT TEST FILES a scaffolding launch carries, in delivered order.
+    relevant_tests: tuple[str, ...] = ()
 
 
 def _capture_review_inputs(
@@ -432,6 +444,7 @@ def _capture_review_inputs(
             if basis_only or context.review_assignment is not None
             else None
         ),
+        relevant_tests=scaffold_paths,
     )
 
 
@@ -535,9 +548,11 @@ def _prepare_variant(
     """Pure rendering and identity over captured sources and disposition data."""
     lane = _lane_capabilities(invocation.exec_config.cli)
     ledger = build_rerun_ledger(context)
-    runtime_sections, manifest_index = _runtime_sections(
+    rendered, manifest_index = _runtime_sections(
         context, captured, gate_type, lane, ledger
     )
+    runtime_sections = tuple(section.text for section in rendered)
+    fixed = sum(section.fixed for section in rendered)
     stdin = "\n\n".join(
         section
         for section in (captured.prompt.transport.stdin, *runtime_sections)
@@ -547,6 +562,7 @@ def _prepare_variant(
         # This changes review behavior, unlike the transport-only wrapper.
         # Test the original assembled length once: the inline boundary stays put.
         stdin = NAVIGATION_POLICY + "\n\n" + stdin
+        fixed += len(NAVIGATION_POLICY.encode())
     route = lane.route_capture(stdin) if lane.route_capture is not None else None
     optional_root_offset = None
     if ledger.entries:
@@ -615,6 +631,15 @@ def _prepare_variant(
         ),
         antigravity_route=route,
         optional_root_offset=optional_root_offset,
+        review_inputs=_review_inputs(
+            context,
+            captured,
+            gate_type,
+            ledger,
+            transport,
+            fixed=fixed,
+            required=sum(section.required for section in rendered),
+        ),
     )
     if route is not None and route.kind == "refused":
         raise AntigravityInputTooLarge(prepared, route, ledger.ledger_bytes)
@@ -652,28 +677,32 @@ def _runtime_sections(
     gate_type: GateType,
     lane: _LaneCapabilities,
     ledger: RerunLedger,
-) -> tuple[tuple[str, ...], int]:
-    runtime_sections: list[str] = []
+) -> tuple[tuple[RenderedText, ...], int]:
+    runtime_sections: list[RenderedText] = []
     if captured.rule_context:
-        runtime_sections.append(captured.rule_context)
+        runtime_sections.append(RenderedText(captured.rule_context))
     if ledger.text:
-        runtime_sections.append(ledger.text)
+        runtime_sections.append(
+            RenderedText(ledger.text, ledger.fixed, ledger.required)
+        )
     for builder, projection in zip(
         captured.contract.context_builders, captured.projections, strict=True
     ):
-        if builder == "test-scaffolding" and projection.text:
-            runtime_sections.append(projection.text)
+        if builder == "test-scaffolding" and projection.rendered.text:
+            runtime_sections.append(projection.rendered)
     local = lane.local_instructions
     if local is not None and gate_type.name in local.gates:
         runtime_sections.append(local.build(context, gate_type.name))
     manifest_index = len(runtime_sections)
     runtime_sections.append(
-        build_runtime_manifest(
-            context,
-            captured.diff,
-            captured.overlap,
-            captured.preflight,
-            ledger,
+        measure_runtime_manifest(
+            build_runtime_manifest(
+                context,
+                captured.diff,
+                captured.overlap,
+                captured.preflight,
+                ledger,
+            )
         )
     )
     if "milestone" in captured.contract.context_builders:
@@ -681,11 +710,298 @@ def _runtime_sections(
             captured.contract.context_builders.index("milestone")
         ]
         # Only a lane with a milestone-context builder constructed any text.
-        if milestone_projection.text:
-            runtime_sections.append(milestone_projection.text)
+        if milestone_projection.rendered.text:
+            runtime_sections.append(milestone_projection.rendered)
     if lane.lane_block is not None:
-        runtime_sections.append(lane.lane_block)
+        runtime_sections.append(
+            RenderedText(lane.lane_block, fixed=len(lane.lane_block.encode()))
+        )
     return tuple(runtime_sections), manifest_index
+
+
+_AUXILIARY_LISTS = ("changed_files", "untracked_files", "overlap")
+# The workspace reads each role keeps (the spec's What each role must still do).
+_WORKSPACE_DUTIES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "spec-review": ("spec", "commitments", "criteria"),
+        "plan-review": ("plan", "state", "grants", "spec", "commitments", "criteria"),
+        "review-test-scaffolding": (
+            "criteria",
+            "commitments",
+            "state",
+            "relevant_tests",
+            "spec",
+        ),
+        "milestone-review": (
+            "criteria",
+            "commitments",
+            "implementation",
+            "tests",
+            "plan",
+            "spec",
+        ),
+        "peer-review-sequential": (
+            "spec",
+            "plan",
+            "state",
+            "implementation",
+            "tests",
+            "commitments",
+            "criteria",
+        ),
+        "behavior-review": (
+            "commitments",
+            "criteria",
+            "implementation",
+            "tests",
+            "decisions",
+            "limitations",
+            "spec",
+        ),
+        "complexity-review": (
+            "commitments",
+            "criteria",
+            "implementation",
+            "tests",
+            "architecture",
+            "dependencies",
+            "spec",
+        ),
+        "robustness-analysis": (
+            "spec",
+            "criteria",
+            "commitments",
+            "integration_boundaries",
+        ),
+    }
+)
+# Required material that each rendered context block carries.
+_EMBEDDED_DUTIES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "test-scaffolding": (
+            "relevant_tests",
+            "command_facts",
+            "plan_sections",
+            "criteria",
+        ),
+        "milestone": ("plan_header", "milestone_section", "criteria", "milestone_diff"),
+    }
+)
+# The authoritative source of each duty, resolved by _duty_sources.
+_DUTY_SOURCES: Mapping[str, str] = MappingProxyType(
+    {
+        **dict.fromkeys(
+            ("spec", "commitments", "criteria", "decision_log", "limitations"), "spec"
+        ),
+        **dict.fromkeys(
+            (
+                "plan",
+                "plan_header",
+                "plan_sections",
+                "milestone_section",
+                "architecture",
+            ),
+            "plan",
+        ),
+        **dict.fromkeys(
+            (
+                "state",
+                "command_facts",
+                "decisions",
+                "ownership",
+                "implementation",
+                "dependencies",
+                "integration_boundaries",
+            ),
+            "state",
+        ),
+        **dict.fromkeys(("milestone_diff", *_AUXILIARY_LISTS), "diff"),
+        "tests": "tests",
+        "relevant_tests": "relevant_tests",
+        "grants": "grants",
+        "verification": "assignment",
+        "reports": "assignment",
+    }
+)
+
+
+def _review_inputs(
+    context: GateContext,
+    captured: _CapturedReviewInputs,
+    gate_type: GateType,
+    ledger: RerunLedger,
+    transport: PromptTransport,
+    *,
+    fixed: int,
+    required: int,
+) -> ReviewInputs:
+    """Describe one prepared variant's inputs without changing its launch.
+
+    The sizes measure the current launch, whose private files are the eligible
+    reports. The pages are where the movable auxiliary lists and the report
+    index go once delivered; until then those lists count as inline.
+    """
+    lists = {
+        "changed_files": captured.diff.changed_files,
+        "untracked_files": captured.diff.untracked_files,
+        "overlap": captured.overlap.files,
+    }
+    movable = _movable_lists(context, captured, lists)
+    collections: list[tuple[str, tuple[Any, ...]]] = [
+        (name, lists[name]) for name, moves in movable.items() if moves
+    ]
+    items = [
+        (name, name, json.dumps(values).encode("ascii")) for name, values in collections
+    ]
+    reports = context.prior_review_artifacts if ledger.entries else ()
+    if reports:
+        collections.append(("reports", ledger.entries))
+        items.append(("reports", "index", json.dumps(ledger.entries).encode("ascii")))
+        items.extend(
+            (report.path, "reports", report.content.encode()) for report in reports
+        )
+    report_files = [
+        file
+        for number, report in enumerate(reports, start=1)
+        for file in optional_report_files(number, report.content.encode())
+    ]
+    optional = sum(len(report.content.encode()) for report in reports)
+    core = len(captured.prompt.transport.stdin.encode())
+    sizes = {
+        "core": core,
+        "fixed": fixed,
+        "navigation": len(transport.stdin.encode()) - core - fixed - required,
+        "required_inline": required,
+        "required_files": 0,
+        "system": len((transport.system or "").encode()),
+        "optional": optional,
+        "index": sum(len(data) for _, data in report_files) - optional,
+    }
+    files = (*private_input_pages(collections), *report_files)
+    return ReviewInputs(
+        sizes=MappingProxyType(sizes),
+        duties=_review_duties(context, captured, gate_type, ledger, movable),
+        index=PRIVATE_INDEX if collections else None,
+        files=MappingProxyType(dict(files)),
+        identity=private_input_digest(items) if items else None,
+    )
+
+
+def _movable_lists(
+    context: GateContext,
+    captured: _CapturedReviewInputs,
+    lists: Mapping[str, tuple[str, ...]],
+) -> dict[str, bool]:
+    """Whether each nonempty auxiliary list can move to a private page.
+
+    A list moves only where material that stays inline keeps every duty the
+    list carries (the spec's What moves first). Every other list, including
+    each list of a role without a rule, stays required on its existing route.
+    """
+    builders = dict(
+        zip(captured.contract.context_builders, captured.projections, strict=True)
+    )
+    movable = dict.fromkeys(lists, False)
+    if "test-scaffolding" in builders:
+        # RELEVANT TEST FILES must already carry each test a list names.
+        tests_root = _normalize_path(resolve_tests_root(context.repo_root))
+        subject = set(captured.relevant_tests)
+        for name, paths in lists.items():
+            movable[name] = all(
+                path in subject
+                for path in paths
+                if name == "overlap" or path.startswith(f"{tests_root}/")
+            )
+    elif "milestone" in builders:
+        if builders["milestone"].rendered.text:
+            # The embedded authoritative diff must account for every path.
+            headers = diff_paths(captured.diff_text)
+            owned = context.owned_paths
+            in_scope = compute_overlap(lists["untracked_files"], owned).files
+            movable["changed_files"] = set(lists["changed_files"]) <= set(headers)
+            movable["untracked_files"] = set(in_scope) <= set(headers)
+            movable["overlap"] = set(lists["overlap"]) == set(
+                compute_overlap(headers, owned).files
+            )
+        else:
+            # Changed paths stay inline beside ownership, so the overlap is
+            # their duplicate intersection.
+            movable["overlap"] = True
+    return {name: movable[name] for name, paths in lists.items() if paths}
+
+
+def _review_duties(
+    context: GateContext,
+    captured: _CapturedReviewInputs,
+    gate_type: GateType,
+    ledger: RerunLedger,
+    movable: Mapping[str, bool],
+) -> tuple[ReviewDuty, ...]:
+    """Name every obligation of this role, round and lane with its source."""
+    required = ["decisions", "decision_log"]
+    if gate_type.requires_milestone:
+        required.append("ownership")
+    for builder, projection in zip(
+        captured.contract.context_builders, captured.projections, strict=True
+    ):
+        if projection.rendered.text:
+            required.extend(_EMBEDDED_DUTIES.get(builder, ()))
+    required.extend(name for name, moves in movable.items() if not moves)
+    current = context.assignment_round
+    if current is not None and current.purpose == "verification":
+        required.append("verification")
+    optional = [name for name, moves in movable.items() if moves]
+    if ledger.entries:
+        optional.append("reports")
+    groups: tuple[
+        tuple[Literal["workspace", "required", "optional"], Sequence[str]], ...
+    ] = (
+        ("workspace", _WORKSPACE_DUTIES.get(gate_type.name, ())),
+        ("required", required),
+        ("optional", optional),
+    )
+    sources = _duty_sources(context, captured)
+    return tuple(
+        ReviewDuty(name, source, kind)
+        for kind, names in groups
+        for name in names
+        for source in sources[_DUTY_SOURCES[name]]
+    )
+
+
+def _duty_sources(
+    context: GateContext, captured: _CapturedReviewInputs
+) -> dict[str, tuple[str, ...]]:
+    """Checkout-relative authoritative sources. An absent source names none."""
+    detail = captured.diff.source_detail
+    labels = {
+        "spec": _stable_document_path(context, context.spec_path),
+        "plan": _stable_document_path(context, context.plan_path),
+        "state": _stable_document_path(context, context.workspace_dir / "state.yaml")
+        if context.workspace_dir is not None
+        else "",
+        "diff": _stable_document_path(context, context.repo_root / detail)
+        if detail
+        else captured.diff.source,
+        "tests": f"{resolve_tests_root(context.repo_root)}/",
+        "relevant_tests": RELEVANT_TEST_FILES,
+        "assignment": context.review_assignment.id
+        if context.review_assignment is not None
+        else "",
+    }
+    sources: dict[str, tuple[str, ...]] = {
+        key: (label,) if label else () for key, label in labels.items()
+    }
+    # Each resolved decision's citation is a grant the reviewer reads.
+    sources["grants"] = tuple(
+        dict.fromkeys(
+            decision["resolution_source"]
+            for decision in context.prior_decisions
+            if decision.get("status") == "resolved"
+            and decision.get("resolution_source")
+        )
+    )
+    return sources
 
 
 def _review_basis_records(
@@ -947,7 +1263,7 @@ def _context_projections(
             binding_paths = {binding.path for binding in valid_bindings}
             selected = subject.paths
             selected_paths.update(selected)
-            text = build_test_scaffolding_context(
+            rendered = build_test_scaffolding_context(
                 context, prepared_diff, relevant_paths=selected
             )
             reviewed_inputs = []
@@ -1002,7 +1318,7 @@ def _context_projections(
                 if resolution.issue is not None:
                     binding_issues.append(resolution.issue)
         elif builder == "milestone":
-            text = (
+            rendered = (
                 lane.milestone_context(
                     context,
                     prepared_diff,
@@ -1010,7 +1326,7 @@ def _context_projections(
                     diff_text=diff_text,
                 )
                 if lane.milestone_context is not None
-                else ""
+                else RenderedText("")
             )
             reviewed_inputs = []
         else:
@@ -1019,7 +1335,7 @@ def _context_projections(
                 "register a typed context projection before using this builder",
             )
         projections.append(
-            ContextProjection(text=text, reviewed_inputs=tuple(reviewed_inputs))
+            ContextProjection(rendered=rendered, reviewed_inputs=tuple(reviewed_inputs))
         )
     return (
         tuple(projections),

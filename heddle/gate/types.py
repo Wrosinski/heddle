@@ -373,9 +373,54 @@ class PreparedDiff:
 
 
 @dataclass(frozen=True)
-class ContextProjection:
+class RenderedText:
+    """Runtime text with the UTF-8 bytes it spends on fixed protocol rules and on
+    required captured material. Every other byte is assignment and navigation:
+    headings, block markers, labels, pointers and separators."""
+
     text: str
+    fixed: int = 0
+    required: int = 0
+
+
+@dataclass(frozen=True)
+class ContextProjection:
+    rendered: RenderedText
     reviewed_inputs: tuple[ReviewedInput, ...]
+
+
+@dataclass(frozen=True)
+class ReviewDuty:
+    """One obligation a reviewer has, with its authoritative source.
+
+    ``required`` material arrives on its existing route, ``workspace`` names a
+    read in the checkout and ``optional`` evidence earns no credit when opened.
+    """
+
+    name: str
+    source: str
+    kind: Literal["required", "workspace", "optional"]
+
+
+@dataclass(frozen=True)
+class ReviewInputs:
+    """Read-only description of one prepared launch's inputs.
+
+    ``sizes`` counts UTF-8 bytes of the current launch. ``core``, ``fixed``,
+    ``navigation`` and ``required_inline`` partition the assembled text;
+    ``required_files`` counts mandatory evidence files, ``system`` the separate
+    system text, ``optional`` the private report bodies and ``index`` their
+    private locators. ``duties`` names every obligation in order. ``index`` and
+    ``files`` describe the private pages planned for the auxiliary lists and
+    eligible reports, with ``index`` naming the root page or None when nothing
+    is private. ``identity`` digests those private inputs, or is None.
+    """
+
+    sizes: Mapping[str, int]
+    duties: tuple[ReviewDuty, ...]
+    index: str | None
+    files: Mapping[str, bytes]
+    identity: str | None
 
 
 @dataclass(frozen=True)
@@ -428,6 +473,8 @@ class PreparedGateRun:
     # Character offset of the opening JSON quote reserved for the private
     # report root. Only this span of the logical stdin is bound at launch.
     optional_root_offset: int | None = None
+    # The classified inputs and byte accounts of this exact prepared variant.
+    review_inputs: ReviewInputs | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "runtime_sections", tuple(self.runtime_sections))

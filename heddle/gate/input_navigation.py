@@ -1,7 +1,8 @@
 """Lossless navigation and routing of frozen gate input.
 
-Pure planning over an assembled capture: the Codex byte-range index and the
-Antigravity delivery route. No source reads or publication.
+Pure planning over an assembled capture: the Codex byte-range index, the
+Antigravity delivery route and the bounded private pages that locate optional
+evidence. No source reads or publication.
 """
 
 from __future__ import annotations
@@ -10,10 +11,11 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import PurePath, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 CODEX_INLINE_LIMIT = 1_048_576
 # Reserve the same number of ASCII characters and bytes for every launch.
@@ -39,6 +41,17 @@ _KEPT_CONTROLS = frozenset("\t\n\v\f\r\x85")
 # one could be read as agy's own framing.
 _WRAPPER_TAG = re.compile(r"</?(?:USER_REQUEST|CONTEXT_SUMMARY)", re.IGNORECASE)
 _RANGE_BYTES = 32_768
+# The root page of an attempt's private inputs. Every other page and piece is
+# reached from it through ordered ranges.
+PRIVATE_INDEX = "index.json"
+# Bump when the page layout or the digest framing changes, so a different
+# delivery of the same logical inputs never reuses an earlier call.
+_PRIVATE_DOMAIN = b"heddle.private-inputs/v1"
+# A range names its first and last value only when every value of a sorted
+# collection serializes within this many bytes, so no page copies a long path.
+_LABEL_BYTES = 256
+_PAGE_OPEN = b'{"ranges":[\n'
+_PAGE_CLOSE = b"\n]}\n"
 _BEGIN_DIFF = b"\n===== BEGIN AUTHORITATIVE DIFF =====\n"
 _END_DIFF = b"\n===== END AUTHORITATIVE DIFF ====="
 _HEADERS = re.compile(rb"^diff --git [^\n]*", re.MULTILINE)
@@ -114,14 +127,204 @@ def optional_report_locator(number: int) -> str:
 
 
 def optional_report_files(number: int, raw: bytes) -> Iterator[tuple[str, bytes]]:
-    """Expose one report in independently readable pieces plus its own index."""
+    """Expose one report in independently readable pieces plus its own index.
+
+    The locator lists the ordered pieces with their digests. A locator beyond
+    the page limits is itself paged: it becomes the root of ``report_pieces``
+    ranges over the same pieces, so every file stays within both limits.
+    """
     pieces = []
     for part, chunk in enumerate(_chunk_plan(raw), start=1):
         name = f"report-{number}-{part}.txt"
         pieces.append({"path": name, "sha256": chunk.sha256})
         yield name, raw[chunk.start : chunk.end]
-    index = json.dumps({"pieces": pieces}, separators=(",", ":"))
-    yield optional_report_locator(number), index.encode("ascii")
+    locator = optional_report_locator(number)
+    index = json.dumps({"pieces": pieces}, separators=(",", ":")).encode("ascii")
+    if _fits(index):
+        yield locator, index
+        return
+    rows = [
+        _row(
+            collection="report_pieces",
+            first=ordinal,
+            last=ordinal,
+            path=piece["path"],
+            kind="piece",
+            sha256=piece["sha256"],
+        )
+        for ordinal, piece in enumerate(pieces, start=1)
+    ]
+    pages: list[tuple[str, bytes]] = []
+    root = _root_page({"report_pieces": rows}, f"report-{number}-index", pages)
+    yield from pages
+    yield locator, root
+
+
+def private_input_pages(
+    collections: Iterable[tuple[str, Sequence[Any]]],
+) -> tuple[tuple[str, bytes], ...]:
+    """Plan bounded pages for ordered collections of JSON values.
+
+    The root page, ``PRIVATE_INDEX``, comes first. Its ordered ``ranges`` cover
+    each nonempty collection: ``first`` and ``last`` are one-based inclusive
+    ordinals and ``path`` names a ``piece`` of values or a ``page`` of narrower
+    ranges. Joining a collection's pieces in order yields one JSON value per
+    line. A value too long for one piece spans consecutive pieces of its own.
+    A sorted collection of short strings also labels each range with its
+    ``lower`` and ``upper`` value for lookup by name. Every file stays within
+    the chunk byte and line limits. Nothing is planned for empty collections.
+    """
+    files: list[tuple[str, bytes]] = []
+    tops = {
+        collection: _value_pieces(collection, values, files)
+        for collection, values in collections
+        if values
+    }
+    if not tops:
+        return ()
+    return ((PRIVATE_INDEX, _root_page(tops, "index", files)), *files)
+
+
+def private_input_digest(items: Iterable[tuple[str, str, bytes]]) -> str:
+    """Bind the ordered logical name, kind and bytes of every private input.
+
+    Each field is length-prefixed, so no boundary is ambiguous. A temporary
+    location never takes part.
+    """
+    digest = hashlib.sha256(_PRIVATE_DOMAIN)
+    for name, kind, data in items:
+        for value in (name.encode("utf-8"), kind.encode("utf-8"), data):
+            digest.update(len(value).to_bytes(8, "big") + value)
+    return digest.hexdigest()
+
+
+def diff_paths(diff_text: str) -> tuple[str, ...]:
+    """The new-side path of every Git header whose quoting is unambiguous."""
+    paths = (
+        _header_path(match.group().decode("utf-8"))
+        for match in _HEADERS.finditer(diff_text.encode("utf-8"))
+    )
+    return tuple(path for path in paths if path is not None)
+
+
+_Row = tuple[Mapping[str, Any], bytes]
+
+
+def _row(**fields: Any) -> _Row:
+    return fields, _line(fields)
+
+
+def _line(value: Any) -> bytes:
+    # ASCII escaping keeps one value on one line for every reader.
+    return json.dumps(value, separators=(",", ":")).encode("ascii")
+
+
+def _page(rows: Sequence[_Row]) -> bytes:
+    return _PAGE_OPEN + b",\n".join(line for _, line in rows) + _PAGE_CLOSE
+
+
+def _fits(data: bytes) -> bool:
+    lines = data.count(b"\n") + (not data.endswith(b"\n"))
+    return len(data) <= _CHUNK_BYTES and lines <= _CHUNK_LINES
+
+
+def _value_pieces(
+    collection: str, values: Sequence[Any], files: list[tuple[str, bytes]]
+) -> list[_Row]:
+    """Pack one serialized value per line into pieces, returning their ranges."""
+    encoded = [_line(value) for value in values]
+    labelled = (
+        all(isinstance(value, str) for value in values)
+        and all(len(line) <= _LABEL_BYTES for line in encoded)
+        and all(left <= right for left, right in pairwise(values))
+    )
+    lines = [line + b"\n" for line in encoded]
+    spans: list[tuple[int, int, bytes]] = []
+    first = size = 0
+    for index, line in enumerate(lines):
+        if index > first and (
+            size + len(line) > _CHUNK_BYTES or index - first == _CHUNK_LINES
+        ):
+            spans.append((first, index - 1, b"".join(lines[first:index])))
+            first, size = index, 0
+        if len(line) > _CHUNK_BYTES:
+            spans.extend(
+                (index, index, line[chunk.start : chunk.end])
+                for chunk in _chunk_plan(line)
+            )
+            first, size = index + 1, 0
+            continue
+        size += len(line)
+    if first < len(lines):
+        spans.append((first, len(lines) - 1, b"".join(lines[first:])))
+    rows = []
+    for number, (start, end, data) in enumerate(spans, start=1):
+        name = f"{collection}-{number}.txt"
+        files.append((name, data))
+        labels = {"lower": values[start], "upper": values[end]} if labelled else {}
+        rows.append(
+            _row(
+                collection=collection,
+                first=start + 1,
+                last=end + 1,
+                path=name,
+                kind="piece",
+                **labels,
+            )
+        )
+    return rows
+
+
+def _root_page(
+    collections: Mapping[str, list[_Row]],
+    prefix: str,
+    files: list[tuple[str, bytes]],
+) -> bytes:
+    """The page holding every collection's top ranges, deepening the longest
+    collection by one level of pages until the root fits."""
+    tops = dict(collections)
+    levels = dict.fromkeys(tops, 0)
+    while not _fits(root := _page([row for rows in tops.values() for row in rows])):
+        collection = max(tops, key=lambda name: len(tops[name]))
+        if len(tops[collection]) == 1:
+            raise ValueError(f"a {collection} range exceeds the page limits")
+        levels[collection] += 1
+        tops[collection] = _group(
+            tops[collection], f"{prefix}-{collection}-{levels[collection]}", files
+        )
+    return root
+
+
+def _group(rows: list[_Row], prefix: str, files: list[tuple[str, bytes]]) -> list[_Row]:
+    """Pack consecutive ranges into pages, returning one range per page."""
+    parents: list[_Row] = []
+    start = 0
+    while start < len(rows):
+        size = len(_PAGE_OPEN) + len(rows[start][1]) + len(_PAGE_CLOSE)
+        end = start + 1
+        while end < len(rows):
+            grown = size + 2 + len(rows[end][1])
+            if grown > _CHUNK_BYTES or end - start + 3 > _CHUNK_LINES:
+                break
+            size, end = grown, end + 1
+        name = f"{prefix}-{len(parents) + 1}.json"
+        files.append((name, _page(rows[start:end])))
+        head, tail = rows[start][0], rows[end - 1][0]
+        labels = (
+            {"lower": head["lower"], "upper": tail["upper"]} if "lower" in head else {}
+        )
+        parents.append(
+            _row(
+                collection=head["collection"],
+                first=head["first"],
+                last=tail["last"],
+                path=name,
+                kind="page",
+                **labels,
+            )
+        )
+        start = end
+    return parents
 
 
 def bind_optional_root(
