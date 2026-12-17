@@ -35,7 +35,7 @@ from heddle.gate.runners.review_scope import (
 )
 from heddle.gate.runners.structured import (
     NativeStream,
-    audited_failure,
+    audited_result,
     read_native_stream,
 )
 from heddle.gate.types import (
@@ -212,19 +212,22 @@ def execute_claude(
         )
     )
     stream = read_native_stream(paths.raw_out)
-    try:
-        return _claude_result(paths, prepared, monitor, stream)
-    except (OSError, ValueError) as error:
-        audited = audited_failure(
-            paths,
-            monitor,
-            stream,
-            error,
-            lambda events: _reaches_reviews(paths, events),
-        )
-        if audited is None:
-            raise
-        return audited
+    ambiguous = False
+
+    def reaches(events: list[dict[str, Any]]) -> bool:
+        nonlocal ambiguous
+        reached, ambiguous = _reaches_reviews(paths, events)
+        return reached
+
+    return audited_result(
+        paths,
+        monitor,
+        stream,
+        reaches,
+        lambda access: _claude_result(
+            paths, prepared, monitor, stream, access, ambiguous
+        ),
+    )
 
 
 def _claude_result(
@@ -232,12 +235,18 @@ def _claude_result(
     prepared: PreparedGateRun,
     monitor: MonitorResult,
     stream: NativeStream,
+    access: bool,
+    ambiguous: bool,
 ) -> ExecutionResult:
-    """Classify a returned provider run from the stream already read."""
+    """Classify a returned provider run from the stream already read and
+    its access verdict. A stream whose results cannot be attributed to their
+    calls (``ambiguous``) proves no access, and no response from it counts."""
     failure_reason: FailureReason | None
-    other_failures: tuple[FailureReason, ...] = ()
     response_warning = None
     response_channel = "claude.structured_output"
+    # Neither a response after unauthorized access nor one from a stream that
+    # cannot be audited is ever kept.
+    withheld = access or ambiguous
     try:
         events = stream.parse().events
     except (ValueError, UnicodeError) as error:
@@ -250,18 +259,12 @@ def _claude_result(
             if isinstance(error, TruncatedReviewError)
             else FailureReason.INVALID_OUTPUT_STRUCTURE
         )
-        if _reaches_reviews(paths, stream.complete_events()):
-            # Access outranks the stream failure, which stays a cause and
-            # therefore permits no retry.
-            other_failures = (failure_reason,)
-            failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
     else:
         failure_reason = classify_claude(
             monitor, paths.raw_out, events, content=stream.text
         )
         _log_model_change(paths, events)
         terminals = [event for event in events if event.get("type") == "result"]
-        access = _reaches_reviews(paths, events)
         if failure_reason is None:
             if (
                 len(terminals) != 1
@@ -272,7 +275,7 @@ def _claude_result(
             elif not isinstance(terminals[0].get("structured_output"), dict):
                 if prepared.assignment_id is None:
                     failure_reason = FailureReason.INVALID_OUTPUT_STRUCTURE
-                elif not access:
+                elif not withheld:
                     response_warning = (
                         "completed provider response has no native object"
                     )
@@ -294,15 +297,24 @@ def _claude_result(
                             paths.log,
                             "NativeContentError: review content exceeds byte limit",
                         )
-                    elif not access:
-                        # A response after unauthorized access is never kept.
+                    elif not withheld:
                         paths.last_message.write_bytes(raw)
-        if access:
-            # The `reviews/` rule outranks the lane's own classification,
-            # which stays a cause. Its content checks still ran above.
-            if failure_reason is not None:
-                other_failures = (failure_reason,)
-            failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
+    # The `reviews/` rule outranks an unattributable stream, which outranks
+    # the lane's own classification. Each stays a cause, so none permits a
+    # retry. The content checks above still ran.
+    causes = tuple(
+        dict.fromkeys(
+            cause
+            for cause in (
+                FailureReason.OUT_OF_SCOPE_ACCESS if access else None,
+                FailureReason.INVALID_OUTPUT_STRUCTURE if ambiguous else None,
+                failure_reason,
+            )
+            if cause is not None
+        )
+    )
+    failure_reason = causes[0] if causes else None
+    other_failures = causes[1:]
     context = claude_context(events)
     log_context(paths, context)
     return ExecutionResult(
@@ -356,17 +368,43 @@ def claude_context(events: list[dict[str, Any]]) -> ContextInfo:
     )
 
 
-def _reaches_reviews(paths: GatePaths, events: list[dict[str, Any]]) -> bool:
+class _Claim:
+    """The results under one tool-use ID since a call took it, and the names
+    of the calls awaiting them. A call that reuses the ID before each earlier
+    one has a result joins it, and then no result can be attributed."""
+
+    def __init__(self, name: str, received: list[str | None]) -> None:
+        self.names = [name]
+        self.received = received
+
+
+def _reaches_reviews(
+    paths: GatePaths, events: list[dict[str, Any]]
+) -> tuple[bool, bool]:
     """Whether any tool call named or showed a path under the feature's
-    ``reviews/`` outside this run's temp directory. Warnings go to the gate
-    log.
+    ``reviews/`` outside this run's temp directory, and whether any results
+    could not be attributed to their calls. Warnings go to the gate log.
 
     File tools resolve against Claude's process directory, this process's
     working directory. The ``Bash`` tool keeps its directory between calls,
     so each call starts where the previous one's parseable ``cd`` left it.
+
+    Every call is checked on its own, in stream order, so no later call can
+    replace an earlier one, even under the same ID. Each result, in an
+    unrecognized shape or not, belongs to the latest call with its ID before
+    it in the stream, or to the first such call when it precedes them all.
+    A call keeps every result it receives, so each shown entry is inspected.
+    A result that no call with its ID claims is logged, never attributed.
+    When a call reuses an ID while an earlier call with it still awaits a
+    result, their results are ambiguous: none is inspected, while each
+    call's named paths still are.
     """
-    calls: dict[str, tuple[str, dict[str, Any]]] = {}
-    results: dict[str, str] = {}
+    calls: list[tuple[str, dict[str, Any], _Claim]] = []
+    # Each ID's latest claim, and the results that arrived before any call
+    # with their ID, which the first such call takes.
+    latest: dict[str, _Claim] = {}
+    unclaimed: dict[str, list[str | None]] = {}
+    overlaps: list[_Claim] = []
     for event in events:
         message = event.get("message")
         content = message.get("content") if isinstance(message, dict) else None
@@ -375,20 +413,43 @@ def _reaches_reviews(paths: GatePaths, events: list[dict[str, Any]]) -> bool:
                 continue
             if event.get("type") == "assistant" and block.get("type") == "tool_use":
                 inputs = block.get("input")
-                calls[str(block.get("id"))] = (
-                    str(block.get("name")),
-                    inputs if isinstance(inputs, dict) else {},
-                )
+                name = str(block.get("name"))
+                call_id = str(block.get("id"))
+                claim = latest.get(call_id)
+                if claim is not None and len(claim.received) < len(claim.names):
+                    if len(claim.names) == 1:
+                        overlaps.append(claim)
+                    claim.names.append(name)
+                else:
+                    claim = latest[call_id] = _Claim(name, unclaimed.pop(call_id, []))
+                calls.append((name, inputs if isinstance(inputs, dict) else {}, claim))
             elif event.get("type") == "user" and block.get("type") == "tool_result":
+                call_id = str(block.get("tool_use_id"))
                 text = _result_text(block.get("content"))
-                if text is not None:
-                    results[str(block.get("tool_use_id"))] = text
+                if call_id in latest:
+                    latest[call_id].received.append(text)
+                else:
+                    unclaimed.setdefault(call_id, []).append(text)
+    for claim in overlaps:
+        append_log(
+            paths.log,
+            "ReviewScope: ambiguous results on the claude lane: "
+            f"{len(claim.names)} calls ({', '.join(claim.names)}) shared one "
+            "tool_use ID while an earlier one still awaited a result, so none "
+            "of their results was inspected or attributed",
+        )
     process_dir = Path.cwd()
     shell_dir: Path | None = process_dir
     reached = False
-    for call_id, (name, inputs) in calls.items():
-        output = results.get(call_id)
-        if output is None and name in CLAUDE_INSPECTED_RESULTS:
+    for name, inputs, claim in calls:
+        received = claim.received if len(claim.names) == 1 else []
+        shown = [text for text in received if text is not None]
+        output = "\n".join(shown) if shown else None
+        if (
+            name in CLAUDE_INSPECTED_RESULTS
+            and len(claim.names) == 1
+            and (not received or len(shown) < len(received))
+        ):
             append_log(paths.log, unrecognized_warning("claude", name))
         if name == "Bash":
             command = inputs.get("command")
@@ -427,7 +488,14 @@ def _reaches_reviews(paths: GatePaths, events: list[dict[str, Any]]) -> bool:
                 f"call {how} a path under reviews/ outside the run temp directory",
             )
             reached = True
-    return reached
+    for received in unclaimed.values():
+        for _ in received:
+            append_log(
+                paths.log,
+                "ReviewScope: a tool_result on the claude lane answers no "
+                "tool_use call; its shown entries were not inspected",
+            )
+    return reached, bool(overlaps)
 
 
 def _result_text(content: object) -> str | None:

@@ -17,6 +17,7 @@ from heddle.gate.io import (
     GatePaths,
     StagedInput,
     append_log,
+    staged_input_failures,
     temporary_artifacts,
     verify_optional_reports,
     verify_staged_inputs,
@@ -33,7 +34,7 @@ from heddle.gate.runners.review_scope import (
 )
 from heddle.gate.runners.structured import (
     NativeStream,
-    audited_failure,
+    audited_result,
     monitor_failure,
     read_native_stream,
 )
@@ -77,15 +78,68 @@ def navigation_pointers(
     )
 
 
-def verify_codex_navigation(paths: GatePaths, prepared: PreparedGateRun) -> None:
-    """Check an indexed launch without private reports once both pointers are
-    staged: the prompt and each pointer on its own, naming every one that
-    differs. With private reports the shared report check covers them."""
-    if len(prepared.transport.stdin) <= CODEX_INLINE_LIMIT:
-        return
-    verify_staged_inputs(
-        (_prompt_capture(paths, prepared), *navigation_pointers(paths, prepared))
-    )
+class _LaunchChecks:
+    """The files one Codex launch has staged, and their checks.
+
+    Each pointer is recorded once it exists, so a check never calls a file
+    that was never staged missing. An indexed launch without private reports
+    checks its prompt and these pointers itself, before the spawn and after
+    the monitor. A failure that no check raised, before that last check,
+    gets one more check: every staged file that differs is added to it as a
+    note, and its type stays its own. With private reports the shared report
+    check covers them, and the runner checks after the launch or a failure.
+    """
+
+    def __init__(self, paths: GatePaths, prepared: PreparedGateRun) -> None:
+        self._paths = paths
+        self._prepared = prepared
+        self._own = (
+            prepared.optional_root_offset is None
+            and len(prepared.transport.stdin) > CODEX_INLINE_LIMIT
+        )
+        self.pointers: list[StagedInput] = []
+        self._finished = False
+        self._raised: BaseException | None = None
+
+    def stage(self, pointer: StagedInput) -> None:
+        """Write one pointer exclusively, then record it."""
+        with pointer[0].open("xb") as handle:
+            handle.write(pointer[1])
+        self.pointers.append(pointer)
+        note_staged(pointer)
+
+    def verify(self, *, after: bool = False) -> None:
+        """Check what is staged before the spawn, or ``after`` the monitor."""
+        if after:
+            self._finished = True
+            if not self._own:
+                return
+        try:
+            if self._prepared.optional_root_offset is not None:
+                verify_optional_reports(
+                    self._paths, self._prepared, pointers=self.pointers
+                )
+            elif self._own:
+                verify_staged_inputs(self._staged())
+        except BaseException as error:
+            self._raised = error
+            raise
+
+    def note_damage(self, failure: BaseException) -> None:
+        """Add every staged file that differs to a failure no check raised."""
+        if self._own and not self._finished and failure is not self._raised:
+            for message in staged_input_failures(self._staged()):
+                failure.add_note(message)
+
+    def log_damage(self) -> None:
+        """Log every staged file that differs when a result returned without
+        the check after the monitor: an audited access whose stream failed."""
+        if self._own and not self._finished:
+            for message in staged_input_failures(self._staged()):
+                append_log(self._paths.log, f"StagedInputCheck: {message}")
+
+    def _staged(self) -> tuple[StagedInput, ...]:
+        return (_prompt_capture(self._paths, self._prepared), *self.pointers)
 
 
 def transport_sizes(temp_dir: Path, prepared: PreparedGateRun) -> tuple[int, int, int]:
@@ -123,16 +177,19 @@ def _launch_instructions(temp_dir: Path, captured: bytes, index: bytes) -> str:
     )
 
 
-def _codex_stdin(paths: GatePaths, prepared: PreparedGateRun) -> Path:
+def _codex_stdin(
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    checks: _LaunchChecks | None = None,
+) -> Path:
     text = prepared.transport.stdin
     if len(text) <= CODEX_INLINE_LIMIT:
         return paths.prompt
+    if checks is None:
+        checks = _LaunchChecks(paths, prepared)
     # Before any pointer exists, one check names the staged prompt and, with
     # private reports, every damaged private file.
-    if prepared.optional_root_offset is None:
-        verify_staged_inputs((_prompt_capture(paths, prepared),))
-    else:
-        verify_optional_reports(paths, prepared)
+    checks.verify()
     captured = text.encode("utf-8")
     identity = hashlib.sha256(captured).hexdigest()
     pointers = navigation_pointers(paths, prepared)
@@ -140,10 +197,8 @@ def _codex_stdin(paths: GatePaths, prepared: PreparedGateRun) -> Path:
     if launch.exists():
         raise FileExistsError(f"captured Codex launch already exists: {launch}")
     for pointer in pointers:
-        with pointer[0].open("xb") as handle:
-            handle.write(pointer[1])
-        # Only a staged pointer is checked after the launch.
-        note_staged(pointer)
+        # Only a staged pointer is checked after the launch or a failure.
+        checks.stage(pointer)
     append_log(
         paths.log,
         f"CodexInputDelivery: captured-file/v2 launch={launch} "
@@ -231,6 +286,23 @@ def execute_codex(
     args: GateArgs, paths: GatePaths, prepared: PreparedGateRun
 ) -> ExecutionResult:
     assert prepared.output_contract is not None
+    checks = _LaunchChecks(paths, prepared)
+    try:
+        result = _launch_codex(args, paths, prepared, checks)
+    except Exception as failure:
+        checks.note_damage(failure)
+        raise
+    checks.log_damage()
+    return result
+
+
+def _launch_codex(
+    args: GateArgs,
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    checks: _LaunchChecks,
+) -> ExecutionResult:
+    assert prepared.output_contract is not None
     (paths.temp_dir / "review-schema.json").write_text(
         prepared.output_contract.schema_json, encoding="utf-8"
     )
@@ -241,16 +313,12 @@ def execute_codex(
         poll_s=args.poll_seconds,
         term_grace_s=args.term_grace_seconds,
     )
-    stdin_source = _codex_stdin(paths, prepared)
+    stdin_source = _codex_stdin(paths, prepared, checks)
 
     def verify_before_spawn() -> None:
-        if prepared.optional_root_offset is None:
-            verify_codex_navigation(paths, prepared)
-        else:
-            # One check names the prompt, these pointers and each private file.
-            verify_optional_reports(
-                paths, prepared, pointers=navigation_pointers(paths, prepared)
-            )
+        # One check names the prompt, each staged pointer and, with private
+        # reports, each private file.
+        checks.verify()
         note_spawn()
 
     monitor = note_monitor(
@@ -263,26 +331,23 @@ def execute_codex(
             before_spawn=verify_before_spawn,
         )
     )
-    # The stream is read once. Every later check and derived artifact that
-    # fails leaves it to the access audit.
+    # The stream is read and audited once. Every later check and derived
+    # artifact that fails leaves that verdict in place.
     stream = read_native_stream(paths.raw_out)
-    try:
+
+    def classify(access: bool) -> ExecutionResult:
         # With private reports the runner checks navigation after this
         # adapter returns.
-        if prepared.optional_root_offset is None:
-            verify_codex_navigation(paths, prepared)
-        return _codex_result(args, paths, prepared, monitor, stream)
-    except (OSError, ValueError) as error:
-        audited = audited_failure(
-            paths,
-            monitor,
-            stream,
-            error,
-            lambda events: _reaches_reviews(args, paths, events),
-        )
-        if audited is None:
-            raise
-        return audited
+        checks.verify(after=True)
+        return _codex_result(args, paths, prepared, monitor, stream, access)
+
+    return audited_result(
+        paths,
+        monitor,
+        stream,
+        lambda events: _reaches_reviews(args, paths, events),
+        classify,
+    )
 
 
 def _codex_result(
@@ -291,8 +356,10 @@ def _codex_result(
     prepared: PreparedGateRun,
     monitor: MonitorResult,
     stream: NativeStream,
+    access: bool,
 ) -> ExecutionResult:
-    """Classify a returned provider run from its stream and final message."""
+    """Classify a returned provider run from its stream, final message and
+    access verdict."""
     try:
         parsed = stream.parse()
         if paths.last_message.exists():
@@ -305,7 +372,7 @@ def _codex_result(
             else FailureReason.INVALID_OUTPUT_STRUCTURE
         )
         others: tuple[FailureReason, ...] = ()
-        if _reaches_reviews(args, paths, stream.complete_events()):
+        if access:
             # Access outranks the stream failure, which stays a cause and
             # therefore permits no retry.
             failure, others = FailureReason.OUT_OF_SCOPE_ACCESS, (failure,)
@@ -376,7 +443,7 @@ def _codex_result(
         elif failure_reason is not None:
             response_warning = failure_reason.value
             failure_reason = None
-    if _reaches_reviews(args, paths, bundle.parse_result.events):
+    if access:
         # The `reviews/` rule outranks the lane's own classification, which
         # stays a cause only when the output was not otherwise recoverable.
         if failure_reason is not None:

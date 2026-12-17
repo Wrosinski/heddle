@@ -2378,7 +2378,7 @@ def test_ac3_ac6_claude_staged_window_before_live_retrieval(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("lane", ["codex", "claude"])
-@pytest.mark.parametrize("fault", ["later-io", "oversize"])
+@pytest.mark.parametrize("fault", ["later-io", "oversize", "bad-metadata", "close"])
 def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
     tmp_path, monkeypatch, lane, fault
 ):
@@ -2401,6 +2401,10 @@ def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
 
     def combine(prompt, raw):
         events = read_event(lane, None, target)
+        if fault == "bad-metadata":
+            events.append(
+                {"type": []} if lane == "codex" else {"type": "system", "subtype": []}
+            )
         prefix = b"".join(json.dumps(e).encode() + b"\n" for e in events)
         data = prefix + raw.read_bytes()
         if fault == "oversize":
@@ -2412,10 +2416,20 @@ def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
             return
         raw.write_bytes(data)
 
+        from contextlib import contextmanager
+
+        @contextmanager
+        def close_error(stream):
+            with stream:
+                yield stream
+            raise OSError("injected final stream close failure")
+
         def refuse(path, mode="r", *args, **kwargs):
             if path == raw and mode == "rb":
                 opened.append(path)
-                if len(opened) > 1:
+                if fault == "close":
+                    return close_error(original_open(path, mode, *args, **kwargs))
+                if fault == "later-io" and len(opened) > 1:
                     raise OSError("injected later diagnostic read failure")
             return original_open(path, mode, *args, **kwargs)
 
@@ -2432,35 +2446,157 @@ def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
     diagnostic = json.dumps(result.to_envelope()) + _log(state, failed)
     if fault == "oversize":
         assert "size" in reason.lower() or "size limit" in diagnostic.lower()
+    elif fault == "close":
+        assert "injected final stream close failure" in diagnostic
+    elif fault == "bad-metadata":
+        assert "execution-failure" in reason or "invalid-output-structure" in reason
     elif len(opened) > 1:
         assert "injected later diagnostic read failure" in diagnostic
 
 
-@pytest.mark.parametrize("change_prompt", [False, True])
+@pytest.mark.parametrize(
+    "ending, repeat",
+    [
+        (ending, repeat)
+        for ending in ("complete", "truncated", "oversize", "shown")
+        for repeat in (False, True)
+    ]
+    + [("split-result", False), ("split-result", True)]
+    + [(kind, True) for kind in ("overlap", "overlap-truncated", "overlap-named")],
+)
+def test_ac5_ac7_claude_later_read_never_cancels_peer_access(
+    tmp_path, monkeypatch, ending, repeat
+):
+    """No call or later result can cancel an observable peer entry."""
+    from heddle.gate import results
+    from heddle.gate.runners import structured
+
+    host, state = _scaffold(tmp_path, monkeypatch)
+    calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    peer = run_slot(SCAFFOLD, PRIMARY)
+    assert peer.ok and peer.data["accepted"] and len(calls) == 1
+    original = _attempts(state)[0]
+    [target] = (state.parent / "reviews").glob("*.review.json")
+    contents = target.read_bytes()
+
+    def combine(prompt, raw):
+        if len(calls) > 2:
+            return
+        root, index = _index(prompt.read_text(), host, state)
+        events = read_event("claude", None, target, output=contents.decode())
+        second = read_event(
+            "claude", None, root / index, output=(root / index).read_text()
+        )
+        if ending in {"shown", "split-result", "overlap", "overlap-truncated"}:
+            events = read_event(
+                "claude",
+                None,
+                target,
+                command="rg -n TODO plans",
+                output=f"{target.relative_to(host)}:3:TODO evidence",
+            )
+        if not repeat:
+            second[0]["message"]["content"][0]["id"] = "other"
+            second[1]["message"]["content"][0]["tool_use_id"] = "other"
+        if ending == "split-result":
+            # One search has two result blocks, only one shows the peer.
+            # Both are attributable to this one search regardless of order.
+            benign = read_event(
+                "claude",
+                None,
+                target,
+                command="rg -n TODO plans",
+                output="plans/guide.md:1:TODO",
+            )[1]
+            events.insert(1 if repeat else 2, benign)
+            second = []
+        if ending.startswith("overlap"):
+            # Two outstanding calls with a single ID cannot establish which
+            # call produced the listed entry. A named path still stands.
+            events = [events[0], second[0], events[1], second[1]]
+            second = []
+        prefix = b"".join(json.dumps(e).encode() + b"\n" for e in events + second)
+        body = raw.read_bytes()
+        if ending in {"truncated", "overlap-truncated"}:
+            body = b'{"type":"result","subtype":'
+        elif ending == "oversize":
+            limit = 32_768
+            assert len(prefix) + len(body) < limit
+            for module in (results, structured, claude):
+                monkeypatch.setattr(module, "MAX_STREAM_BYTES", limit, raising=False)
+            body += b"x" * (limit + 1 - len(prefix) - len(body))
+        raw.write_bytes(prefix + body)
+
+    _watch_monitor(monkeypatch, claude, after=combine)
+    result = run_slot(SCAFFOLD, SECONDARY)
+    assert len(calls) == 2 and result.exit_code == 3 and not result.ok
+    earlier, failed = _attempts(state)
+    assert earlier == original and target.read_bytes() == contents
+    assert failed["source"] is None and failed["interpretation"] is None
+    reason = failed["outcome"]["reason"]
+    if ending in {"overlap", "overlap-truncated"}:
+        # The result might be file content, which cannot grant or prove access.
+        assert "invalid-output-structure" in reason
+        assert "out-of-scope-access" not in reason
+        return
+    assert reason.startswith("out-of-scope-access") and reason in result.error.message
+    if ending == "truncated":
+        assert "truncated-output" in reason
+    elif ending == "oversize":
+        assert "size limit" in _log(state, failed)
+
+
+@pytest.mark.parametrize(
+    "change_prompt, fault",
+    [(False, "none"), (True, "none"), (False, "stream"), (False, "pointer")],
+)
 def test_ac7_indexed_plan_lists_each_changed_capture(
-    tmp_path, monkeypatch, change_prompt
+    tmp_path, monkeypatch, change_prompt, fault
 ):
     host, state = same_gate_host(tmp_path, monkeypatch, role=PLAN, window="all")
     override = host / ".heddle/overrides/plan-review.prompt.md"
     override.parent.mkdir(parents=True, exist_ok=True)
     override.write_text("Review the plan. " + "x" * 1_048_577)
-    assert _preview(PLAN)["delivery"]["route"] == "indexed"
+    preview = _preview(PLAN)
+    assert preview["delivery"]["route"] == "indexed"
     calls = provider_transport(monkeypatch, review_content(PLAN))
     changed = ["input-index.json", "launch.md"]
     if change_prompt:
         changed.append("prompt.md")
+
+    original_open = Path.open
+
+    def refuse(path, mode="r", *args, **kwargs):
+        if fault == "pointer" and path.name == "launch.md" and "x" in mode:
+            index = path.parent / "input-index.json"
+            assert index.is_file()
+            index.write_bytes(b"changed")
+            raise OSError("injected pointer staging failure")
+        if fault == "stream" and path.name == "raw.out" and mode == "rb":
+            raise OSError("injected stream open failure")
+        return original_open(path, mode, *args, **kwargs)
 
     def damage(prompt, raw):
         assert prompt.name == "launch.md" and not (prompt.parent / "reports").exists()
         for name in changed:
             (prompt.parent / name).write_bytes(b"changed")
 
+    if fault == "pointer":
+        changed.remove("launch.md")
+    monkeypatch.setattr(Path, "open", refuse)
     _watch_monitor(monkeypatch, codex, after=damage)
     refused = run_slot(PLAN, PRIMARY)
-    assert len(calls) == 1 and not refused.ok and refused.exit_code == 3
+    assert not refused.ok and refused.exit_code == 3
+    assert len(calls) == (0 if fault == "pointer" else 1)
     (failed,) = _attempts(state)
     assert failed["source"] is None and failed["interpretation"] is None
     detail = json.dumps(refused.to_envelope()) + _log(state, failed)
+    if fault == "stream":
+        assert "injected stream open failure" in detail
+    if fault == "pointer":
+        assert "injected pointer staging failure" in detail
+        assert "not dispatched" in detail and "No such file or directory" not in detail
+        _assert_no_delivery(refused, preview)
     for name in changed:
         assert f"changed ({name})" in detail
 

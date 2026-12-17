@@ -89,13 +89,17 @@ def _launch_input(
 ) -> Iterator[PreparedGateRun]:
     """Only the physical transport sees the private path. Keep the logical capture.
 
-    After the launch, one check covers the staged prompt, each private file
-    and each launch file the adapter reported staging in ``progress``.
+    The launch is yielded once its prompt is staged. With private reports,
+    one check after the launch covers the staged prompt, each private file
+    and each launch file the adapter reported staging in ``progress``. A
+    failure that no integrity check raised gets the same check, its findings
+    added as a note, unless the private directory is unsafe to read.
     A final cleanup failure after a returned result is logged and added to
     ``cleanup_failures`` for the caller to report with any failed outcome.
     """
     offset = prepared.optional_root_offset
     if offset is None:
+        paths.prompt.write_text(prepared.transport.stdin, encoding="utf-8")
         yield prepared
         return
     with optional_report_operation():
@@ -118,7 +122,18 @@ def _launch_input(
             publish_optional_reports(paths, prepared)
         verify_optional_reports(paths, prepared, staged=False)
         launch = replace(prepared, transport=transport, antigravity_route=route)
-        yield launch
+        paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
+        try:
+            yield launch
+        except Exception as stopped:
+            if not isinstance(stopped, OptionalReportError):
+                try:
+                    verify_optional_reports(
+                        paths, launch, pointers=tuple(progress.staged)
+                    )
+                except OptionalReportError as damage:
+                    stopped.add_note(str(damage))
+            raise
         # One check names every damaged staged input and private file.
         verify_optional_reports(paths, launch, pointers=tuple(progress.staged))
     except BaseException as original:
@@ -263,7 +278,6 @@ class GateRunner:
                     self._cleanup_failures,
                     self._progress,
                 ) as launch:
-                    paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
                     planned = physical_delivery(launch, paths.temp_dir)
                     try:
                         with tracking_launch(self._progress):
@@ -589,7 +603,9 @@ class GateRunner:
             try:
                 execution = execute_codex(self.args, paths, prepared)
             except OSError as exc:
-                return self._launch_failure(paths, str(exc), stream_kept=True)
+                # Keep each staged file the adapter found changed with it.
+                message = "\n".join((str(exc), *getattr(exc, "__notes__", ())))
+                return self._launch_failure(paths, message, stream_kept=True)
         elif cli == "antigravity":
             try:
                 execution = execute_antigravity(

@@ -26,14 +26,29 @@ class NativeStream:
     It holds at most one byte past the stream limit, so an oversize stream is
     known without reading the rest. Every later use reads these bytes, never
     the file again, so a later read failure cannot hide what the stream showed.
+    ``fault`` is a failure after the bytes were read, such as closing the file.
     """
 
     name: str
     raw: bytes
+    fault: OSError | None = None
 
     def parse(self) -> JsonlParseResult:
         """Every event, strictly. An oversize stream, a malformed line or a
         cut record fails, so no such output is ever accepted."""
+        parsed = self._strict
+        if isinstance(parsed, ValueError):
+            raise parsed
+        return parsed
+
+    @cached_property
+    def _strict(self) -> JsonlParseResult | ValueError:
+        try:
+            return self._parse()
+        except ValueError as error:
+            return error
+
+    def _parse(self) -> JsonlParseResult:
         if len(self.raw) > MAX_STREAM_BYTES:
             raise ValueError(
                 f"review input exceeds the {MAX_STREAM_BYTES}-byte size limit: "
@@ -72,10 +87,15 @@ class NativeStream:
             event_offsets=offsets,
         )
 
-    def complete_events(self) -> list[dict[str, Any]]:
-        """The complete events visible within the limit, for the access audit
-        only: nothing read this way is ever credited."""
-        return complete_events(self.raw)
+    @cached_property
+    def visible_events(self) -> list[dict[str, Any]]:
+        """Every complete event within the limit, for the access audit only:
+        the strict events when the stream parses, else each complete line
+        that does. Nothing read this way is ever credited."""
+        parsed = self._strict
+        if isinstance(parsed, ValueError):
+            return complete_events(self.raw)
+        return parsed.events
 
     @cached_property
     def text(self) -> str:
@@ -85,11 +105,21 @@ class NativeStream:
 
 def read_native_stream(path: Path) -> NativeStream:
     """Read a provider's captured stream once, bounded. A missing stream is
-    empty. A read failure is raised, since no stream is then available."""
+    empty. A failure before the bytes are read is raised, since no stream is
+    then available. One after, such as closing the file, travels with them."""
     if not path.exists():
         return NativeStream(path.name, b"")
-    with path.open("rb") as handle:
-        return NativeStream(path.name, handle.read(MAX_STREAM_BYTES + 1))
+    raw = b""
+    read = False
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_STREAM_BYTES + 1)
+            read = True
+    except OSError as error:
+        if not read:
+            raise
+        return NativeStream(path.name, raw, fault=error)
+    return NativeStream(path.name, raw)
 
 
 def monitor_failure(monitor: MonitorResult) -> FailureReason | None:
@@ -103,23 +133,31 @@ def monitor_failure(monitor: MonitorResult) -> FailureReason | None:
     return None
 
 
-def audited_failure(
+def audited_result(
     paths: GatePaths,
     monitor: MonitorResult,
     stream: NativeStream,
-    error: Exception,
     reaches: Callable[[list[dict[str, Any]]], bool],
-) -> ExecutionResult | None:
-    """Audit the stream already read when a later check, read or derived
-    artifact failed after the provider returned.
+    classify: Callable[[bool], ExecutionResult],
+) -> ExecutionResult:
+    """Audit access once, before anything that can fail, then classify.
 
-    Access to ``reviews/`` stays the primary cause. The provider's own ending
-    and this failure follow it, and the gate log keeps the failure's message.
-    Without access the caller raises the failure as before.
+    Access to ``reviews/`` is checked in every complete event the bounded
+    stream shows, so no fault after the read, malformed field, later read or
+    derived artifact can hide it. ``classify`` receives the verdict. When it
+    or the stream fails after access, access stays the primary cause, the
+    provider's own ending and this failure follow it, and the gate log keeps
+    the failure's message. Without access the failure is raised unchanged.
     """
-    if not reaches(stream.complete_events()):
-        return None
-    append_log(paths.log, f"PostRunError: {type(error).__name__}: {error}")
+    access = reaches(stream.visible_events)
+    try:
+        if stream.fault is not None:
+            raise stream.fault
+        return classify(access)
+    except Exception as error:
+        if not access:
+            raise
+        append_log(paths.log, f"PostRunError: {type(error).__name__}: {error}")
     ended = monitor_failure(monitor)
     return ExecutionResult(
         monitor=monitor,
