@@ -747,18 +747,55 @@ _MANAGED_SETTINGS = (Path("/etc/claude-code"), Path("/usr/share/claude-code"))
 
 
 def _settings_unchanged(home, cwd):
-    """Refuse D11 while any Claude Code settings file the launch could load
-    (user, managed, or project in `cwd` and its parents) could change its
+    """Refuse D11 unless no user or managed Claude Code settings can change
+    before the launch reads them, and no settings file it could load (user,
+    managed, or project in `cwd` and its parents) could change its
     diagnostics or cannot be read unambiguously. Only a count is shown."""
+    assert _settings_frozen(home), "Claude Code settings could still change"
     conflicts = _settings_conflicts(home, cwd)
     assert not conflicts, f"{conflicts} Claude Code settings file(s) conflict"
+
+
+def _project_roots(cwd):
+    """Where project settings may live: the launch directory and each parent."""
+    return [cwd, *cwd.parents]
+
+
+def _settings_frozen(home):
+    """Whether each user and managed settings location, or the nearest
+    existing parent of a missing one, and every parent up to the root are
+    no link and on a read-only filesystem, as is each managed drop-in.
+    A parent that could be written could replace what it holds, so an
+    ordinary writable host, any link and any error refuse. Project files
+    stay a scan: the vendor documents they cannot redirect exporters."""
+    import stat
+
+    places = [home / ".claude" / n for n in ("settings.json", "settings.local.json")]
+    try:
+        for root in _MANAGED_SETTINGS:
+            drop_ins = root / "managed-settings.d"
+            places += [root / "managed-settings.json", drop_ins]
+            if os.path.lexists(drop_ins):
+                places += [drop_ins / name for name in os.listdir(drop_ins)]
+        for place in places:
+            place = Path(os.path.abspath(place))
+            while not os.path.lexists(place):
+                place = place.parent
+            for part in (place, *place.parents):
+                if stat.S_ISLNK(os.lstat(part).st_mode) or not (
+                    os.statvfs(part).f_flag & os.ST_RDONLY
+                ):
+                    return False
+    except OSError:
+        return False
+    return True
 
 
 def _settings_conflicts(home, cwd):
     names = ("settings.json", "settings.local.json")
     files = [
         folder / ".claude" / name
-        for folder in (home, cwd, *cwd.parents)
+        for folder in (home, *_project_roots(cwd))
         for name in names
     ]
     unclear = 0
@@ -843,7 +880,16 @@ def one_launch(
             assert cmd.count("--max-turns") == 1
             cmd[cmd.index("--max-turns") + 1] = "64"
         assert not kwargs.get("cwd") or Path(kwargs["cwd"]).resolve() == Path.cwd()
+        env[LAUNCH_VAR] = token
+        kwargs["env"] = env
+        raw = stdin_source.read_bytes()
+        report.update(physical_bytes=len(raw), physical_sha256=digest(raw))
+        inspect(cmd, raw_out, raw)
+        remaining(start, time.monotonic())
         if capture is not None:
+            # Last, after the version lookup and inspection: every source
+            # again, then raw capture on, then the dispatch.
+            _settings_unchanged(Path(effective["HOME"]), Path.cwd())
             _private_capture(capture, EVIDENCE, Path.cwd())
             env.update(
                 CLAUDE_CODE_ENABLE_TELEMETRY="1",
@@ -853,12 +899,6 @@ def one_launch(
                 OTEL_LOGS_EXPORTER="none",
                 OTEL_TRACES_EXPORTER="none",
             )
-        env[LAUNCH_VAR] = token
-        kwargs["env"] = env
-        raw = stdin_source.read_bytes()
-        report.update(physical_bytes=len(raw), physical_sha256=digest(raw))
-        inspect(cmd, raw_out, raw)
-        remaining(start, time.monotonic())
         timeout = min(cfg.hard_timeout_s, PROVIDER_SECONDS - cfg.term_grace_s - 2)
         assert timeout > 0
         cfg = replace(
@@ -972,33 +1012,42 @@ def _teardown(report, previous, finished, progress, cwd):
 
 def _finish(directory, report, temporary, start, token, capture):
     """Stop the launch, remove its request capture, then its tree, and save
-    the case. Each duty runs whatever the earlier ones did. A failure is
-    kept by type only and leaves the case pending for inspection."""
-    try:
-        stopped = stop_launch(None, token, min(start + 899, time.monotonic() + 20))
-        processes = not stopped["survivors"]
-    except Exception as exc:
-        report.setdefault("cleanup_error", type(exc).__name__)
-        processes = False
+    the case. Each duty runs whatever the earlier ones did, even after an
+    interrupt. A failure is kept by type only and leaves the case pending
+    for inspection. The first interrupt is raised again once it is saved."""
+    interrupts = []
+
+    def guard(duty, caught):
+        try:
+            return duty()
+        except BaseException as exc:
+            if isinstance(exc, Exception) and not isinstance(exc, caught):
+                raise
+            report.setdefault("cleanup_error", type(exc).__name__)
+            if not isinstance(exc, Exception):
+                interrupts.append(exc)
+            return None
+
+    deadline = min(start + 899, time.monotonic() + 20)
+    processes = (
+        guard(lambda: not stop_launch(None, token, deadline)["survivors"], Exception)
+        is True
+    )
     if not processes:
         report.setdefault("cleanup_error", "unconfirmed process stop")
     if capture is not None:
         # D11: raw request bodies never outlive the case. While a process
         # may remain, a removed directory proves nothing.
-        try:
-            shutil.rmtree(capture)
-        except OSError as exc:
-            report.setdefault("cleanup_error", type(exc).__name__)
+        guard(lambda: shutil.rmtree(capture), OSError)
         report["diagnostic_cleanup"] = processes and not os.path.lexists(capture)
         if not report["diagnostic_cleanup"]:
             report.setdefault("cleanup_error", "unconfirmed capture removal")
     removed = False
     if not report.get("cleanup_error") and report["status"] != "pending":
-        try:
-            shutil.rmtree(temporary)
-            removed = not temporary.exists()
-        except OSError as exc:
-            report["cleanup_error"] = type(exc).__name__
+        removed = (
+            guard(lambda: shutil.rmtree(temporary) or not temporary.exists(), OSError)
+            is True
+        )
     elapsed = time.monotonic() - start
     if (
         report.get("cleanup_error")
@@ -1016,6 +1065,10 @@ def _finish(directory, report, temporary, start, token, capture):
     )
     path = directory / f"{report['profile']['cli']}-{report['case']}.json"
     _write_once(path, report)
+    if interrupts:
+        # Raised where the original exception is still being handled, so
+        # it stays this interrupt's context.
+        raise interrupts[0]
 
 
 @contextmanager

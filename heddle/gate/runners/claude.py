@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -248,10 +249,24 @@ def _claude_result(
     # Neither a response after unauthorized access nor one from a stream that
     # cannot be audited is ever kept.
     withheld = access or ambiguous
+    unlogged = False
+
+    def note(write: Callable[..., object], *args: object) -> None:
+        # With access the run fails anyway: a diagnostic the gate log cannot
+        # take costs none of its causes and becomes an execution failure.
+        # Without access the write failure is raised.
+        nonlocal unlogged
+        try:
+            write(*args)
+        except OSError:
+            if not access:
+                raise
+            unlogged = True
+
     try:
         events = stream.parse().events
     except (ValueError, UnicodeError) as error:
-        append_log(paths.log, f"NativeStreamError: {error}")
+        note(append_log, paths.log, f"NativeStreamError: {error}")
         events = []
         failure_reason = classify_claude(
             monitor, paths.raw_out, events, content=stream.text
@@ -264,7 +279,7 @@ def _claude_result(
         failure_reason = classify_claude(
             monitor, paths.raw_out, events, content=stream.text
         )
-        _log_model_change(paths, events)
+        note(_log_model_change, paths, events)
         terminals = [event for event in events if event.get("type") == "result"]
         if failure_reason is None:
             if (
@@ -290,16 +305,19 @@ def _claude_result(
                     )
                 except (ValueError, TypeError, RecursionError) as error:
                     failure_reason = FailureReason.INVALID_OUTPUT_STRUCTURE
-                    append_log(paths.log, f"NativeContentError: {error}")
+                    note(append_log, paths.log, f"NativeContentError: {error}")
                 else:
                     if len(raw) > MAX_REVIEW_BYTES:
                         failure_reason = FailureReason.INVALID_OUTPUT_STRUCTURE
-                        append_log(
+                        note(
+                            append_log,
                             paths.log,
                             "NativeContentError: review content exceeds byte limit",
                         )
                     elif not withheld:
                         paths.last_message.write_bytes(raw)
+    context = claude_context(events)
+    note(log_context, paths, context)
     # The `reviews/` rule outranks an unattributable stream, which outranks
     # the lane's own classification. Each stays a cause, so none permits a
     # retry. The content checks above still ran.
@@ -310,14 +328,13 @@ def _claude_result(
                 FailureReason.OUT_OF_SCOPE_ACCESS if access else None,
                 FailureReason.INVALID_OUTPUT_STRUCTURE if ambiguous else None,
                 failure_reason,
+                FailureReason.EXECUTION_FAILURE if unlogged else None,
             )
             if cause is not None
         )
     )
     failure_reason = causes[0] if causes else None
     other_failures = causes[1:]
-    context = claude_context(events)
-    log_context(paths, context)
     return ExecutionResult(
         monitor=monitor,
         cli_exit=monitor.exit_code,

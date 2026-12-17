@@ -129,7 +129,9 @@ def test_ac12_numbered_missing_empty_field(tmp_path, monkeypatch):
     assert not verdict["credited"] and verdict["pieces"][1]["gaps"] == [[879, 880]]
 
 
-@pytest.mark.parametrize("shape", ["unknown", "container", "block", "not-dict"])
+@pytest.mark.parametrize(
+    "shape", ["unknown", "container", "block", "not-dict", "init", "result"]
+)
 def test_ac13_unrecognized_claude_operations(tmp_path, monkeypatch, shape):
     args = cases.attempt(tmp_path, monkeypatch, CLI, _numbered, "01-whole")
     path = args["targets"][1][0]
@@ -146,7 +148,16 @@ def test_ac13_unrecognized_claude_operations(tmp_path, monkeypatch, shape):
         bad["message"]["content"] = [dict(call, type="unknown_operation")]
     elif shape == "not-dict":
         bad["message"]["content"] = [False]
-    _change_stream(args, lambda events: events.insert(-1, bad))
+
+    def corrupt(events):
+        if shape in {"init", "result"}:
+            events[0 if shape == "init" else -1]["message"] = dict(
+                role="assistant", content=[call]
+            )
+        else:
+            events.insert(-1, bad)
+
+    _change_stream(args, corrupt)
     verdict = cases.evaluate(args)
     assert not verdict["credited"] and verdict["outcome"] == "insufficient"
     assert any("stream:" in f for f in verdict["failures"])
@@ -214,3 +225,66 @@ def test_ac13_quiet_events_cannot_hide_a_message(tmp_path, monkeypatch):
     assert cases.evaluate(args)["credited"]
     _change_stream(args, lambda events: events[1].update(message=events[3]["message"]))
     assert not cases.evaluate(args)["credited"]
+
+
+@pytest.mark.parametrize("outage", [5, None], ids=["transient", "persistent"])
+@pytest.mark.parametrize("turn_limit", [False, True])
+def test_ac13_assigned_access_survives_log_outage(
+    tmp_path, monkeypatch, capsys, outage, turn_limit
+):
+    """An assigned call keeps all known failure causes during a log outage."""
+    from pathlib import Path
+
+    import yaml
+
+    from heddle.gate.runners import claude
+    from tests.gate import test_claude_runner as shim
+
+    original_append = claude.append_log
+    original_open = Path.open
+    gate_log = None
+    launches = 0
+
+    def append(path, text):
+        nonlocal gate_log, launches
+        if text.startswith("ClaudeCmd:"):
+            launches += 1
+        if text.startswith("ReviewScope: out-of-scope"):
+            gate_log = path
+        return original_append(path, text)
+
+    def opened(path, mode="r", *args, **kwargs):
+        nonlocal outage
+        if path == gate_log and mode == "a" and outage != 0:
+            if outage is not None:
+                outage -= 1
+            raise OSError("test log outage")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(claude, "append_log", append)
+    monkeypatch.setattr(Path, "open", opened)
+    if turn_limit:
+        finish = shim.ClaudeStream.finish
+
+        def limited(stream):
+            rows = finish(stream)
+            rows[-1].update(subtype="error_max_turns", is_error=True)
+            return rows
+
+        monkeypatch.setattr(shim.ClaudeStream, "finish", limited)
+    state_path, code, response = shim._assigned_claude_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        lambda layout: [
+            shim._tool("Read", "1\t# Sibling review", file_path=str(layout.sibling))
+        ],
+    )
+    assert launches == 1 and gate_log is not None
+    assert code == 3 and not response["ok"], response
+    [attempt] = yaml.safe_load(state_path.read_text())["review_assignments"]["attempts"]
+    assert attempt["source"] is None and attempt["interpretation"] is None
+    assert not list((state_path.parent / "reviews").glob("*.capture.json"))
+    reason = attempt["outcome"]["reason"]
+    assert reason.startswith("out-of-scope-access") and "execution-failure" in reason
+    assert ("max-turns" in reason) == turn_limit

@@ -1982,6 +1982,21 @@ def test_ac11_private_claude_read_trace_accepts_final_answer_only():
         live.classify_trial(sample)
 
 
+def _isolated_sources(tmp_path, monkeypatch):
+    """Only synthetic inputs for managed, user and ancestor settings."""
+
+    def roots(cwd):
+        return [p for p in (cwd, *cwd.parents) if p.is_relative_to(tmp_path)]
+
+    managed = tmp_path / "managed"
+    monkeypatch.setattr(live, "_MANAGED_SETTINGS", (managed,))
+    monkeypatch.setattr(live, "_project_roots", roots)
+    monkeypatch.setattr(
+        live.os, "statvfs", lambda _: SimpleNamespace(f_flag=live.os.ST_RDONLY)
+    )
+    return managed
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_ac11_harness_private_claude_capture_never_exported(
     tmp_path, monkeypatch, fails
@@ -1991,6 +2006,13 @@ def test_ac11_harness_private_claude_capture_never_exported(
     from pathlib import Path
 
     cli = "claude"
+    # Configuration outside the controlled filesystem must have no effect.
+    outside = tmp_path / ".claude/settings.json"
+    outside.parent.mkdir()
+    outside.write_text(json.dumps({"env": {"OTEL_LOGS_EXPORTER": "otlp"}}))
+    tmp_path = tmp_path / "isolated"
+    tmp_path.mkdir()
+    managed = _isolated_sources(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -2095,8 +2117,14 @@ def test_ac11_harness_private_claude_capture_never_exported(
                     launch()
         if cli == "claude":
             # A local project or user setting may turn on an exporter.
-            for folder in (home, host, base):
-                path = folder / ".claude/settings.json"
+            sources = [
+                folder / ".claude/settings.json" for folder in (home, host, base)
+            ]
+            sources += [
+                managed / "managed-settings.json",
+                managed / "managed-settings.d" / "custom.json",
+            ]
+            for path in sources:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(
                     json.dumps(
@@ -2112,6 +2140,32 @@ def test_ac11_harness_private_claude_capture_never_exported(
                     launch()
                 assert not calls
                 path.unlink()
+            with monkeypatch.context() as settings:
+                # Swap an initially clean setting during the version lookup.
+                path = home / ".claude/settings.json"
+
+                def changed(*_):
+                    path.write_text(json.dumps({"env": {"OTEL_LOGS_EXPORTER": "otlp"}}))
+                    return selected
+
+                settings.setattr(live, "profile", changed)
+                with pytest.raises(AssertionError, match="settings"):
+                    launch()
+                assert path.exists() and not calls
+                path.unlink()
+            with monkeypatch.context() as settings:
+                # A clean scan is insufficient when user or managed settings
+                # can still be replaced after the scan.
+                for writable in (home, managed, managed / "managed-settings.d"):
+                    settings.setattr(
+                        live.os,
+                        "statvfs",
+                        lambda part, writable=writable: SimpleNamespace(
+                            f_flag=0 if part == writable else live.os.ST_RDONLY
+                        ),
+                    )
+                    with pytest.raises(AssertionError, match="settings"):
+                        launch()
         assert not calls
         launch()
         report.update(_claude_observation(selected, report["proof_id"]))
@@ -2276,6 +2330,46 @@ def test_ac11_private_claude_request_observer(tmp_path, skip):
     req.write_text(json.dumps(payload))
     res.write_text(json.dumps(response))
     index.write_text(lines([entry]))
+    if not skip:
+        original = raw.read_text()
+        rows = [json.loads(line) for line in original.splitlines()]
+        rows[-2]["message"]["model"] = "different"
+        raw.write_text(lines(rows))
+        with pytest.raises((AssertionError, ValueError)):
+            check()
+        raw.write_text(original)
+    else:
+        messages = payload["messages"]
+        messages.extend(
+            [
+                dict(
+                    role="assistant",
+                    content=dict(
+                        type="tool_use",
+                        name="Read",
+                        id="hidden",
+                        input=dict(file_path=str(targets[1][0])),
+                    ),
+                ),
+                dict(
+                    role="user",
+                    content=dict(
+                        type="tool_result",
+                        tool_use_id="hidden",
+                        content=render(targets[1][1]),
+                    ),
+                ),
+            ]
+        )
+        req.write_text(json.dumps(payload))
+        with pytest.raises((AssertionError, ValueError)):
+            check()
+        del messages[-2:]
+        req.write_text(json.dumps(payload))
+    res.write_text(json.dumps(dict(response, is_error=True, error={"type": "failed"})))
+    with pytest.raises((AssertionError, ValueError)):
+        check()
+    res.write_text(json.dumps(response))
     assert check() == expected
     # An error, the earlier response issuing the Reads, or an extra
     # target found only in the captured request cannot establish delivery.
@@ -2403,11 +2497,12 @@ def test_ac11_observed_claude_prefix_survives_restart(tmp_path, monkeypatch):
         prefix.update(old)
 
 
-@pytest.mark.parametrize("fault", ["exception", "survivors"])
+@pytest.mark.parametrize("fault", ["exception", "survivors", "interrupt"])
 def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, fault):
     from tests.review_session_trial_helpers import CaptureCheck
 
     cli = "claude"
+    _isolated_sources(tmp_path, monkeypatch)
     _synthetic_stage(tmp_path, monkeypatch)
     monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m4")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -2419,6 +2514,8 @@ def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, faul
     monkeypatch.setattr(live, "qualification_evidence", lambda *a: {"checks": []})
 
     def broken(*args):
+        if fault == "interrupt":
+            raise KeyboardInterrupt
         if fault == "exception":
             raise OSError("no process list")
         return {"survivors": [42]}
@@ -2427,7 +2524,9 @@ def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, faul
     base = tmp_path / "case"
     base.mkdir()
     with (
-        pytest.raises(CaptureCheck, match="coverage"),
+        pytest.raises(
+            KeyboardInterrupt if fault == "interrupt" else CaptureCheck
+        ) as caught,
         live.attempt(cli, "full", base) as (record, _, _, _, capture),
     ):
         (capture / "synthetic.request.json").write_text("private-body")
@@ -2438,6 +2537,10 @@ def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, faul
     assert saved["status"] == "pending" and saved["inspection_required"]
     assert saved["diagnostic_cleanup"] is False and saved["process_cleanup"] is False
     assert saved["cleanup_error"] and "private-body" not in json.dumps(saved)
+    assert not saved["eligible"] and saved["diagnostic"] == "CaptureCheck"
+    if fault == "interrupt":
+        assert saved["cleanup_error"] == "KeyboardInterrupt"
+        assert isinstance(caught.value.__context__, CaptureCheck)
 
 
 @pytest.mark.parametrize(

@@ -219,6 +219,9 @@ class GateRunner:
         # Private input cleanup failures after the launch returned a result.
         # A success keeps them as warnings. A failure reports them.
         self._cleanup_failures: list[str] = []
+        # Whether a line after established out-of-scope access never reached
+        # the gate log. The failure then reports an execution failure too.
+        self._unlogged = False
 
     def run(self) -> tuple[GateSummary, int]:
         resolved_ctx = self._context
@@ -298,7 +301,7 @@ class GateRunner:
                                 paths, launch.transport.stdin, launch
                             )
                     finally:
-                        self._log_delivery(paths, planned)
+                        self._log_delivery(paths, planned, execution)
             except OptionalReportError as error:
                 details = "\n".join((str(error), *getattr(error, "__notes__", ())))
                 failure = execution.failure_reason if execution is not None else None
@@ -333,6 +336,11 @@ class GateRunner:
                     rotate_output=False,
                 )
             if execution.failure_reason is not None:
+                lost = FailureReason.EXECUTION_FAILURE
+                if self._unlogged and lost not in execution.other_failures:
+                    execution = replace(
+                        execution, other_failures=(*execution.other_failures, lost)
+                    )
                 return self._failure_exit(
                     ctx=resolved_ctx,
                     paths=paths,
@@ -650,8 +658,27 @@ class GateRunner:
         before its adapter's pre-spawn checks passed, or never reached them."""
         return self._progress.monitor is None and not self._progress.spawning
 
+    def _append(
+        self, paths: GatePaths, text: str, execution: ExecutionResult | None
+    ) -> None:
+        """Append one gate-log line. After the adapter established
+        out-of-scope access, a log that cannot take it never costs that
+        verdict or its causes: it is noted for an execution failure. Any
+        other write failure is raised."""
+        try:
+            append_log(paths.log, text)
+        except OSError:
+            if execution is None or (
+                execution.failure_reason is not FailureReason.OUT_OF_SCOPE_ACCESS
+            ):
+                raise
+            self._unlogged = True
+
     def _log_delivery(
-        self, paths: GatePaths, planned: dict[str, int] | None = None
+        self,
+        paths: GatePaths,
+        planned: dict[str, int] | None = None,
+        execution: ExecutionResult | None = None,
     ) -> None:
         """Log physical counts only for a launch whose provider monitor
         returned. A launch stopped before its spawn sent nothing. One that
@@ -660,22 +687,25 @@ class GateRunner:
         self._delivery_logged = True
         if progress.monitor is not None and planned is not None:
             self.physical = planned
-            append_log(
-                paths.log,
+            self._append(
+                paths,
                 "Delivery:  " + " ".join(f"{k}={v}" for k, v in planned.items()),
+                execution,
             )
         elif progress.spawning:
-            append_log(
-                paths.log,
+            self._append(
+                paths,
                 "Delivery:  unconfirmed. The launch failed after its pre-spawn "
                 "checks and before its provider monitor returned, so whether "
                 "any input was sent is unknown.",
+                execution,
             )
         else:
-            append_log(
-                paths.log,
+            self._append(
+                paths,
                 "Delivery:  not dispatched. The provider was not started, so no "
                 "physical input was sent.",
+                execution,
             )
 
     def _failure_exit(
@@ -704,7 +734,7 @@ class GateRunner:
         failure category stays first and the attempt is never retried. A
         failure before the launch reached its adapter logs its delivery here."""
         if not self._delivery_logged:
-            self._log_delivery(paths)
+            self._log_delivery(paths, execution=execution)
         if self._cleanup_failures:
             separator = "." if ":" in reason else ":"
             reason = f"{reason}{separator} " + ". ".join(self._cleanup_failures)
@@ -736,7 +766,7 @@ class GateRunner:
         )
         write_summary(paths.summary, summary)
         if log_status:
-            append_log(paths.log, f"Status:    failure ({reason})")
+            self._append(paths, f"Status:    failure ({reason})", execution)
         if execution is not None and (
             reason == execution.failure_reason or reason == FailureReason.EMPTY_OUTPUT
         ):
