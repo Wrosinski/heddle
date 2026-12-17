@@ -258,3 +258,22 @@ def test_ac13_assigned_access_keeps_codex_failure(
     assert cause in reason
     assert attempt["source"] is None and attempt["interpretation"] is None
     assert not list((state_path.parent / "reviews").glob("*.capture.json"))
+
+
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("bad_type", [[], {}], ids=["list", "object"])
+def test_ac13_peer_access_survives_malformed_event(
+    tmp_path, monkeypatch, before, bad_type
+):
+    """Malformed metadata cannot hide a peer named earlier or later."""
+    from heddle.gate.types import FailureReason
+
+    def events(root, reads, answer):
+        rows = list(_events(root, reads, answer))
+        rows.insert(2 if before else -2, {"type": bad_type})
+        return rows
+
+    args = cases.attempt(tmp_path, monkeypatch, CLI, events, "foreign")
+    assert args["execution"].failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS
+    assert FailureReason.EXECUTION_FAILURE in args["execution"].other_failures
+    assert not cases.evaluate(args)["credited"]

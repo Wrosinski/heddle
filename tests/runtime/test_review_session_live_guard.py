@@ -1915,6 +1915,16 @@ def test_ac11_store_actual_observations_before_classification(
         # The adapter omission control intentionally supplies all three
         # downstream. This paired trial also observes the omission.
         args["downstream"] = (first, other[-1])
+        # A truncated selected return defeats the directed skip. Keep its
+        # exact gap even though the trial cannot establish a valid omission.
+        shortened = ((first[0], first[1][:718]), other[-1])
+        rejected = record.copy()
+        partial = trial.evaluate_trial(**dict(args, downstream=shortened))
+        with pytest.raises(AssertionError, match="contradictory"):
+            live.record_evaluation(rejected, args["targets"], partial, shortened)
+        assert not rejected["evaluation"]["credited"]
+        assert rejected["evaluation"]["pieces"][0]["gaps"] == [[718, 1024]]
+
     if status == "clipped":
         (path, raw), last = other
         args["downstream"] = (first, (path, raw[:718]), last)
@@ -2871,7 +2881,10 @@ def test_ac11_private_codex_request_observer(tmp_path, monkeypatch, skip):
         raw.write_bytes(before)
 
 
-@pytest.mark.parametrize("change", ["count", "summary"])
+@pytest.mark.parametrize(
+    "change",
+    ["count", "summary", "count-first", "count-last", "summary-first", "summary-last"],
+)
 def test_ac11_codex_restart_checks_command_evidence(tmp_path, change):
     cli = "codex"
     profile = dict(live.REVIEWERS[cli], version="v1")
@@ -2905,13 +2918,27 @@ def test_ac11_codex_restart_checks_command_evidence(tmp_path, change):
         assert live.read_case(tmp_path, cli, case)["status"] == sample["status"]
     if change == "count":
         full["observed_tool_calls"] = 0
-    else:
+    elif change == "summary":
         trace = full["trace"]
         trace["summary_only"] = trace["accessed"]
         trace["accessed"] = []
         for event in trace["events"]:
             event["report_ids"] = []
-    (tmp_path / "codex-full.json").write_text(json.dumps(full))
+    encoded = json.dumps(full)
+    if "-" in change:
+        field, order = change.split("-")
+        key, bad, good = (
+            ("observed_tool_calls", 0, 3)
+            if field == "count"
+            else ("summary_only", ["part-01.txt"], [])
+        )
+        token = json.dumps(key) + ": "
+        values = (bad, good) if order == "first" else (good, bad)
+        assert encoded.count(token + json.dumps(good)) == 1
+        encoded = encoded.replace(
+            token + json.dumps(good), ", ".join(token + json.dumps(v) for v in values)
+        )
+    (tmp_path / "codex-full.json").write_text(encoded)
     assert live.read_case(tmp_path, cli, "full")["status"] == "pending"
     with pytest.raises(AssertionError):
         live.claim(tmp_path, "m5", cli, "300000-1", profile, proof_id=key)
@@ -2986,3 +3013,91 @@ def test_ac13_unmatched_capture_preserves_every_missing_range(
         assert not piece["credited"] and piece["gaps"] is None
         assert piece["missing"] == [[0, row["bytes"]]]
         assert ("omit" in piece["reason"].lower()) == (case == "skip" and i == 2)
+
+
+@pytest.mark.parametrize("fault", ["unmatched", "io"])
+def test_ac13_failed_capture_keeps_known_prefix_gap(tmp_path, monkeypatch, fault):
+    """Only delivery is unknown. A verifiable short tool return remains short."""
+    from tests import review_session_trial_helpers as trial
+    from tests.gate.test_review_session_codex import _events
+    from tests.review_session_trial_cases import Read
+
+    _synthetic_stage(tmp_path, monkeypatch)
+    cli = "codex"
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m5")
+    monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
+    profile = dict(live.REVIEWERS[cli], version="v1")
+    monkeypatch.setattr(live, "profile", lambda *_: profile)
+    base = tmp_path / "case"
+    base.mkdir()
+    expected = OSError if fault == "io" else trial.CaptureCheck
+    if fault == "io":
+
+        def broken(*args, **kwargs):
+            raise OSError("private diagnostic detail")
+
+        monkeypatch.setattr(trial, "_capture_json", broken)
+    with (
+        pytest.raises(expected),
+        live.attempt(cli, "full", base) as (report, _, _, _, capture),
+    ):
+        host = base / "project"
+        host.mkdir()
+        monkeypatch.chdir(host)
+        sample = _observed_trial(profile, report["proof_id"])
+        targets = tuple(
+            (host / item["path"], _probe_bytes(i, item["bytes"], f"{i:016x}"))
+            for i, item in enumerate(sample["fixture"], 1)
+        )
+        for path, body in targets:
+            path.write_bytes(body)
+        reads = [
+            Read(path, body[:718] if i == 1 else body)
+            for i, (path, body) in enumerate(targets)
+        ]
+        assert sample["receipts"][1].encode() in reads[1].body
+        events = list(_events(host, reads, {"summary": " ".join(sample["receipts"])}))
+        thread = "e4400fd7-86c0-4919-8a8c-1312639289dd"
+        events[0]["thread_id"] = thread
+        (capture / f"trace-f894b704-ffc1-4146-90c8-ade41c86a84f-{thread}").mkdir()
+        raw = host / "raw.out"
+        raw.write_text("".join(json.dumps(e) + "\n" for e in events))
+        for k in (
+            "fixture",
+            "receipts",
+            "trace",
+            "control",
+            "checks",
+            "observed_tool_calls",
+        ):
+            report[k] = sample[k]
+        report.update(launches=1, exit=0, termination="completed")
+        execution = SimpleNamespace(
+            cli_exit=0, raw_out_path=raw, failure_reason=None, other_failures=()
+        )
+        live.observe_delivery(
+            report,
+            execution=execution,
+            targets=targets,
+            checks=sample["checks"],
+            capture=capture,
+            prompt="synthetic",
+            cli=cli,
+        )
+    saved = live.read_case(live.EVIDENCE / "m5", cli, "full")
+    assert saved["diagnostic_cleanup"] and not capture.exists()
+    assert saved["status"] == "pending" and not saved["eligible"]
+    assert saved[
+        "diagnostic"
+    ] == expected.__name__ and "private diagnostic detail" not in json.dumps(saved)
+    verdict = saved["evaluation"]
+    assert verdict["outcome"] == "insufficient" and not verdict["credited"]
+    assert [r["status"] for r in verdict["pieces"]] == [
+        "unobserved",
+        "incomplete",
+        "unobserved",
+    ]
+    assert all(
+        not r["credited"] and r["missing"] == [[0, 1024]] for r in verdict["pieces"]
+    )
+    assert verdict["pieces"][1]["gaps"] == [[718, 1024]]

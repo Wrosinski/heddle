@@ -304,8 +304,6 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
                 prompt=prepared.transport.stdin,
                 cli=cli,
             )
-        if case == "skip":
-            live.check_omission(targets, downstream, independent=independent)
         verdict = trial.evaluate_trial(
             **{k: v for k, v in trial_profile.items() if k != "shape"},
             cwd=host,

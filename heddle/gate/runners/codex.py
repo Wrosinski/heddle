@@ -338,7 +338,7 @@ def _launch_codex(
     # The audit always finishes. A diagnostic it could not write is a fault
     # after the read: with access it cannot hide the verdict, and without
     # access it still fails the run.
-    reached, fault = _reaches_reviews(args, paths, stream.visible_events)
+    reached, fault, malformed = _reaches_reviews(args, paths, stream.visible_events)
     if fault is not None and stream.fault is None:
         stream = replace(stream, fault=fault)
 
@@ -346,7 +346,10 @@ def _launch_codex(
         # With private reports the runner checks navigation after this
         # adapter returns.
         checks.verify(after=True)
-        return _codex_result(args, paths, prepared, monitor, stream, access)
+        if malformed is not None and not access:
+            # Without access a malformed event fails the run.
+            raise malformed
+        return _codex_result(args, paths, prepared, monitor, stream, access, malformed)
 
     return audited_result(paths, monitor, stream, lambda _: reached, classify)
 
@@ -358,9 +361,12 @@ def _codex_result(
     monitor: MonitorResult,
     stream: NativeStream,
     access: bool,
+    malformed: ValueError | None = None,
 ) -> ExecutionResult:
     """Classify a returned provider run from its stream, final message and
-    access verdict."""
+    access verdict. A ``malformed`` event the audit found leaves the stream
+    unclassifiable, like one that does not parse, and is also an execution
+    failure."""
     unlogged = False
 
     def note(write: Callable[..., object], *args: object) -> None:
@@ -379,6 +385,8 @@ def _codex_result(
         return (FailureReason.EXECUTION_FAILURE,) if unlogged else ()
 
     try:
+        if malformed is not None:
+            raise malformed
         parsed = stream.parse()
         if paths.last_message.exists():
             read_bounded(paths.last_message)
@@ -395,7 +403,9 @@ def _codex_result(
         if access:
             # Access outranks the stream failure, which stays a cause and
             # therefore permits no retry.
-            failure, others = FailureReason.OUT_OF_SCOPE_ACCESS, (failure, *lost())
+            fault = (FailureReason.EXECUTION_FAILURE,) if error is malformed else ()
+            others = tuple(dict.fromkeys((failure, *fault, *lost())))
+            failure = FailureReason.OUT_OF_SCOPE_ACCESS
         return ExecutionResult(
             monitor=monitor,
             cli_exit=monitor.exit_code,
@@ -502,11 +512,12 @@ _ITEM_EVENTS = frozenset({"item.started", "item.updated", "item.completed"})
 
 def _reaches_reviews(
     args: GateArgs, paths: GatePaths, events: list[dict]
-) -> tuple[bool, OSError | None]:
+) -> tuple[bool, OSError | None, ValueError | None]:
     """Whether any item named or showed a path under the feature's
-    ``reviews/`` outside this run's temp directory, and the first failure to
-    write a warning to the gate log. Such a failure never ends the audit
-    early, so the verdict it supports survives for the caller to classify.
+    ``reviews/`` outside this run's temp directory, the first failure to
+    write a warning to the gate log, and the first event whose ``type`` is
+    present but no string. Neither ends the audit early, so the verdict they
+    accompany survives for the caller to classify.
 
     Each ``command_execution`` item is its own process, so it starts in the
     ``-C`` directory; its command is checked with the shell wrapper removed,
@@ -527,10 +538,18 @@ def _reaches_reviews(
 
     workdir = _codex_workdir(args, paths)
     reached = False
+    malformed: ValueError | None = None
     logged: set[tuple[object, ...]] = set()
     for event in events:
         item = event.get("item")
         phase = event.get("type")
+        if phase is not None and not isinstance(phase, str):
+            # Checked before set membership: an unhashable type raises there.
+            if malformed is None:
+                malformed = ValueError(
+                    f"codex event type is a {type(phase).__name__}, not a string"
+                )
+            continue
         if phase not in _ITEM_EVENTS or not isinstance(item, dict):
             continue
         completed = phase == "item.completed"
@@ -585,7 +604,7 @@ def _reaches_reviews(
                     f"item {how} a path under reviews/ outside the run temp "
                     "directory",
                 )
-    return reached, faults[0] if faults else None
+    return reached, faults[0] if faults else None, malformed
 
 
 def _model_unsupported(content: str) -> bool:

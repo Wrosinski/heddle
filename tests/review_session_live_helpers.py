@@ -143,7 +143,9 @@ def passing_controls(cli, proof):
 
 def qualification_evidence(directory, cli, selected):
     """Bind the pre-probe check to this version, settings and tested evaluator."""
-    proof = json.loads((directory / f"{cli}-channels.json").read_bytes())
+    from tests.review_session_trial_helpers import _strict_json
+
+    proof = _strict_json((directory / f"{cli}-channels.json").read_bytes())
     assert proof["profile"] == selected, "different provider version or settings"
     for filename in control_paths(cli):
         assert proof["control_sources"][filename] == digest(
@@ -185,8 +187,12 @@ def _write_once(path, record):
 
 
 def _read_record(path):
+    """A saved JSON object, or None. A repeated key anywhere is no record:
+    no order of its values decides which one is evidence."""
+    from tests.review_session_trial_helpers import _strict_json
+
     try:
-        record = json.loads(path.read_bytes())
+        record = _strict_json(path.read_bytes())
     except (ValueError, FileNotFoundError):
         return None
     return record if isinstance(record, dict) else None
@@ -354,29 +360,74 @@ def record_evaluation(report, targets, verdict, downstream):
             dict(path=Path(path).name, bytes=len(body), sha256=digest(body))
             for path, body in downstream
         ]
+    if report["case"] == "skip":
+        # Only once the record holds every known gap. A contradictory
+        # model-side return still refuses the omission.
+        independent = any(row["status"] == "downstream" for row in report["checks"])
+        check_omission(targets, downstream, independent=independent)
 
 
 def observe_delivery(report, **kwargs):
     """The trial's independent observation, from the observer's exact call.
 
-    A failed request check keeps only its fixed name and an evaluation that
-    credits nothing, then is raised again, so the case stays pending."""
+    A failed request check keeps only its fixed name. It, or an unreadable
+    capture, keeps an evaluation that credits nothing, then is raised again,
+    so the case stays pending."""
     from tests import review_session_trial_helpers as trial
 
     try:
         return trial.observe_downstream(**kwargs)
-    except trial.CaptureCheck as exc:
-        # A fixed check name only, never the request, result or path.
-        report["failed_request_check"] = str(exc)
-        report["evaluation"] = _unobserved(report)
+    except (trial.CaptureCheck, OSError) as exc:
+        if isinstance(exc, trial.CaptureCheck):
+            # A fixed check name only, never the request, result or path.
+            report["failed_request_check"] = str(exc)
+        report["evaluation"] = _unobserved(report, _known_prefixes(report, kwargs))
         raise
 
 
-def _unobserved(report):
-    """Each fixture piece unobserved with its whole range missing, from its
-    structure alone. Only the skip case's excluded piece, when the stored
-    trace names it nowhere, is an omission. Otherwise its attribution is
+def _known_prefixes(report, observed):
+    """Each fixture piece's exact suffix gap where the adapter's own stream,
+    judged without any independent channel, shows one trusted strict-prefix
+    tool return. Nothing when that judgment cannot run or differs in shape."""
+    from tests import review_session_trial_helpers as trial
+
+    try:
+        execution = observed["execution"]
+        verdict = trial.evaluate_trial(
+            **{k: v for k, v in report["trial_profile"].items() if k != "shape"},
+            cwd=Path.cwd(),
+            targets=observed["targets"],
+            execution=execution,
+            downstream=None,
+            response_valid=execution.cli_exit == 0 and execution.failure_reason is None,
+            # Unknown here, and no piece's status or gaps depends on it.
+            receipts_match=False,
+            access_violation=bool((report.get("trace") or {}).get("access_violations")),
+        )
+        rows = verdict["pieces"]
+        if [(Path(r["path"]).name, r["bytes"]) for r in rows] != [
+            (Path(r["path"]).name, r["bytes"]) for r in report["fixture"]
+        ]:
+            return {}
+        # The evaluator states a tool_prefix only for a trusted attempt.
+        return {
+            number: row["gaps"]
+            for number, row in enumerate(rows, 1)
+            if row["status"] == "incomplete"
+            and "tool_prefix" in row
+            and row["gaps"] == [[row["tool_prefix"]["bytes"], row["bytes"]]]
+        }
+    except Exception:
+        return {}  # The original failure is raised again, without this fallback.
+
+
+def _unobserved(report, known=None):
+    """Each fixture piece uncredited with its whole range missing, from its
+    structure alone. A piece in `known` stays incomplete with its exact
+    suffix gap. Only the skip case's excluded piece, when the stored trace
+    names it nowhere, is an omission. Otherwise its attribution is
     unresolved, so a conflicting read is never called an omission."""
+    known = known or {}
     trace = report.get("trace") or {}
     seen = {*trace.get("accessed", ()), *trace.get("summary_only", ())}
     for event in trace.get("events", ()):
@@ -385,7 +436,11 @@ def _unobserved(report):
     pieces, failures = [], []
     for number, row in enumerate(report["fixture"], 1):
         name, size = Path(row["path"]).name, row["bytes"]
-        if report["case"] == "skip" and number == 2 and trace and name not in seen:
+        status, gaps = "unobserved", None
+        if number in known:
+            status, gaps = "incomplete", known[number]
+            reason = "the tool return was a strict prefix; delivery unresolved"
+        elif report["case"] == "skip" and number == 2 and trace and name not in seen:
             reason = "omitted by the directed skip"
         else:
             reason = "unresolved: the request check failed"
@@ -394,14 +449,14 @@ def _unobserved(report):
                 path=name,
                 bytes=size,
                 lines=row["lines"],
-                status="unobserved",
+                status=status,
                 credited=False,
                 missing=[[0, size]],
-                gaps=None,
+                gaps=gaps,
                 reason=reason,
             )
         )
-        failures.append(f"piece {number} {name}: unobserved, {reason}")
+        failures.append(f"piece {number} {name}: {status}, {reason}")
     return dict(
         credited=False, outcome="insufficient", failures=failures, pieces=pieces
     )
