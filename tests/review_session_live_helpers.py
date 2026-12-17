@@ -311,6 +311,39 @@ def _measured(saved, proof):
     return True
 
 
+def record_evaluation(report, targets, verdict, downstream):
+    """Project the trial verdict into the restart record without raw output."""
+    assert [Path(r["path"]) for r in verdict["pieces"]] == [p for p, _ in targets]
+    report["evaluation"] = {
+        "credited": verdict["credited"],
+        "outcome": verdict["outcome"],
+        "failures": verdict["failures"],
+        "pieces": [
+            dict(
+                path=Path(row["path"]).name,
+                **{
+                    key: row[key]
+                    for key in (
+                        "bytes",
+                        "lines",
+                        "status",
+                        "credited",
+                        "missing",
+                        "gaps",
+                    )
+                },
+            )
+            for row in verdict["pieces"]
+        ],
+    }
+    if downstream is not None:
+        # The actual independent observations, in order, as structure only.
+        report["downstream"] = [
+            dict(path=Path(path).name, bytes=len(body), sha256=digest(body))
+            for path, body in downstream
+        ]
+
+
 def classify_trial(report):
     """MR-6. The one observation a measured trial supports: whole, omitted,
     clipped or no-channel.

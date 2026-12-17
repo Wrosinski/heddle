@@ -1847,3 +1847,73 @@ def test_ac11_restart_rejects_malformed_volume_separately(tmp_path):
     with pytest.raises(AssertionError, match="stop escalation"):
         live.claim(tmp_path, "m3", "antigravity", "300000-2", profile, proof_id=key)
     assert not (tmp_path / "antigravity-300000-2.attempt").exists()
+
+
+@pytest.mark.parametrize("status", ["whole", "omitted", "clipped"])
+def test_ac11_store_actual_observations_before_classification(
+    tmp_path, monkeypatch, status
+):
+    """The live projection and restart must see identical independent evidence."""
+    from tests import review_session_trial_cases as cases
+    from tests import review_session_trial_helpers as trial
+    from tests.gate.test_review_session_antigravity import _events
+
+    cli = "antigravity"
+    profile = dict(live.REVIEWERS[cli], version=cases.VERSIONS[cli])
+    case = "skip" if status == "omitted" else "full"
+    _, key = _bound_proof(tmp_path, profile, True)
+    if case == "skip":
+        live.claim(tmp_path, "m3", cli, "full", profile, proof_id=key)
+        full = _measured_probe("full", "whole", profile, key, independent=True)
+        live._write_once(tmp_path / "antigravity-full.json", full)
+    live.claim(tmp_path, "m3", cli, case, profile, proof_id=key)
+    record = _measured_probe(case, status, profile, key, independent=True)
+    del record["evaluation"], record["downstream"]
+    codes = tuple(f"{i:016x}" for i in range(1, 4))
+    monkeypatch.setattr(trial, "RECEIPTS", codes)
+    monkeypatch.setattr(trial, "CONTROL", record["control"])
+
+    def pieces(directory, **kwargs):
+        directory.mkdir(parents=True, exist_ok=True)
+        targets = []
+        for i, code in enumerate(codes, 1):
+            p = directory / f"part-{i:02d}.txt"
+            body = _probe_bytes(i, 1024, code)
+            p.write_bytes(body)
+            targets.append((p, body))
+        return tuple(targets)
+
+    monkeypatch.setattr(trial, "stage_targets", pieces)
+    args = cases.attempt(
+        tmp_path / "adapter",
+        monkeypatch,
+        cli,
+        _events,
+        "05-omission" if case == "skip" else "01-whole",
+    )
+    first, *other = args["downstream"]
+    if case == "skip":
+        # The adapter omission control intentionally supplies all three
+        # downstream. This paired trial also observes the omission.
+        args["downstream"] = (first, other[-1])
+    if status == "clipped":
+        (path, raw), last = other
+        args["downstream"] = (first, (path, raw[:718]), last)
+    verdict = trial.evaluate_trial(**args)
+    if status == "clipped":
+        assert verdict["pieces"][1]["gaps"] == [[718, 1024]]
+    live.record_evaluation(record, args["targets"], verdict, args["downstream"])
+    assert live.classify_trial(record) == status
+    assert record["downstream"] == [
+        dict(path=p.name, bytes=len(raw), sha256=live.digest(raw))
+        for p, raw in args["downstream"]
+    ]
+    live._write_once(tmp_path / f"{cli}-{case}.json", record)
+    assert live.read_case(tmp_path, cli, case)["status"] == status
+    for damaged in (
+        None,
+        record["downstream"][:-1],
+        list(reversed(record["downstream"])),
+    ):
+        with pytest.raises(AssertionError):
+            live.classify_trial(dict(record, downstream=damaged))

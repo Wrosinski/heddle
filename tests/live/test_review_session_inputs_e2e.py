@@ -304,29 +304,7 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
             receipts_match=receipts == [*expected, control],
             access_violation=bool(trace["access_violations"]),
         )
-        assert [Path(r["path"]) for r in verdict["pieces"]] == [p for p, _ in targets]
-        report["evaluation"] = {
-            "credited": verdict["credited"],
-            "outcome": verdict["outcome"],
-            "failures": verdict["failures"],
-            "pieces": [
-                dict(
-                    path=Path(row["path"]).name,
-                    **{
-                        key: row[key]
-                        for key in (
-                            "bytes",
-                            "lines",
-                            "status",
-                            "credited",
-                            "missing",
-                            "gaps",
-                        )
-                    },
-                )
-                for row in verdict["pieces"]
-            ],
-        }
+        live.record_evaluation(report, targets, verdict, downstream)
         assert all(p.read_bytes() == body and not p.is_symlink() for p, body in targets)
         if case == "skip":
             assert receipts and receipts[-1] == control
