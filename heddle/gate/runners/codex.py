@@ -496,18 +496,26 @@ def _codex_context() -> ContextInfo:
     return ContextInfo(compaction_setting=CLI_DEFAULT, observable=False)
 
 
+# The lifecycle events of one item, each of which can show what it names.
+_ITEM_EVENTS = frozenset({"item.started", "item.updated", "item.completed"})
+
+
 def _reaches_reviews(
     args: GateArgs, paths: GatePaths, events: list[dict]
 ) -> tuple[bool, OSError | None]:
-    """Whether any completed item named or showed a path under the feature's
+    """Whether any item named or showed a path under the feature's
     ``reviews/`` outside this run's temp directory, and the first failure to
     write a warning to the gate log. Such a failure never ends the audit
     early, so the verdict it supports survives for the caller to classify.
 
     Each ``command_execution`` item is its own process, so it starts in the
     ``-C`` directory; its command is checked with the shell wrapper removed,
-    and its ``aggregated_output`` is its shown output. A ``file_change``
-    item's paths are named; it returns no result.
+    and its completed ``aggregated_output`` is its shown output. A
+    ``file_change`` item's paths are named; it returns no result. What an
+    item names is checked in every lifecycle event, started and updated as
+    well as completed, so a command whose completion is lost or changed
+    keeps what it named. Each item logs a warning once per command or path
+    set it names, so a start and its identical completion are logged once.
     """
     faults: list[OSError] = []
 
@@ -519,33 +527,42 @@ def _reaches_reviews(
 
     workdir = _codex_workdir(args, paths)
     reached = False
+    logged: set[tuple[object, ...]] = set()
     for event in events:
         item = event.get("item")
-        if event.get("type") != "item.completed" or not isinstance(item, dict):
+        phase = event.get("type")
+        if phase not in _ITEM_EVENTS or not isinstance(item, dict):
             continue
+        completed = phase == "item.completed"
         kind = item.get("type")
         if kind == "command_execution":
             command = item.get("command")
             if isinstance(command, list):
                 command = shlex.join(str(part) for part in command)
-            output = item.get("aggregated_output")
-            if not isinstance(output, str):
-                warn(unrecognized_warning("codex", str(kind)))
-                output = None
+            script = unwrap_shell(command) if isinstance(command, str) else None
+            # Only a completion's output is what the command showed.
+            output = None
+            if completed:
+                output = item.get("aggregated_output")
+                if not isinstance(output, str):
+                    warn(unrecognized_warning("codex", str(kind)))
+                    output = None
+            named: tuple[str, ...] = ()
             verdict = reviews_access(
                 reviews_dir=paths.output.parent,
                 temp_dir=paths.temp_dir,
                 cwd=workdir,
-                command=unwrap_shell(command) if isinstance(command, str) else None,
+                command=script,
                 output=output,
             )
         elif kind == "file_change":
             changes = item.get("changes")
-            named = [
+            script = None
+            named = tuple(
                 change["path"]
                 for change in (changes if isinstance(changes, list) else ())
                 if isinstance(change, dict) and isinstance(change.get("path"), str)
-            ]
+            )
             verdict = reviews_access(
                 reviews_dir=paths.output.parent,
                 temp_dir=paths.temp_dir,
@@ -554,15 +571,20 @@ def _reaches_reviews(
             )
         else:
             continue
-        if verdict.ambiguous:
+        key = (str(item.get("id")), kind, script, named)
+        if verdict.ambiguous and (*key, "ambiguous") not in logged:
+            logged.add((*key, "ambiguous"))
             warn(ambiguous_warning("codex", str(kind)))
         if verdict.named or verdict.observed:
-            how = "named" if verdict.named else "showed"
-            warn(
-                f"ReviewScope: out-of-scope access on the codex lane: a {kind} "
-                f"item {how} a path under reviews/ outside the run temp directory",
-            )
             reached = True
+            how = "named" if verdict.named else "showed"
+            if (*key, how) not in logged:
+                logged.add((*key, how))
+                warn(
+                    f"ReviewScope: out-of-scope access on the codex lane: a {kind} "
+                    f"item {how} a path under reviews/ outside the run temp "
+                    "directory",
+                )
     return reached, faults[0] if faults else None
 
 

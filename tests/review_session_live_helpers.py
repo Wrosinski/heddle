@@ -356,6 +356,57 @@ def record_evaluation(report, targets, verdict, downstream):
         ]
 
 
+def observe_delivery(report, **kwargs):
+    """The trial's independent observation, from the observer's exact call.
+
+    A failed request check keeps only its fixed name and an evaluation that
+    credits nothing, then is raised again, so the case stays pending."""
+    from tests import review_session_trial_helpers as trial
+
+    try:
+        return trial.observe_downstream(**kwargs)
+    except trial.CaptureCheck as exc:
+        # A fixed check name only, never the request, result or path.
+        report["failed_request_check"] = str(exc)
+        report["evaluation"] = _unobserved(report)
+        raise
+
+
+def _unobserved(report):
+    """Each fixture piece unobserved with its whole range missing, from its
+    structure alone. Only the skip case's excluded piece, when the stored
+    trace names it nowhere, is an omission. Otherwise its attribution is
+    unresolved, so a conflicting read is never called an omission."""
+    trace = report.get("trace") or {}
+    seen = {*trace.get("accessed", ()), *trace.get("summary_only", ())}
+    for event in trace.get("events", ()):
+        seen.update(event.get("named", ()), event.get("matched_by_content", ()))
+    seen = {Path(name).name for name in seen}
+    pieces, failures = [], []
+    for number, row in enumerate(report["fixture"], 1):
+        name, size = Path(row["path"]).name, row["bytes"]
+        if report["case"] == "skip" and number == 2 and trace and name not in seen:
+            reason = "omitted by the directed skip"
+        else:
+            reason = "unresolved: the request check failed"
+        pieces.append(
+            dict(
+                path=name,
+                bytes=size,
+                lines=row["lines"],
+                status="unobserved",
+                credited=False,
+                missing=[[0, size]],
+                gaps=None,
+                reason=reason,
+            )
+        )
+        failures.append(f"piece {number} {name}: unobserved, {reason}")
+    return dict(
+        credited=False, outcome="insufficient", failures=failures, pieces=pieces
+    )
+
+
 def classify_trial(report):
     """MR-6. The one observation a measured trial supports: whole, omitted,
     clipped or no-channel.
@@ -437,6 +488,11 @@ def _classify(report):
     assert not trace["stream_failure"] and trace["access_violations"] == 0
     shown, reported = [], set()
     events = trace["events"]
+    if cli == "codex":
+        # Each stored Codex event is one observed command, and a summary is
+        # never a Codex read.
+        assert report["observed_tool_calls"] == len(events), "tool call count"
+        assert not trace["summary_only"], "a Codex summary"
     # Codex reads each piece with exactly its own terminal command.
     reader = {"antigravity": "read_file", "claude": "Read", "codex": "command"}[cli]
     for position, event in enumerate(events, 1):
@@ -737,12 +793,15 @@ _DIAGNOSTIC_SETTINGS = (
 )
 # D11 for Codex: its local rollout trace root, or any other trace setting.
 _CODEX_TRACE_SETTINGS = ("CODEX_ROLLOUT_TRACE",)
+# The lanes that can capture requests. No stage of theirs, retrieval
+# included, may inherit a capture setting.
+_CAPTURING = frozenset({"claude", "codex"})
 
 
 def _captures(cli, stage):
     """D11: only the m4 Claude Code and m5 Codex trial processes capture
     their requests."""
-    return cli in {"claude", "codex"} and stage == QUALIFY[cli]
+    return cli in _CAPTURING and stage == QUALIFY[cli]
 
 
 def _uninherited(cli, env):
@@ -894,7 +953,8 @@ def one_launch(
         cmd = list(cmd)
         env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
         effective = check_command(cli, cmd, shutil.which(BIN[cli]), env)
-        if capture is not None:
+        if cli in _CAPTURING:
+            # No inherited capture, in any stage, before the version lookup.
             _uninherited(cli, effective)
         if capture is not None and cli == "claude":
             # The launch directory exists only now. The cwd check below
@@ -1100,12 +1160,12 @@ def attempt(cli, case, temporary):
     money_and_stage(stage)
     assert stage in (*RETRIEVAL, *QUALIFY.values())
     captures = _captures(cli, stage)
-    if captures:
-        # Before the claim: a known conflict spends no slot. The final
-        # dispatch checks again, with its launch directory.
+    # Before the version lookup and the claim: a known conflict spends no
+    # slot. The final dispatch checks again, with its launch directory.
+    if cli in _CAPTURING:
         _uninherited(cli, os.environ)
-        if cli == "claude":
-            _settings_unchanged(Path(os.environ["HOME"]), Path(temporary).absolute())
+    if captures and cli == "claude":
+        _settings_unchanged(Path(os.environ["HOME"]), Path(temporary).absolute())
     directory = EVIDENCE / stage
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     assert directory.resolve() == directory

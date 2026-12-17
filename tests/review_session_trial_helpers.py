@@ -973,13 +973,11 @@ def _read_codex(pieces, cwd, execution, model, version, access):
     separators, a second thread or another stated directory voids every
     observation.
     """
-    from heddle.gate.runners.review_scope import unwrap_shell
-
     causes: dict[str, object] = {}
     events = _native_events(execution, access, causes)
     if events is None:
         return causes
-    void, conflicts, records = [], set(), {}
+    void, conflicts, records, quiet = [], set(), {}, set()
     if sum(event.get("type") == "thread.started" for event in events) > 1:
         void.append("stream: the events name more than one session")
     finals = [i for i, e in enumerate(events) if e.get("type") == "turn.completed"]
@@ -995,6 +993,8 @@ def _read_codex(pieces, cwd, execution, model, version, access):
             continue
         name = item.get("type") if isinstance(item, dict) else None
         if isinstance(name, str) and name in _CODEX_QUIET:
+            if isinstance(item.get("id"), str):
+                quiet.add(item["id"])  # A command sharing it is ambiguous.
             if not _codex_quiet(item):
                 void.append(f"stream: event {position} holds an unrecognized item")
             continue
@@ -1004,9 +1004,7 @@ def _read_codex(pieces, cwd, execution, model, version, access):
         command = item.get("command")
         if isinstance(command, list) and all(isinstance(w, str) for w in command):
             command = shlex.join(command)
-        stages = (
-            _codex_stages(unwrap_shell(command)) if isinstance(command, str) else None
-        )
+        stages = _codex_command(command)
         if stages is None or any(words[0] not in _CODEX_UNCHANGING for words in stages):
             void.append(f"stream: event {position} runs an unproven command")
             continue
@@ -1034,6 +1032,7 @@ def _read_codex(pieces, cwd, execution, model, version, access):
         # One start, if any, still running and before the one completion.
         ambiguous = (
             not record["valid"]
+            or key in quiet
             or len(starts) > 1
             or len(ends) > 1
             or len({entry[0] for entry in entries}) > 1
@@ -1110,14 +1109,28 @@ def _codex_quiet(item: dict) -> bool:
     return not extra
 
 
+def _codex_command(command: object) -> list[list[str]] | None:
+    """The stages of a command item's script inside any shell wrapper, or
+    None. Unwrapping must keep every literal carriage return."""
+    from heddle.gate.runners.review_scope import unwrap_shell
+
+    if not isinstance(command, str):
+        return None
+    script = unwrap_shell(command)
+    if script.count("\r") != command.count("\r"):
+        return None  # The wrapper's split took one for a word boundary.
+    return _codex_stages(script)
+
+
 def _codex_stages(script: str) -> list[list[str]] | None:
     """The words of each simple command of `script`, or None unless it is a
     list or pipeline of simple commands joined only by `;`, `&`, `|` or a
-    newline: no redirection, subshell, substitution or unparsed text."""
+    newline: no redirection, subshell, substitution or unparsed text. As in
+    Bash, a carriage return is part of a word, never a boundary."""
     if "`" in script or "$(" in script:
         return None
     lexer = shlex.shlex(script, posix=True, punctuation_chars=_CODEX_OPERATORS)
-    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t", True, ""
     stages: list[list[str]] = [[]]
     try:
         for token in lexer:
@@ -1421,10 +1434,23 @@ def _capture_json(directory: int, name: str, lines: bool = False):
     try:
         text = data.decode()
         if lines:
-            return [json.loads(line) for line in text.split("\n") if line.strip()]
-        return json.loads(text)
+            return [_strict_json(line) for line in text.split("\n") if line.strip()]
+        return _strict_json(text)
     except (ValueError, RecursionError):
         raise CaptureCheck("capture json") from None
+
+
+def _strict_json(data):
+    """JSON in which no object repeats a property: no order of the values
+    establishes which one a reader saw. Raises ValueError otherwise."""
+
+    def unique(pairs):
+        named = dict(pairs)
+        if len(named) != len(pairs):
+            raise ValueError("a repeated property")
+        return named
+
+    return json.loads(data, object_pairs_hook=unique)
 
 
 def _carries(messages: object, prompt: str) -> bool:
@@ -1632,8 +1658,7 @@ def _observe_codex(execution, by_key, capture, prompt):
 def _codex_launch(execution):
     """A successful, recognized stream's one thread and each command item's
     words with its completion. Every started command completes once as the
-    same command."""
-    from heddle.gate.runners.review_scope import unwrap_shell
+    same command, and no quiet item shares its ID."""
     from heddle.gate.runners.structured import read_native_stream
 
     if getattr(execution, "cli_exit", None) != 0:
@@ -1651,7 +1676,7 @@ def _codex_launch(execution):
     finals = [i for i, e in enumerate(events) if e.get("type") == "turn.completed"]
     if finals != [len(events) - 1]:
         raise CaptureCheck("terminal")
-    starts, ends = {}, {}
+    starts, ends, quiet = {}, {}, set()
     for event in events:
         kind, item = event.get("type"), event.get("item")
         fields = _CODEX_EVENTS.get(kind) if isinstance(kind, str) else None
@@ -1661,13 +1686,13 @@ def _codex_launch(execution):
             continue
         name = item.get("type") if isinstance(item, dict) else None
         if isinstance(name, str) and name in _CODEX_QUIET and _codex_quiet(item):
+            if isinstance(item.get("id"), str):
+                quiet.add(item["id"])
             continue
         command = item.get("command") if name == "command_execution" else None
         if isinstance(command, list) and all(isinstance(w, str) for w in command):
             command = shlex.join(command)
-        stages = (
-            _codex_stages(unwrap_shell(command)) if isinstance(command, str) else None
-        )
+        stages = _codex_command(command)
         if (
             not stages
             or not set(item) <= _CODEX_COMMAND_FIELDS
@@ -1681,6 +1706,8 @@ def _codex_launch(execution):
     if any(
         key not in ends or ends[key][0] != stages for key, (stages, _) in starts.items()
     ):
+        raise CaptureCheck("pairing")
+    if quiet & (starts.keys() | ends.keys()):
         raise CaptureCheck("pairing")
     return threads[0], list(ends.values())
 
@@ -1714,7 +1741,7 @@ def _capture_dir(parent: int, name: str, opened: list[int]) -> int:
 
 def _trace_json(data, check: str):
     try:
-        return json.loads(data)
+        return _strict_json(data)
     except (ValueError, RecursionError):
         raise CaptureCheck(check) from None
 

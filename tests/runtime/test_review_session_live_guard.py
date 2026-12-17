@@ -30,6 +30,9 @@ def test_ac11_harness_effective_dispatch_uses_only_approved_profile(
     monkeypatch.setattr(live, "profile", lambda cli, env: selected)
     monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m2")
     monkeypatch.delenv("HEDDLE_REVIEW_INPUTS_QUOTA", raising=False)
+    for name in list(live.os.environ):
+        if name.startswith((*live._DIAGNOSTIC_SETTINGS, "CODEX_ROLLOUT_TRACE")):
+            monkeypatch.delenv(name)
     report = dict(launches=0, stage="m2")
     live.one_launch(
         monkeypatch,
@@ -78,6 +81,13 @@ def test_ac11_harness_effective_dispatch_uses_only_approved_profile(
         invoke("claude-opus-5-5")
     with pytest.raises(AssertionError, match="session settings"):
         invoke(selected["model"], flag=False)
+    with monkeypatch.context() as settings:
+        key = (
+            "CODEX_ROLLOUT_TRACE_ROOT" if cli == "codex" else "OTEL_LOG_RAW_API_BODIES"
+        )
+        settings.setenv(key, "invalid")
+        with pytest.raises(AssertionError, match="diagnostic"):
+            invoke(selected["model"])
     assert not calls
     assert invoke(selected["model"]).exit_code == 0
     with pytest.raises(AssertionError, match="duplicate"):
@@ -2735,7 +2745,7 @@ def test_ac11_private_codex_request_observer(tmp_path, monkeypatch, skip):
         trial, "_decode_trace_shard", lambda path: path.read_bytes(), raising=False
     )
 
-    def check(*, reply_output=False):
+    def check(*, reply_output=False, duplicate=None):
         lines = []
         for n, event in enumerate(payloads, 1):
             turn = event["type"].startswith("inference_")
@@ -2765,6 +2775,16 @@ def test_ac11_private_codex_request_observer(tmp_path, monkeypatch, skip):
             "req1": json.dumps(fragments),
             "output": part,
         }
+        if duplicate:
+            # One encoded output with two conflicting values. Neither order
+            # establishes the content of this tool return.
+            values = [outputs[0]["output"], header + "a"]
+            if duplicate == "short-first":
+                values.reverse()
+            encoded = ", ".join('"output": ' + json.dumps(v) for v in values)
+            records["output"] = part.replace(
+                '"output": ' + json.dumps(outputs[0]["output"]), encoded
+            )
         for i in range(2):
             records[f"res{i}"] = json.dumps(
                 dict(
@@ -2830,3 +2850,139 @@ def test_ac11_private_codex_request_observer(tmp_path, monkeypatch, skip):
     assert refused == ["reply", "model"]
     outputs[0]["output"] = header + "alpha\nx"
     assert check() == ((expected[0][0], b"alpha\nx"), *expected[1:])
+
+    for order in ("whole-first", "short-first"):
+        with pytest.raises(trial.CaptureCheck):
+            check(duplicate=order)
+    for position in (2, -2):
+        before = raw.read_bytes()
+        changed = events.copy()
+        changed[position] = dict(
+            type="item.completed",
+            item=dict(
+                type="reasoning" if position == 2 else "agent_message",
+                id=events[3]["item"]["id"],
+                text="metadata",
+            ),
+        )
+        raw.write_text("".join(json.dumps(e) + "\n" for e in changed))
+        with pytest.raises(trial.CaptureCheck):
+            check()
+        raw.write_bytes(before)
+
+
+@pytest.mark.parametrize("change", ["count", "summary"])
+def test_ac11_codex_restart_checks_command_evidence(tmp_path, change):
+    cli = "codex"
+    profile = dict(live.REVIEWERS[cli], version="v1")
+    full = _observed_trial(profile, "bound")
+    proof = {
+        k: full[k] for k in ("checks", "control_sources", "proof_reference", "profile")
+    }
+    proof.update(controls={str(n): True for n in range(1, 15)}, proof_sha256="b" * 64)
+    key = live._proof_id(proof)
+    live._write_once(tmp_path / "codex-channels.json", proof)
+    full.update(proof_id=key, diagnostic_cleanup=True)
+    skip = _measured_probe("skip", "omitted", profile, key, independent=True)
+    skip.pop("history")
+    skip.update(
+        diagnostic_cleanup=True,
+        stage="m5",
+        trial_profile=full["trial_profile"],
+        checks=full["checks"],
+    )
+    skip["measurement"].update(skip["trial_profile"])
+    events = full["trace"]["events"]
+    names = ["part-01.txt", "part-03.txt"]
+    skip["trace"].update(
+        events=[events[0], *events[2:]], accessed=names, summary_only=[]
+    )
+    skip["observed_tool_calls"] = 2
+    for sample in (full, skip):
+        case = sample["case"]
+        live.claim(tmp_path, "m5", cli, case, profile, proof_id=key)
+        live._write_once(tmp_path / f"codex-{case}.json", sample)
+        assert live.read_case(tmp_path, cli, case)["status"] == sample["status"]
+    if change == "count":
+        full["observed_tool_calls"] = 0
+    else:
+        trace = full["trace"]
+        trace["summary_only"] = trace["accessed"]
+        trace["accessed"] = []
+        for event in trace["events"]:
+            event["report_ids"] = []
+    (tmp_path / "codex-full.json").write_text(json.dumps(full))
+    assert live.read_case(tmp_path, cli, "full")["status"] == "pending"
+    with pytest.raises(AssertionError):
+        live.claim(tmp_path, "m5", cli, "300000-1", profile, proof_id=key)
+    assert not (tmp_path / "codex-300000-1.attempt").exists()
+
+
+@pytest.mark.parametrize("cli", ["codex", "claude"])
+def test_ac11_retrieval_cannot_inherit_capture_before_profile(
+    tmp_path, monkeypatch, cli
+):
+    _synthetic_stage(tmp_path, monkeypatch)
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "implement-exit")
+    key = "CODEX_ROLLOUT_TRACE_ROOT" if cli == "codex" else "OTEL_LOG_RAW_API_BODIES"
+    monkeypatch.setenv(key, "invalid")
+    monkeypatch.setattr(
+        live,
+        "profile",
+        lambda *_: pytest.fail("profile launched with inherited capture"),
+    )
+    with (
+        pytest.raises(AssertionError, match="diagnostic"),
+        live.attempt(cli, "retrieve", tmp_path),
+    ):
+        pytest.fail("admitted inherited capture")
+    assert not list(tmp_path.rglob("*.attempt"))
+
+
+@pytest.mark.parametrize("case", ["full", "skip"])
+def test_ac13_unmatched_capture_preserves_every_missing_range(
+    tmp_path, monkeypatch, case
+):
+    """A complete upstream answer cannot fill the missing downstream ranges."""
+    from tests import review_session_trial_helpers as trial
+
+    report = _measured_probe(
+        case,
+        "omitted" if case == "skip" else "whole",
+        dict(live.REVIEWERS["codex"], version="v1"),
+        "bound",
+        independent=True,
+    )
+    for k in ("evaluation", "downstream", "history"):
+        report.pop(k)
+    report.update(status="pending", eligible=False)
+    targets = tuple(
+        (tmp_path / item["path"], _probe_bytes(i, item["bytes"], f"{i:016x}"))
+        for i, item in enumerate(report["fixture"], 1)
+    )
+
+    def unmatched(**kwargs):
+        raise trial.CaptureCheck("response")
+
+    monkeypatch.setattr(trial, "observe_downstream", unmatched)
+    with pytest.raises(trial.CaptureCheck, match="response"):
+        live.observe_delivery(
+            report,
+            execution=SimpleNamespace(cli_exit=0, failure_reason=None),
+            targets=targets,
+            checks=report["checks"],
+            capture=tmp_path,
+            prompt="synthetic",
+            cli="codex",
+        )
+    assert report["failed_request_check"] == "response"
+    assert not report["eligible"] and report["status"] == "pending"
+    result = report["evaluation"]
+    assert not result["credited"] and result["outcome"] == "insufficient"
+    for i, (piece, row) in enumerate(
+        zip(result["pieces"], report["fixture"], strict=True), 1
+    ):
+        assert piece["path"] == row["path"] and piece["status"] == "unobserved"
+        assert not piece["credited"] and piece["gaps"] is None
+        assert piece["missing"] == [[0, row["bytes"]]]
+        assert ("omit" in piece["reason"].lower()) == (case == "skip" and i == 2)

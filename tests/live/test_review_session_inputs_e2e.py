@@ -295,19 +295,15 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
         report.update(output_sha256=live.digest(raw), receipts=receipts)
         downstream = None
         if independent:
-            try:
-                downstream = trial.observe_downstream(
-                    execution=execution,
-                    targets=targets,
-                    checks=proof["checks"],
-                    capture=capture,
-                    prompt=prepared.transport.stdin,
-                    cli=cli,
-                )
-            except trial.CaptureCheck as exc:
-                # A fixed check name only, never the request, result or path.
-                report["failed_request_check"] = str(exc)
-                raise
+            downstream = live.observe_delivery(
+                report,
+                execution=execution,
+                targets=targets,
+                checks=proof["checks"],
+                capture=capture,
+                prompt=prepared.transport.stdin,
+                cli=cli,
+            )
         if case == "skip":
             live.check_omission(targets, downstream, independent=independent)
         verdict = trial.evaluate_trial(
