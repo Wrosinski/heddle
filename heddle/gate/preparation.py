@@ -13,14 +13,18 @@ import ast
 import hashlib
 import io
 import json
+import posixpath
 import re
 import tokenize
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import unquote, urlsplit
 
+from heddle.contracts.schemas import WORKSPACE_BRIEF
 from heddle.gate.diff import BaselineTestChange, baseline_test_changes
 from heddle.gate.extraction import (
     extract_acceptance_criteria_blocks,
@@ -31,22 +35,32 @@ from heddle.gate.extraction import (
 )
 from heddle.gate.input_navigation import (
     CODEX_INLINE_LIMIT,
+    INDEX_KIND,
     NAVIGATION_POLICY,
     OPTIONAL_ROOT,
+    PRIVATE_INDEX,
     CaptureRoute,
+    diff_paths,
+    private_input_digest,
+    private_input_pages,
+    private_report_files,
     route_antigravity_capture,
 )
 from heddle.gate.overlap import compute_overlap
 from heddle.gate.preflight import preflight
 from heddle.gate.prompt import (
     ANTIGRAVITY_LANE_BLOCK,
+    RELEVANT_TEST_FILES,
+    WITNESS_PROPOSAL,
     RerunLedger,
+    _checkout_label,
     build_antigravity_milestone_context,
     build_codex_local_review_instructions,
     build_codex_milestone_context,
     build_rerun_ledger,
     build_runtime_manifest,
     build_test_scaffolding_context,
+    measure_runtime_manifest,
     render_template,
     resolve_tests_root,
 )
@@ -63,11 +77,14 @@ from heddle.gate.types import (
     PreparedDiff,
     PreparedGateRun,
     PromptTransport,
+    RenderedText,
     ResolvedGateInvocation,
     ResolvedGatePrompt,
     ReviewBasis,
     ReviewDecision,
+    ReviewDuty,
     ReviewedInput,
+    ReviewInputs,
 )
 from heddle.io.git import (
     GitError,
@@ -81,6 +98,7 @@ from heddle.io.source import (
     resolve_source_definition,
 )
 from heddle.kernel.managed_regions import authored_plan, authored_plan_observation
+from heddle.kernel.markdown_structure import markdown_lines
 from heddle.kernel.project_config import KernelError
 from heddle.kernel.review_assignments import neon_milestone_primary
 from heddle.kernel.review_equivalence import equivalence_identity
@@ -90,6 +108,7 @@ from heddle.kernel.source_manifest import (
     SourceDefinition,
     SourceEvidence,
     build_source_evidence,
+    normalize_paths,
     safe_relative_parts,
 )
 from heddle.kernel.test_bindings import (
@@ -103,8 +122,15 @@ from heddle.kernel.test_bindings import (
     resolve_primary_test_binding,
 )
 
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
+    from markdown_it.token import Token
+
 _BASIS_DOMAIN = b"heddle.gate-review-basis/v4"
-_INPUT_DOMAIN = b"heddle.gate-input/v4"
+# Every current launch, with or without private inputs. The v4 domain only
+# rebuilds the identity an accepted launch had before private delivery.
+_INPUT_DOMAIN = b"heddle.gate-input/v5"
+_LEGACY_INPUT_DOMAIN = b"heddle.gate-input/v4"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DIFF_CONSUMING_CONTEXT_BUILDERS = frozenset({"milestone", "test-scaffolding"})
 
@@ -112,7 +138,7 @@ _DIFF_CONSUMING_CONTEXT_BUILDERS = frozenset({"milestone", "test-scaffolding"})
 class _MilestoneContextBuilder(Protocol):
     def __call__(
         self, ctx: GateContext, diff: DiffResult, gate_name: str, *, diff_text: str
-    ) -> str: ...
+    ) -> RenderedText: ...
 
 
 @dataclass(frozen=True)
@@ -120,7 +146,7 @@ class _LocalInstructions:
     """A lane's local-workspace instruction section and the gates that carry it."""
 
     gates: frozenset[str]
-    build: Callable[[GateContext, str], str]
+    build: Callable[[GateContext, str], RenderedText]
 
 
 @dataclass(frozen=True)
@@ -191,6 +217,63 @@ def delivery_route(prepared: PreparedGateRun) -> str:
         return prepared.antigravity_route.kind
     lane = _lane_capabilities(prepared.invocation.exec_config.cli)
     return "indexed" if lane.needs_navigation(prepared.transport.stdin) else "stdin"
+
+
+# The physical launch: standard input with its framing, then the transport
+# files an adapter stages for mandatory content and their index.
+PHYSICAL_DELIVERY_KEYS = (
+    "physical_stdin_bytes",
+    "transport_payload_bytes",
+    "transport_index_bytes",
+)
+
+
+def delivery_projection(
+    prepared: PreparedGateRun,
+    physical: Mapping[str, int] | None = None,
+    *,
+    estimated: bool = False,
+) -> dict[str, Any]:
+    """One prepared launch's delivery, every count in UTF-8 bytes.
+
+    ``required_bytes`` is the assembled launch text before adapter routing,
+    ``required_volume_bytes`` adds the system text and required files, and
+    ``optional_bytes`` counts the eligible report bodies delivered privately.
+    ``physical`` gives the adapter's counts, None for a launch that is not
+    sent, and ``estimated`` marks counts measured at a reserved attempt path.
+    Workspace duties stay unverified. Nothing private is named.
+    """
+    inputs = prepared.review_inputs
+    transport = prepared.transport
+    required = len(transport.stdin.encode())
+    system = len((transport.system or "").encode())
+    sizes = dict(inputs.sizes) if inputs is not None else {}
+    return {
+        "route": delivery_route(prepared),
+        "required_bytes": required,
+        "system_bytes": system,
+        "optional_bytes": sum(
+            len(data)
+            for name, data in inputs.files.items()
+            if inputs.kinds[name] == "reports"
+        )
+        if inputs is not None
+        else 0,
+        "sizes": sizes,
+        "required_volume_bytes": required + system + sizes.get("required_files", 0),
+        "duties": [
+            {
+                **asdict(duty),
+                **({"verified": False} if duty.kind == "workspace" else {}),
+            }
+            for duty in (inputs.duties if inputs is not None else ())
+        ],
+        "physical_estimated": estimated,
+        **{
+            key: physical[key] if physical is not None else None
+            for key in PHYSICAL_DELIVERY_KEYS
+        },
+    }
 
 
 def encode_gate_manifest(records: tuple[tuple[str, bytes], ...]) -> bytes:
@@ -283,6 +366,10 @@ class _CapturedReviewInputs:
     diagnostics: tuple[str, ...]
     binding_issues: tuple[TestBindingIssue, ...]
     manifest: SourceEvidence | None = None
+    # The RELEVANT TEST FILES a scaffolding launch carries, in delivered order.
+    relevant_tests: tuple[str, ...] = ()
+    # The tests root as resolved once at capture, when the role uses it.
+    tests_root: str | None = None
 
 
 def _capture_review_inputs(
@@ -344,12 +431,21 @@ def _capture_review_inputs(
     owned, source_paths, owned_definition = _owned_content(
         context, contract, allow_empty=allow_missing
     )
+    # Every current and replay variant selects, renders and classifies against
+    # this one resolution, read only for a role whose subject or duties use it.
+    tests_root = (
+        resolve_tests_root(context.repo_root)
+        if "test-scaffolding" in contract.context_builders
+        or "tests" in _WORKSPACE_DUTIES.get(gate_type.name, ())
+        else None
+    )
     projections, scaffold_paths, binding_issues = _context_projections(
         context,
         contract,
         diff,
         _lane_capabilities(exec_config.cli),
         diff_text=diff_text,
+        tests_root=tests_root,
     )
     reviewed = _declared_reviewed_inputs(
         context,
@@ -433,6 +529,8 @@ def _capture_review_inputs(
             if basis_only or context.review_assignment is not None
             else None
         ),
+        relevant_tests=scaffold_paths,
+        tests_root=tests_root,
     )
 
 
@@ -536,9 +634,12 @@ def _prepare_variant(
     """Pure rendering and identity over captured sources and disposition data."""
     lane = _lane_capabilities(invocation.exec_config.cli)
     ledger = build_rerun_ledger(context)
-    runtime_sections, manifest_index = _runtime_sections(
-        context, captured, gate_type, lane, ledger
+    private = _private_plan(context, captured, ledger)
+    rendered, manifest_index, duties = _runtime_sections(
+        context, captured, gate_type, lane, ledger, private
     )
+    runtime_sections = tuple(section.text for section in rendered)
+    fixed = sum(section.fixed for section in rendered)
     stdin = "\n\n".join(
         section
         for section in (captured.prompt.transport.stdin, *runtime_sections)
@@ -548,9 +649,10 @@ def _prepare_variant(
         # This changes review behavior, unlike the transport-only wrapper.
         # Test the original assembled length once: the inline boundary stays put.
         stdin = NAVIGATION_POLICY + "\n\n" + stdin
+        fixed += len(NAVIGATION_POLICY.encode())
     route = lane.route_capture(stdin) if lane.route_capture is not None else None
     optional_root_offset = None
-    if ledger.entries:
+    if private.index is not None:
         # The root is the final field in the generated manifest. Measure back
         # from the end so navigation and leading whitespace cannot shift it.
         # Never search the full prompt: a diff or report may quote the marker.
@@ -567,7 +669,10 @@ def _prepare_variant(
         encode_gate_manifest(
             tuple(
                 _input_records(
-                    context, captured.basis.review_basis_hash, effective_digest
+                    context,
+                    captured.basis.review_basis_hash,
+                    effective_digest,
+                    private.identity,
                 )
             )
         )
@@ -616,6 +721,14 @@ def _prepare_variant(
         ),
         antigravity_route=route,
         optional_root_offset=optional_root_offset,
+        review_inputs=_review_inputs(
+            captured,
+            transport,
+            private,
+            duties,
+            fixed=fixed,
+            required=sum(section.required for section in rendered),
+        ),
     )
     if (
         route is not None
@@ -652,6 +765,7 @@ class AntigravityInputTooLarge(KernelError):
                 f"amend the feature policy (heddle feature policy {prepared.feature} "
                 f"--from-file <policy>) to assign {prepared.gate} to another lane."
             ),
+            details={"delivery": delivery_projection(prepared)},
         )
 
 
@@ -661,40 +775,564 @@ def _runtime_sections(
     gate_type: GateType,
     lane: _LaneCapabilities,
     ledger: RerunLedger,
-) -> tuple[tuple[str, ...], int]:
-    runtime_sections: list[str] = []
+    private: _PrivatePlan,
+) -> tuple[tuple[RenderedText, ...], int, tuple[ReviewDuty, ...]]:
+    """The rendered runtime sections, the manifest's position and the duties.
+
+    The manifest names every duty, so it is built from the other sections'
+    carried material; it carries none of its own.
+    """
+    before: list[RenderedText] = []
     if captured.rule_context:
-        runtime_sections.append(captured.rule_context)
+        before.append(RenderedText(captured.rule_context))
     if ledger.text:
-        runtime_sections.append(ledger.text)
+        before.append(
+            RenderedText(ledger.text, ledger.fixed, ledger.required, ledger.duties)
+        )
     for builder, projection in zip(
         captured.contract.context_builders, captured.projections, strict=True
     ):
-        if builder == "test-scaffolding" and projection.text:
-            runtime_sections.append(projection.text)
+        if builder == "test-scaffolding" and projection.rendered.text:
+            before.append(projection.rendered)
     local = lane.local_instructions
     if local is not None and gate_type.name in local.gates:
-        runtime_sections.append(local.build(context, gate_type.name))
-    manifest_index = len(runtime_sections)
-    runtime_sections.append(
-        build_runtime_manifest(
-            context,
-            captured.diff,
-            captured.overlap,
-            captured.preflight,
-            ledger,
-        )
-    )
+        before.append(local.build(context, gate_type.name))
+    after: list[RenderedText] = []
     if "milestone" in captured.contract.context_builders:
         milestone_projection = captured.projections[
             captured.contract.context_builders.index("milestone")
         ]
         # Only a lane with a milestone-context builder constructed any text.
-        if milestone_projection.text:
-            runtime_sections.append(milestone_projection.text)
+        if milestone_projection.rendered.text:
+            after.append(milestone_projection.rendered)
     if lane.lane_block is not None:
-        runtime_sections.append(lane.lane_block)
-    return tuple(runtime_sections), manifest_index
+        after.append(RenderedText(lane.lane_block, fixed=len(lane.lane_block.encode())))
+    carried = tuple(
+        dict.fromkeys(duty for section in (*before, *after) for duty in section.duties)
+    )
+    duties, itemized = _review_duties(
+        context, captured, gate_type, ledger, carried, private.movable
+    )
+    manifest = measure_runtime_manifest(
+        build_runtime_manifest(
+            context,
+            captured.diff,
+            captured.overlap,
+            captured.preflight,
+            duties=duties,
+            paged=private.paged,
+            private_index=private.index,
+        ),
+        itemized,
+    )
+    return (*before, manifest, *after), len(before), duties
+
+
+_AUXILIARY_LISTS = ("changed_files", "untracked_files", "overlap")
+# The workspace reads each role keeps (the spec's What each role must still do).
+_WORKSPACE_DUTIES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "spec-review": ("spec", "commitments", "criteria"),
+        "plan-review": ("plan", "state", "grants", "spec", "commitments", "criteria"),
+        "review-test-scaffolding": (
+            "criteria",
+            "commitments",
+            "state",
+            "relevant_tests",
+            "spec",
+        ),
+        "milestone-review": (
+            "criteria",
+            "commitments",
+            "implementation",
+            "tests",
+            "plan",
+            "spec",
+        ),
+        "peer-review-sequential": (
+            "spec",
+            "plan",
+            "state",
+            "implementation",
+            "tests",
+            "commitments",
+            "criteria",
+        ),
+        "behavior-review": (
+            "commitments",
+            "criteria",
+            "implementation",
+            "tests",
+            "decisions",
+            "limitations",
+            "spec",
+        ),
+        "complexity-review": (
+            "commitments",
+            "criteria",
+            "implementation",
+            "tests",
+            "architecture",
+            "dependencies",
+            "spec",
+        ),
+        "robustness-analysis": (
+            "spec",
+            "criteria",
+            "commitments",
+            "integration_boundaries",
+        ),
+    }
+)
+# The authoritative source of each duty, resolved by _duty_sources.
+_DUTY_SOURCES: Mapping[str, str] = MappingProxyType(
+    {
+        **dict.fromkeys(
+            ("spec", "commitments", "criteria", "decision_log", "limitations"), "spec"
+        ),
+        **dict.fromkeys(
+            (
+                "plan",
+                "plan_header",
+                "plan_sections",
+                "milestone_section",
+                "architecture",
+            ),
+            "plan",
+        ),
+        **dict.fromkeys(
+            (
+                "state",
+                "command_facts",
+                "decisions",
+                "ownership",
+                "implementation",
+                "dependencies",
+                "integration_boundaries",
+            ),
+            "state",
+        ),
+        **dict.fromkeys(("milestone_diff", *_AUXILIARY_LISTS), "diff"),
+        "tests": "tests",
+        "relevant_tests": "relevant_tests",
+        "grants": "grants",
+        "verification": "verification",
+        "reports": "reports",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _PrivatePlan:
+    """The private delivery of one prepared variant, planned once.
+
+    ``movable`` classifies each nonempty auxiliary list and ``paged`` names
+    those that move. ``files`` holds each private file's name, bytes, kind
+    and frozen label in delivery order, ``index`` the root page or None when
+    nothing is private, and ``identity`` the digest of the logical private
+    items. Every file of an earlier report is labelled with its original run
+    ID, and every other file with its collection or the root index.
+    """
+
+    movable: Mapping[str, bool]
+    paged: tuple[str, ...]
+    index: str | None
+    files: tuple[tuple[str, bytes, str, str], ...]
+    identity: str | None
+
+
+def _private_plan(
+    context: GateContext, captured: _CapturedReviewInputs, ledger: RerunLedger
+) -> _PrivatePlan:
+    """Page each movable auxiliary list and the eligible report index.
+
+    Report bodies travel as pieces behind their locators. The identity binds
+    each logical item's name, kind, order and content, never a file name.
+    """
+    lists = {
+        "changed_files": captured.diff.changed_files,
+        "untracked_files": captured.diff.untracked_files,
+        "overlap": captured.overlap.files,
+    }
+    movable = _movable_lists(context, captured, lists)
+    collections: list[tuple[str, tuple[Any, ...]]] = [
+        (name, lists[name]) for name, moves in movable.items() if moves
+    ]
+    paged = tuple(name for name, _ in collections)
+    items = [
+        (name, name, json.dumps(values).encode("ascii")) for name, values in collections
+    ]
+    reports = context.prior_review_artifacts if ledger.entries else ()
+    if reports:
+        collections.append(("reports", ledger.entries))
+        items.append(("reports", "index", json.dumps(ledger.entries).encode("ascii")))
+        items.extend(
+            (report.path, "reports", report.content.encode()) for report in reports
+        )
+    files = (
+        *private_input_pages(collections),
+        *(
+            (name, data, kind, report.run_id)
+            for number, report in enumerate(reports, start=1)
+            for name, data, kind in private_report_files(
+                number, report.content.encode()
+            )
+        ),
+    )
+    return _PrivatePlan(
+        movable=MappingProxyType(movable),
+        paged=paged,
+        index=PRIVATE_INDEX if collections else None,
+        files=files,
+        identity=private_input_digest(items) if items else None,
+    )
+
+
+def _review_inputs(
+    captured: _CapturedReviewInputs,
+    transport: PromptTransport,
+    private: _PrivatePlan,
+    duties: tuple[ReviewDuty, ...],
+    *,
+    fixed: int,
+    required: int,
+) -> ReviewInputs:
+    """Describe one prepared variant's launch and private inputs.
+
+    The assembled categories partition the launch text. ``optional`` counts
+    the private list and report data once and ``index`` every page, locator
+    and report metadata piece.
+    """
+    core = len(captured.prompt.transport.stdin.encode())
+    index = sum(len(data) for _, data, kind, _ in private.files if kind == INDEX_KIND)
+    sizes = {
+        "core": core,
+        "fixed": fixed,
+        "navigation": len(transport.stdin.encode()) - core - fixed - required,
+        "required_inline": required,
+        "required_files": 0,
+        "system": len((transport.system or "").encode()),
+        "optional": sum(len(data) for _, data, _, _ in private.files) - index,
+        "index": index,
+    }
+    return ReviewInputs(
+        sizes=MappingProxyType(sizes),
+        duties=duties,
+        index=private.index,
+        files=MappingProxyType({name: data for name, data, _, _ in private.files}),
+        identity=private.identity,
+        kinds=MappingProxyType({name: kind for name, _, kind, _ in private.files}),
+        labels=MappingProxyType({name: label for name, _, _, label in private.files}),
+    )
+
+
+def _movable_lists(
+    context: GateContext,
+    captured: _CapturedReviewInputs,
+    lists: Mapping[str, tuple[str, ...]],
+) -> dict[str, bool]:
+    """Whether each nonempty auxiliary list can move to a private page.
+
+    A list moves only where material that stays inline keeps every duty the
+    list carries (the spec's What moves first), and an overlap only as exactly
+    what that material and the inline ownership reproduce, in order. Every
+    other list, including a list with a name whose scope is uncertain and each
+    list of a role without a rule, stays required on its existing route.
+    """
+    builders = dict(
+        zip(captured.contract.context_builders, captured.projections, strict=True)
+    )
+    movable = dict.fromkeys(lists, False)
+    owned = context.owned_paths
+    if "test-scaffolding" in builders and captured.tests_root is not None:
+        # RELEVANT TEST FILES must carry each test a list names on a line of
+        # its own. A quoted Git name may be a test, so it never moves.
+        root = _normalize_path(captured.tests_root)
+        subject = captured.relevant_tests
+        preserved = {path for path in subject if _one_line(path)}
+        for name in ("changed_files", "untracked_files"):
+            movable[name] = all(
+                path in preserved
+                for path in lists[name]
+                if path.startswith((f"{root}/", '"'))
+            )
+        movable["changed_files"] = movable["changed_files"] and _default_headers(
+            captured.diff_text
+        )
+        movable["overlap"] = (
+            len(preserved) == len(subject)
+            and compute_overlap(subject, owned).files == lists["overlap"]
+        )
+    elif "milestone" in builders:
+        if builders["milestone"].rendered.text:
+            # The embedded authoritative diff must account for every path.
+            headers = diff_paths(captured.diff_text)
+            untracked = lists["untracked_files"]
+            movable["changed_files"] = set(lists["changed_files"]) <= set(
+                headers
+            ) and _default_headers(captured.diff_text)
+            movable["untracked_files"] = not any(
+                path.startswith('"') for path in untracked
+            ) and set(compute_overlap(untracked, owned).files) <= set(headers)
+            movable["overlap"] = (
+                compute_overlap(headers, owned).files == lists["overlap"]
+            )
+        else:
+            # Changed paths stay inline beside ownership.
+            movable["overlap"] = (
+                compute_overlap(lists["changed_files"], owned).files == lists["overlap"]
+            )
+    return {name: movable[name] for name, paths in lists.items() if paths}
+
+
+def _one_line(path: str) -> bool:
+    """Whether a name reads back as exactly one line of a delivered list."""
+    return path.splitlines() == [path]
+
+
+def _default_headers(diff_text: str) -> bool:
+    """Whether every Git header that yields a changed name affirmatively shows
+    one path, unrenamed, under Git's default ``a/`` and ``b/`` prefixes.
+
+    The changed-name parser keeps a header's first whitespace-separated name
+    without its ``a/``. Only ``diff --git a/<path> b/<path>`` with no other
+    token makes that the path. Under a mnemonic, custom or absent prefix, in a
+    quoted header, or for a rename, a copy or a name holding whitespace, the
+    kept name can alias another path, so its list keeps its existing route. A
+    line that yields no name, such as a supplied list's generated text, has no
+    representation to contradict.
+    """
+    for line in diff_text.splitlines():
+        if line.startswith(("rename from ", "copy from ")):
+            return False
+        if line.startswith("diff --git ") and len(parts := line.split()) >= 4:
+            source = parts[2]
+            if (
+                len(parts) != 4
+                or not source.startswith("a/")
+                or parts[3] != "b/" + source[2:]
+            ):
+                return False
+    return True
+
+
+def _review_duties(
+    context: GateContext,
+    captured: _CapturedReviewInputs,
+    gate_type: GateType,
+    ledger: RerunLedger,
+    carried: Sequence[str],
+    movable: Mapping[str, bool],
+) -> tuple[tuple[ReviewDuty, ...], frozenset[int]]:
+    """Name every obligation of this role, round and lane with its source.
+
+    Required duties are those whose material this launch actually carries,
+    the inline ownership and each list that cannot move. Also return the
+    positions of the rows that are not optional and whose source the captured
+    material enumerates: the grant row, whose source lists each linked local
+    file, and one row per flat review event. They grow with that material, so
+    they count as required inline.
+    """
+    required = list(carried)
+    if gate_type.requires_milestone and context.owned_paths:
+        required.append("ownership")
+    required.extend(name for name, moves in movable.items() if not moves)
+    optional = [name for name, moves in movable.items() if moves]
+    if ledger.entries:
+        optional.append("reports")
+    groups: tuple[
+        tuple[Literal["workspace", "required", "optional"], Sequence[str]], ...
+    ] = (
+        ("workspace", _WORKSPACE_DUTIES.get(gate_type.name, ())),
+        ("required", tuple(dict.fromkeys(required))),
+        ("optional", optional),
+    )
+    sources, itemized = _duty_sources(context, captured, gate_type)
+    rows = [
+        (ReviewDuty(name, source, kind), _DUTY_SOURCES[name] in itemized)
+        for kind, names in groups
+        for name in names
+        for source in sources[_DUTY_SOURCES[name]]
+    ]
+    return tuple(duty for duty, _ in rows), frozenset(
+        index
+        for index, (duty, enumerated) in enumerate(rows)
+        if enumerated and duty.kind != "optional"
+    )
+
+
+def _duty_sources(
+    context: GateContext, captured: _CapturedReviewInputs, gate_type: GateType
+) -> tuple[dict[str, tuple[str, ...]], frozenset[str]]:
+    """Checkout-relative authoritative sources. An absent source names none.
+
+    Also return the source keys that enumerate captured items rather than
+    naming only fixed documents.
+    """
+    plan = _stable_document_path(context, context.plan_path)
+    state = (
+        _stable_document_path(context, context.workspace_dir / "state.yaml")
+        if context.workspace_dir is not None
+        else ""
+    )
+    labels = {
+        "spec": _stable_document_path(context, context.spec_path),
+        "plan": plan,
+        "state": state,
+        # The diff is named as the runtime manifest names it.
+        "diff": _checkout_label(context, captured.diff.source_detail)
+        or captured.diff.source,
+        "tests": f"{captured.tests_root}/" if captured.tests_root is not None else "",
+        "relevant_tests": RELEVANT_TEST_FILES,
+    }
+    sources: dict[str, tuple[str, ...]] = {
+        key: (label,) if label else () for key, label in labels.items()
+    }
+    itemized = {"grants"}
+    if context.review_assignment is not None:
+        sources["verification"] = sources["reports"] = (context.review_assignment.id,)
+    elif state:
+        # Without a native assignment, state records the reviewed runs and
+        # their dispositions.
+        sources["verification"] = sources["reports"] = (state,)
+    else:
+        # A flat capture names the review events it carries, as its rerun
+        # ledger labels them.
+        sources["reports"] = tuple(
+            dict.fromkeys(
+                f"review-event/{artifact.run_id}"
+                for artifact in context.prior_review_artifacts
+            )
+        )
+        sources["verification"] = tuple(
+            dict.fromkeys(
+                f"review-event/{run_id}"
+                for run_id, _ in context.required_prior_references or ()
+            )
+        )
+        itemized |= {"reports", "verification"}
+    sources["grants"] = (
+        _proposal_grants(context.plan_content, plan, state)
+        if "grants" in _WORKSPACE_DUTIES.get(gate_type.name, ())
+        else ()
+    )
+    return sources, frozenset(itemized)
+
+
+# The proposal ends at the next authored heading of its level or higher, as
+# the plan's section extraction reads it.
+_PROPOSAL_END = re.compile(r"#{1,3} ")
+_RESEARCH = re.compile(r"\bresearch\b", re.IGNORECASE)
+
+
+def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...]:
+    """The one grant source of the plan's Integrated Witness Proposal.
+
+    The proposal and the decisions the workspace state records are the grant
+    authority, named whole whatever the proposal's prose says. An absent plan
+    or state label names no part of it. The local files the proposal links
+    follow in document order, each once: a link labelled as research, or any
+    link into the workspace brief, names the file it resolves to from the
+    plan's directory. The whole captured plan is parsed as CommonMark, so a
+    reference resolves through any of its link definitions. Code, HTML and
+    comments, external URLs and paths escaping the checkout name nothing. No
+    other file is read, and a citation confers no access.
+    """
+    lines = markdown_lines(plan_content, whole_document=True)
+    start = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if not line.verbatim and line.text == WITNESS_PROPOSAL
+        ),
+        None,
+    )
+    if start is None:
+        return ()
+    end = next(
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if not lines[index].verbatim
+            and lines[index].text != WITNESS_PROPOSAL
+            and _PROPOSAL_END.match(lines[index].text)
+        ),
+        len(lines),
+    )
+    # Frontmatter, fenced code and HTML blocks hold no link. Blank lines
+    # replace them, so every line keeps its number.
+    source = "".join("\n" if line.verbatim else line.raw for line in lines)
+    brief = posixpath.join(posixpath.dirname(state), WORKSPACE_BRIEF) if state else ""
+    parts = [
+        f"{plan}#integrated-witness-proposal" if plan else "",
+        f"{state}#decisions" if state else "",
+    ]
+    for token in _commonmark().parse(source):
+        if token.type == "inline" and token.map and start < token.map[0] < end:
+            parts.extend(_research_links(token.children or (), plan, brief))
+    grants = " | ".join(dict.fromkeys(part for part in parts if part))
+    return (grants,) if grants else ()
+
+
+def _research_links(children: Sequence[Token], plan: str, brief: str) -> Iterator[str]:
+    """The local research and brief files one inline run of the proposal
+    links, named as each link closes. A link's label is its own text and
+    code spans."""
+    href = ""
+    label: list[str] = []
+    for child in children:
+        if child.type == "link_open":
+            href, label = str(child.attrGet("href") or ""), []
+        elif child.type in ("text", "code_inline"):
+            label.append(child.content)
+        elif child.type == "link_close":
+            local = _local_reference(href, plan)
+            if local is not None and (
+                _RESEARCH.search(" ".join(label)) or local[0] == brief
+            ):
+                yield f"{local[0]}#{local[1]}" if local[1] else local[0]
+
+
+def _local_reference(href: str, plan: str) -> tuple[str, str] | None:
+    """The checkout-relative path and fragment a local link names, or None.
+
+    The parser percent-encodes a destination, so it is split first, decoded
+    strictly as UTF-8, resolved from the plan's directory and then held to the
+    native repository path contract, which keeps it inside the checkout.
+    """
+    try:
+        parts = urlsplit(href)
+        path = unquote(parts.path, errors="strict")
+        fragment = unquote(parts.fragment, errors="strict")
+    except ValueError:
+        return None
+    if (
+        not plan
+        or parts.scheme
+        or parts.netloc
+        or parts.query
+        or not path
+        or path.startswith("/")
+        or (fragment and not _one_line(fragment))
+    ):
+        return None
+    try:
+        (local,) = normalize_paths(
+            (posixpath.normpath(posixpath.join(posixpath.dirname(plan), path)),)
+        )
+    except KernelError:
+        return None
+    return local, fragment
+
+
+@cache
+def _commonmark() -> MarkdownIt:
+    """The citation parser, loaded only when a proposal is read: CommonMark
+    with its built-in table rule, so each actual cell is its own inline run
+    and an escaped pipe stays literal text within its cell."""
+    from markdown_it import MarkdownIt
+
+    return MarkdownIt("commonmark").enable("table")
 
 
 def _review_basis_records(
@@ -834,13 +1472,35 @@ def _reviewer_basis_manifest(
     return replace(evidence, components=tuple(components))
 
 
+def legacy_input_hash(
+    context: GateContext, prepared: PreparedGateRun, effective_prompt_sha256: str
+) -> str:
+    """The v4 exact call identity of this launch before private delivery.
+
+    Rebuilt from today's source facts with a recorded launch's own rendering
+    digest. No private input takes part, and no current identity can equal it.
+    """
+    records = _input_records(
+        context,
+        prepared.review_basis_hash,
+        effective_prompt_sha256,
+        domain=_LEGACY_INPUT_DOMAIN,
+    )
+    return hashlib.sha256(encode_gate_manifest(tuple(records))).hexdigest()
+
+
 def _input_records(
     context: GateContext,
     review_basis_hash: str,
     effective_prompt_sha256: str,
+    private_inputs: str | None = None,
+    *,
+    domain: bytes = _INPUT_DOMAIN,
 ) -> list[tuple[str, bytes]]:
+    """The exact call identity's records. ``private_inputs`` digests the
+    logical private items and is recorded only when there are any."""
     records: list[tuple[str, bytes]] = [
-        ("domain", _INPUT_DOMAIN),
+        ("domain", domain),
         ("review_basis_hash", review_basis_hash.encode("ascii")),
         ("effective_prompt_sha256", effective_prompt_sha256.encode("ascii")),
         ("prior_completed_runs", str(context.prior_completed_runs).encode("ascii")),
@@ -865,6 +1525,8 @@ def _input_records(
                 ),
             )
         )
+    if private_inputs is not None:
+        records.append(("private_inputs", private_inputs.encode("ascii")))
     return records
 
 
@@ -939,6 +1601,7 @@ def _context_projections(
     lane: _LaneCapabilities,
     *,
     diff_text: str,
+    tests_root: str | None = None,
 ) -> tuple[
     tuple[ContextProjection, ...], tuple[str, ...], tuple[TestBindingIssue, ...]
 ]:
@@ -948,7 +1611,9 @@ def _context_projections(
     bindings: tuple[PrimaryTestBinding, ...] = ()
     for builder in contract.context_builders:
         if builder == "test-scaffolding":
-            subject = reviewed_test_subject(context, prepared_diff, reviewer=True)
+            subject = reviewed_test_subject(
+                context, prepared_diff, reviewer=True, tests_root=tests_root
+            )
             mandatory_paths = subject.mandatory
             bindings = subject.bindings
             binding_issues.extend(subject.binding_issues)
@@ -956,8 +1621,8 @@ def _context_projections(
             binding_paths = {binding.path for binding in valid_bindings}
             selected = subject.paths
             selected_paths.update(selected)
-            text = build_test_scaffolding_context(
-                context, prepared_diff, relevant_paths=selected
+            rendered = build_test_scaffolding_context(
+                context, prepared_diff, relevant_paths=selected, tests_root=tests_root
             )
             reviewed_inputs = []
             captures: dict[str, ObservedPath] = {}
@@ -1011,7 +1676,7 @@ def _context_projections(
                 if resolution.issue is not None:
                     binding_issues.append(resolution.issue)
         elif builder == "milestone":
-            text = (
+            rendered = (
                 lane.milestone_context(
                     context,
                     prepared_diff,
@@ -1019,7 +1684,7 @@ def _context_projections(
                     diff_text=diff_text,
                 )
                 if lane.milestone_context is not None
-                else ""
+                else RenderedText("")
             )
             reviewed_inputs = []
         else:
@@ -1028,7 +1693,7 @@ def _context_projections(
                 "register a typed context projection before using this builder",
             )
         projections.append(
-            ContextProjection(text=text, reviewed_inputs=tuple(reviewed_inputs))
+            ContextProjection(rendered=rendered, reviewed_inputs=tuple(reviewed_inputs))
         )
     return (
         tuple(projections),
@@ -1240,6 +1905,7 @@ def reviewed_test_subject(
     cascade: DiffResult | None = None,
     *,
     reviewer: bool,
+    tests_root: str | None = None,
 ) -> ReviewedTestSubject:
     """Select the reviewed-test subject for the reviewer and assignment bases.
 
@@ -1248,8 +1914,11 @@ def reviewed_test_subject(
     root whose content differs from the baseline under review equivalence, so
     history alone never changes it. Without a baseline each surface keeps its
     earlier selection: the reviewer adds the HEAD ``cascade`` and the bindings,
-    the assignment only the declarations.
+    the assignment only the declarations. ``tests_root`` is a root already
+    resolved for this capture; otherwise it is resolved here.
     """
+    if tests_root is None:
+        tests_root = resolve_tests_root(context.repo_root)
     bindings, parse_issues = _required_scaffold_bindings(context)
     issues = list(parse_issues)
     valid_bindings: list[PrimaryTestBinding] = []
@@ -1266,10 +1935,12 @@ def reviewed_test_subject(
     baseline = context.source_baseline
     if baseline is None:
         if reviewer:
-            declared = declared_scaffold_paths(context, cascade)
+            declared = declared_scaffold_paths(context, cascade, tests_root=tests_root)
             selected = set(declared) | binding_paths
         else:
-            declared = declared_scaffold_paths(context, require_existing=False)
+            declared = declared_scaffold_paths(
+                context, require_existing=False, tests_root=tests_root
+            )
             selected = set(declared)
         return ReviewedTestSubject(
             paths=tuple(sorted(selected, key=lambda value: value.encode("utf-8"))),
@@ -1279,7 +1950,7 @@ def reviewed_test_subject(
             binding_issues=tuple(issues),
             baseline_relative=False,
         )
-    tests_root = _normalize_path(resolve_tests_root(context.repo_root))
+    tests_root = _normalize_path(tests_root)
     explicit = set(
         _explicit_scaffold_paths(context, tests_root, require_existing=reviewer)
     )
@@ -1341,9 +2012,12 @@ def declared_scaffold_paths(
     diff: DiffResult | None = None,
     *,
     require_existing: bool = True,
+    tests_root: str | None = None,
 ) -> tuple[str, ...]:
     """Resolve explicit plan declarations and current changed test files once."""
-    tests_root = _normalize_path(resolve_tests_root(context.repo_root))
+    tests_root = _normalize_path(
+        resolve_tests_root(context.repo_root) if tests_root is None else tests_root
+    )
     declared = set(
         _explicit_scaffold_paths(context, tests_root, require_existing=require_existing)
     )

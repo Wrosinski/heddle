@@ -124,14 +124,27 @@ def delivered_targets(text):
     """The verification targets a reviewer invocation was told to account for."""
     import json
 
-    _, marker, history = text.partition("===== BEGIN COMPACT REVIEW HISTORY =====\n")
-    if marker:
-        ledger, _ = json.JSONDecoder().raw_decode(history)
+    from tests.review_session_input_helpers import compact_history, history_marker
+
+    if history_marker(text):
+        ledger = compact_history(text)
+        assert "required_prior_references" in ledger, "FAIL missing prior targets"
         targets = ledger["required_prior_references"]
+        if targets is None and ledger.get("purpose") in {
+            "discovery",
+            "independent-pass",
+        }:
+            return []
     else:
         _, marker, legacy = text.partition(TARGET_MARKER)
         assert marker, "FAIL AC-4: the invocation carries no verification targets"
         targets, _ = json.JSONDecoder().raw_decode(legacy)
+    assert isinstance(targets, list) and all(
+        isinstance(pair, list)
+        and len(pair) == 2
+        and all(isinstance(value, str) and value for value in pair)
+        for pair in targets
+    ), "FAIL malformed prior targets"
     return [tuple(target) for target in targets]
 
 

@@ -375,6 +375,33 @@ def read_bounded(path: Path, maximum: int = MAX_REVIEW_BYTES) -> bytes:
     return raw
 
 
+def complete_events(raw: bytes) -> list[dict[str, Any]]:
+    """Every complete provider event line in ``raw``, skipping lines that do
+    not parse.
+
+    A stream cut inside an event, or merging a partial line before a later
+    complete one, still shows what its complete events did, so access is
+    checked before any retry of its truncated output. Lines end where the
+    strict read ends them, at LF, CR or CRLF. Past the stream limit only the
+    lines ended before it are read, so a record the limit cuts is never
+    parsed.
+    """
+    oversize = len(raw) > MAX_STREAM_BYTES
+    lines = (raw[:MAX_STREAM_BYTES] if oversize else raw).splitlines(keepends=True)
+    if oversize and lines and not lines[-1].endswith((b"\n", b"\r")):
+        lines.pop()
+    events = []
+    for line in lines:
+        line = line.rstrip(b"\r\n")
+        if not line.strip().startswith(b"{"):
+            continue
+        try:
+            events.append(strict_json(line, maximum=MAX_EVENT_BYTES))
+        except ValueError:
+            continue
+    return events
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:

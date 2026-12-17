@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -65,6 +67,20 @@ class FailureReason(StrEnum):
     ANTIGRAVITY_UNAPPROVED_TOOL = "antigravity-unapproved-tool"
     ANTIGRAVITY_INCOMPLETE_COVERAGE = "antigravity-incomplete-coverage"
     OUT_OF_SCOPE_ACCESS = "out-of-scope-access"
+
+
+# The label of a private input cleanup failure, in the gate log or, when the
+# log could not take it, in a successful outcome's warnings.
+CLEANUP_WARNING = "CleanupWarning"
+
+
+def failure_category(reason: str) -> tuple[str, bool]:
+    """A reason's classified primary category, the text before its first
+    colon, and whether other faults accompany it after that colon. Only a
+    lone category permits a retry, releases its pending marker or reaches an
+    exact consumer such as the round's quota fallback."""
+    category, accompanied, _ = reason.partition(":")
+    return category, bool(accompanied)
 
 
 @dataclass(frozen=True)
@@ -146,6 +162,9 @@ class GateEngineFailure:
     interrupted_invocation: ReviewInvocation | None = None
     interrupted_basis_manifest: SourceEvidence | None = None
     interrupted_explicit_axes: frozenset[str] = frozenset()
+    # True only when this run is known to have started no provider. Never
+    # recorded: a recovered or unconfirmed launch keeps the default.
+    undispatched: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.gate_exit == 0:
@@ -205,6 +224,8 @@ class GateUsableReviewCapture:
     artifact: ArtifactRef
     structure_warnings: tuple[str, ...]
     artifacts: tuple[ArtifactRef, ...] = ()
+    # The dispatched launch's physical byte counts; None when not dispatched.
+    physical_delivery: Mapping[str, int] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.artifact.role != "capture":
@@ -247,6 +268,8 @@ class GateCanonicalReview:
     artifact: ArtifactRef
     structure_warnings: tuple[str, ...] = ()
     artifacts: tuple[ArtifactRef, ...] = ()
+    # The dispatched launch's physical byte counts; None when not dispatched.
+    physical_delivery: Mapping[str, int] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.artifact.role != "canonical":
@@ -373,9 +396,64 @@ class PreparedDiff:
 
 
 @dataclass(frozen=True)
-class ContextProjection:
+class RenderedText:
+    """Runtime text with the UTF-8 bytes it spends on fixed protocol rules and on
+    required captured material. Every other byte is assignment and navigation:
+    headings, block markers, labels, pointers and separators. ``duties`` names,
+    in order, each required duty whose material the text actually carries."""
+
     text: str
+    fixed: int = 0
+    required: int = 0
+    duties: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ContextProjection:
+    rendered: RenderedText
     reviewed_inputs: tuple[ReviewedInput, ...]
+
+
+@dataclass(frozen=True)
+class ReviewDuty:
+    """One obligation a reviewer has, with its authoritative source.
+
+    ``required`` material arrives on its existing route, ``workspace`` names a
+    read in the checkout and ``optional`` evidence earns no credit when opened.
+    """
+
+    name: str
+    source: str
+    kind: Literal["required", "workspace", "optional"]
+
+
+@dataclass(frozen=True)
+class ReviewInputs:
+    """Read-only description of one prepared launch's inputs.
+
+    ``sizes`` counts UTF-8 bytes of the current launch. ``core``, ``fixed``,
+    ``navigation`` and ``required_inline`` partition the assembled text;
+    ``required_files`` counts mandatory evidence files, ``system`` the separate
+    system text, ``optional`` the private report bodies and ``index`` their
+    private pages, locators and report metadata. ``duties`` names every
+    obligation in order. ``index`` and ``files`` describe the private pages
+    delivered for the paged auxiliary lists and eligible reports, in delivery
+    order, with ``index`` naming the root page or None when nothing is
+    private. ``kinds`` gives each file's kind: ``index`` for pages, locators
+    and report metadata, otherwise its collection. ``labels`` names what each
+    file serves, frozen at planning for diagnostics: the original run ID for
+    an earlier report's locator, pieces and locator pages, otherwise the
+    collection or, for the root page, ``index``. ``identity`` digests the
+    logical private inputs, or is None.
+    """
+
+    sizes: Mapping[str, int]
+    duties: tuple[ReviewDuty, ...]
+    index: str | None
+    files: Mapping[str, bytes]
+    identity: str | None
+    kinds: Mapping[str, str]
+    labels: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -428,6 +506,8 @@ class PreparedGateRun:
     # Character offset of the opening JSON quote reserved for the private
     # report root. Only this span of the logical stdin is bound at launch.
     optional_root_offset: int | None = None
+    # The classified inputs and byte accounts of this exact prepared variant.
+    review_inputs: ReviewInputs | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "runtime_sections", tuple(self.runtime_sections))
@@ -436,8 +516,23 @@ class PreparedGateRun:
 
 
 @dataclass(frozen=True)
+class PrivateInputRecord:
+    """One private file a launch delivered: its generated name, its kind
+    (``index`` or a collection) and its UTF-8 size and digest."""
+
+    name: str
+    kind: str
+    bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class ReviewValidationInputs:
-    """Only the frozen operands used to validate an interpreted current review."""
+    """Only the frozen operands used to validate an interpreted current review.
+
+    ``private_inputs`` lists the launch's private files in delivery order, or
+    is None for a launch, or an older capture, without any.
+    """
 
     gate: str
     ac_ids: tuple[str, ...]
@@ -447,6 +542,7 @@ class ReviewValidationInputs:
     prior_reviews: tuple[PriorReviewArtifact, ...]
     review_decisions: tuple[ReviewDecision, ...]
     required_prior_references: tuple[tuple[str, str], ...] | None = None
+    private_inputs: tuple[PrivateInputRecord, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -656,6 +752,59 @@ class ExecutionResult:
     audit: dict[str, Any] | None = None
     # The launch's context-window facts; None where no reviewer ran.
     context: ContextInfo | None = None
+    # Other failures detected for the same launch, kept after failure_reason
+    # when an out-of-scope access outranks them.
+    other_failures: tuple[FailureReason, ...] = ()
+
+
+@dataclass
+class LaunchProgress:
+    """How far one provider launch got, as its adapter reports it.
+
+    ``spawning`` is set once the pre-spawn checks pass, immediately before the
+    spawn, and ``monitor`` once the provider monitor returns, before any output
+    is read. A launch that never set ``spawning`` started no provider.
+    ``staged`` lists each launch file the adapter wrote beyond the prompt,
+    with its planned bytes and label, as soon as it exists. Only these are
+    checked after the launch, so a file never staged is never called missing.
+    """
+
+    spawning: bool = False
+    monitor: MonitorResult | None = None
+    staged: list[tuple[Path, bytes, str]] = field(default_factory=list)
+
+
+# The running gate's launch, kept apart from any other gate's.
+_LAUNCH: ContextVar[LaunchProgress | None] = ContextVar("gate_launch", default=None)
+
+
+@contextmanager
+def tracking_launch(progress: LaunchProgress) -> Iterator[LaunchProgress]:
+    """Let the adapters of the launch run inside report to ``progress``."""
+    token = _LAUNCH.set(progress)
+    try:
+        yield progress
+    finally:
+        _LAUNCH.reset(token)
+
+
+def note_spawn() -> None:
+    """Report that the pre-spawn checks passed, immediately before the spawn."""
+    if (progress := _LAUNCH.get()) is not None:
+        progress.spawning = True
+
+
+def note_monitor(monitor: MonitorResult) -> MonitorResult:
+    """Report the returned provider monitor before its output is read."""
+    if (progress := _LAUNCH.get()) is not None:
+        progress.monitor = monitor
+    return monitor
+
+
+def note_staged(staged: tuple[Path, bytes, str]) -> None:
+    """Report a launch file the adapter just wrote, with its planned bytes."""
+    if (progress := _LAUNCH.get()) is not None:
+        progress.staged.append(staged)
 
 
 @dataclass(frozen=True)

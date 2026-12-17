@@ -42,6 +42,7 @@ from tests.gate.test_review_report_references import (
     answer,
     index,
     providers,
+    report_entries,
     run,
 )
 from tests.runtime.test_review_retention import interpretation
@@ -138,6 +139,16 @@ def preview():
     return obj.data
 
 
+def observe_entries(observed, response):
+    """The monitor remembers the delivery without asking the model to read it."""
+
+    def capture(cli, text):
+        observed.append(report_entries(index(text)))
+        return response
+
+    return capture
+
+
 def test_ac1_ac3_ac8_public_preview_replay_and_zero_read_closure(tmp_path, monkeypatch):
     host, state, rows, body = rerun(tmp_path, monkeypatch)
     shown = preview()
@@ -149,7 +160,11 @@ def test_ac1_ac3_ac8_public_preview_replay_and_zero_read_closure(tmp_path, monke
     )
     assert "The implementation is one constant." not in json.dumps(shown)
     assert str(state.parent / "reviews") not in json.dumps(shown)
-    calls = provider_transport(monkeypatch, dict(body, extra_note="Keep this response"))
+    observed = []
+    calls = provider_transport(
+        monkeypatch,
+        observe_entries(observed, dict(body, extra_note="Keep this response")),
+    )
     first = run_slot(ROLE, PRIMARY)
     assert first.ok and not first.data["accepted"], first.to_envelope()
     assert len(calls) == 1
@@ -157,7 +172,7 @@ def test_ac1_ac3_ac8_public_preview_replay_and_zero_read_closure(tmp_path, monke
     assert sizes["required_bytes"] == len(text.encode())
     refs = index(text)
     assert refs["root"] not in json.dumps(shown)
-    assert [r["run_id"] for r in refs["entries"]] == [r["run_id"] for r in rows]
+    assert [r["run_id"] for r in observed[0]] == [r["run_id"] for r in rows]
     frozen = decode_capture((host / first.data["artifact"]).read_bytes())
     assert shown["run_identity"] == frozen.invocation.input_hash
     directory = host / refs["root"]
@@ -174,12 +189,12 @@ def test_ac1_ac3_ac8_public_preview_replay_and_zero_read_closure(tmp_path, monke
     accepted = execute(ops.InterpretReview(payload=interpretation(first.data, body)))
     assert accepted.ok, accepted.to_envelope()
     assert len(calls) == 1
-    secondary = provider_transport(monkeypatch, body)
+    secondary = provider_transport(monkeypatch, observe_entries(observed, body))
     other = run_slot(ROLE, SECONDARY)
     assert other.ok and other.data["accepted"], other.to_envelope()
     peer = index(secondary[0][1])
     assert peer["root"] != refs["root"]
-    assert peer["entries"] == refs["entries"]
+    assert observed[1] == observed[0]
     assert first.data["run_id"] not in secondary[0][1]
     duties = [disposition(r["run_id"], "@coverage") for r in gate_runs(state)[2:]]
     assert len(duties) == 2
@@ -262,14 +277,14 @@ def test_ac7_peer_record_survives_private_publication_failure(
     def respond(cli, text):
         if cli == "codex":
             refs = index(text)
-            for entry, row in zip(refs["entries"], rows, strict=True):
+            for entry, row in zip(report_entries(refs), rows, strict=True):
                 files = report_paths(host / refs["root"], entry)
                 assert (
                     b"".join(p.read_bytes() for p in files)
                     == (state.parent / row["artifact"]).read_bytes()
                 )
         with marker.open("a") as out:
-            out.write(json.dumps([cli, text]) + "\n")
+            out.write(json.dumps([cli, text, report_entries(index(text))]) + "\n")
         return body
 
     provider_transport(monkeypatch, respond)
@@ -301,7 +316,9 @@ def test_ac7_peer_record_survives_private_publication_failure(
             raise OSError("private file creation failed")
         result = publish(paths, prepared)
         if primary:
-            entry = index(prepared.transport.stdin)["entries"][0]
+            entry = report_entries(
+                index(prepared.transport.stdin), prepared.review_inputs.files
+            )[0]
             (pointer,) = paths.temp_dir.rglob(entry["locator"])
             if fault == "inaccessible":
                 deny_private_access(faults, pointer.parent)
@@ -333,10 +350,10 @@ def test_ac7_peer_record_survives_private_publication_failure(
     assert gate_runs(state)[-2] == peer
     assert (tmp_path / "spawns").read_text().splitlines() == ["claude", "codex"]
     calls = [json.loads(line) for line in marker.read_text().splitlines()]
-    assert [cli for cli, text in calls] == ["claude", "codex"]
-    refs = [index(text) for cli, text in calls]
+    assert [cli for cli, _, _ in calls] == ["claude", "codex"]
+    refs = [index(text) for _, text, _ in calls]
     assert refs[0]["root"] != refs[1]["root"]
-    assert [r["run_id"] for r in refs[1]["entries"]] == [r["run_id"] for r in rows]
+    assert [r["run_id"] for r in calls[1][2]] == [r["run_id"] for r in rows]
 
 
 @pytest.mark.parametrize("number", [4, 5])
@@ -394,8 +411,8 @@ def test_ac4_ac5_later_histories_are_measured_independently(
             len(r.content.encode()) for r in reports
         ]
         raw = base.transport.stdin.encode()
-        begin = raw.index(b"===== BEGIN COMPACT REVIEW HISTORY =====")
-        end = b"===== END COMPACT REVIEW HISTORY ====="
+        begin = raw.index(b"===== BEGIN DISPOSITION RERUN LEDGER =====")
+        end = b"===== END DISPOSITION RERUN LEDGER ====="
         ledger = raw.index(end, begin) + len(end) - begin + added
         total = len(raw) + added
 
@@ -469,14 +486,13 @@ def test_ac8_lost_copies_leave_readable_uncredited_response(tmp_path, monkeypatc
     ]
     original = next(p for p in raw if b"Inspect this original" in p.read_bytes())
     original_bytes = original.read_bytes()
-    retry = provider_transport(monkeypatch, body)
+    observed = []
+    retry = provider_transport(monkeypatch, observe_entries(observed, body))
     accepted = run_slot(ROLE, PRIMARY)
     assert accepted.ok and accepted.data["accepted"] and len(retry) == 1
     assert accepted.data["run_id"] != attempt["attempt_id"]
     retry_text = retry[0][1]
-    assert [r["run_id"] for r in index(retry_text)["entries"]] == [
-        row["run_id"] for row in rows
-    ]
+    assert [r["run_id"] for r in observed[0]] == [row["run_id"] for row in rows]
     assert attempt["attempt_id"] not in retry_text
     assert "Inspect this original" not in retry_text and str(original) not in retry_text
     assert original.read_bytes() == original_bytes
@@ -580,10 +596,27 @@ def test_live_dispatch_guard_uses_only_doubles(tmp_path, monkeypatch, cli):
         bytes=6,
         sha256=hashlib.sha256(b"hidden").hexdigest(),
     )
+    (root / "entries").write_text(json.dumps(row) + "\n")
+    (root / "index").write_text(
+        json.dumps(
+            {
+                "ranges": [
+                    dict(
+                        collection="reports",
+                        first=1,
+                        last=1,
+                        path="entries",
+                        kind="piece",
+                    )
+                ]
+            }
+        )
+    )
     sample = (
         "inline-1\n"
         + MARKER
-        + json.dumps({"optional_reports": {"root": str(root), "entries": [row]}})
+        + json.dumps({"private_inputs": {"root": str(root), "index": "index"}})
+        + "\n===== END GATE RUNTIME MANIFEST ====="
     )
     stdin = tmp_path / "stdin"
     stdin.write_text(
@@ -684,7 +717,7 @@ def test_live_guard_at_real_adapter_fallback(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(live, "destination", lambda _: tmp_path)
     # This first-round assignment has no earlier reports. Isolate that
     # prerequisite while exercising dispatch with the real provider argv.
-    monkeypatch.setattr(live, "index", lambda t: {"entries": []})
+    monkeypatch.setattr(live, "report_entries", lambda _: [])
 
     def files(text):
         (prompt,) = list((path.parent / "reviews").glob("*.tmp.*/prompt.md"))
@@ -748,7 +781,7 @@ def test_ac7_concurrent_copies_stay_independent(tmp_path, monkeypatch):
     def inspect(cli, text):
         refs = index(text)
         root = host / refs["root"]
-        paths = [report_paths(root, entry) for entry in refs["entries"]]
+        paths = [report_paths(root, entry) for entry in report_entries(refs, root)]
 
         def observe():
             assert [b"".join(p.read_bytes() for p in ps) for ps in paths] == originals
@@ -856,8 +889,10 @@ def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
     }
     # There is no capture identity to submit. A distinct retry that
     # completes its verification must expose a real interpretation route.
+    observed = []
     calls = provider_transport(
-        monkeypatch, dict(body, extra_note="New verified attempt")
+        monkeypatch,
+        observe_entries(observed, dict(body, extra_note="New verified attempt")),
     )
 
     retry = run_slot(ROLE, PRIMARY)
@@ -880,9 +915,7 @@ def test_ac8_crash_after_response_cannot_recover_unverified_attempt(
     )
     assert raw.read_bytes() == before
     assert "Unverified receipt" not in calls[0][1]
-    assert [r["run_id"] for r in index(calls[0][1])["entries"]] == [
-        r["run_id"] for r in rows
-    ]
+    assert [r["run_id"] for r in observed[0]] == [r["run_id"] for r in rows]
 
 
 @pytest.mark.parametrize("cli", ["codex", "antigravity", "claude"])
@@ -1142,7 +1175,7 @@ def _synthetic_dispatch(tmp_path, monkeypatch, cli):
     adapter = {"claude": claude, "codex": codex, "antigravity": antigravity}[cli]
     monkeypatch.setattr(process, "run_monitored", adapter.run_monitored)
     monkeypatch.setattr(live, "destination", lambda _: tmp_path)
-    monkeypatch.setattr(live, "index", lambda _: {"entries": []})
+    monkeypatch.setattr(live, "report_entries", lambda _: [])
     record = {}
     live.guard(
         monkeypatch,
@@ -1545,7 +1578,7 @@ def test_ac8_preview_excludes_private_paths_in_accepted_references(
 
     def respond(cli, text):
         refs = index(text)
-        name = str(Path(refs["root"]) / refs["entries"][0]["locator"])
+        name = str(Path(refs["root"]) / report_entries(refs)[0]["locator"])
         response = review_content(
             ROLE, findings=[finding(name, classification="implement")]
         )
@@ -1755,7 +1788,7 @@ def test_ac8_preview_keeps_pending_status_without_echoing_private_input(
 
     def malformed(cli, text):
         refs = index(text)
-        path = str(Path(refs["root"]) / refs["entries"][0]["locator"])
+        path = str(Path(refs["root"]) / report_entries(refs)[0]["locator"])
         if mistake == "source":
             body["prior_dispositions"][0]["source"]["run_id"] = path
         else:
@@ -1968,8 +2001,8 @@ def test_ac7_staged_manifest_must_bind_the_delivered_locator(
             locator = Path(json.loads(raw.splitlines()[1])["input_file"]).name.encode()
             invalid = b"absent.md"
         else:
-            locator = index(raw.decode())["entries"][0]["locator"].encode()
-            invalid = b"report-0.json"
+            locator = index(raw.decode())["index"].encode()
+            invalid = b"X" * len(locator)
         assert (
             raw.count(locator) == 1
             and len(locator) == len(invalid)
@@ -2018,14 +2051,15 @@ def test_ac5_ac6_long_checkout_preserves_delivery_and_retrieval(
 
     def verify(lane, text):
         refs = index(text)
-        assert [e["run_id"] for e in refs["entries"]] == list(expected)
+        entries = report_entries(refs, host / refs["root"])
+        assert [e["run_id"] for e in entries] == list(expected)
         if not Path(refs["root"]).is_absolute():
             assert "checkout" in refs["root_base"]
         root = host / refs["root"]
         assert root.resolve(strict=True).is_relative_to(
             (state.parent / "reviews").resolve()
         )
-        for row, item in zip(rows, refs["entries"], strict=True):
+        for row, item in zip(rows, entries, strict=True):
             raw = b"".join(p.read_bytes() for p in report_paths(root, item))
             assert raw == (state.parent / row["artifact"]).read_bytes()
         return answer([(run, "@coverage") for run in expected])

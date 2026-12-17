@@ -367,6 +367,35 @@ def complete_scripted_prompt(text, prompt):
         sources.append(({"run_id": run_id}, result["content"]))
     if "synthesis" in payload:
         complete_fixture_synthesis(payload, sources)
+    from tests.review_session_input_helpers import history_marker
+    from tests.secondary_rounds_helpers import delivered_targets
+
+    # Native reruns name all required pairs across reports and slots. Reading
+    # only the last inline artifact here would drop earlier and coverage duties.
+    if history_marker(prompt) or "every required_prior_references pair" in prompt:
+        targets = delivered_targets(prompt)
+        outputs = {item["id"] for item in payload["findings"]}
+        retained = set()
+        for run, prior in targets:
+            keep = prior in outputs
+            if keep:
+                retained.add(prior)
+            payload["prior_dispositions"].append(
+                disposition(
+                    finding_ref(run, prior),
+                    action="retained" if keep else "addressed",
+                    target=prior if keep else None,
+                    reason="The scripted reviewer checked this verification target.",
+                )
+            )
+        if targets:
+            payload["regressions"] = [
+                {"finding_id": item["id"], "evidence": evidence()}
+                for item in payload["findings"]
+                if item["id"] not in retained
+            ]
+        complete_fixture_verdict(payload, bool(targets))
+        return json.dumps(payload)
     priors = [
         SimpleNamespace(run_id=run_id, result=decode_review_result(block.encode()))
         for run_id, block in re.findall(

@@ -25,14 +25,13 @@ from heddle.contracts.result import ExitCode, HeddleError, HeddleResult
 from heddle.contracts.review_assignments import AssignmentSource
 from heddle.gate import entry
 from heddle.gate.cli import resolve_gate_execution
-from heddle.gate.preparation import delivery_route, input_contract_for
+from heddle.gate.preparation import input_contract_for
 from heddle.gate.prompt import resolve_gate_prompt
 from heddle.gate.registry import GATES
 from heddle.gate.types import (
     GateContext,
     GateInvocationOverrides,
     GateType,
-    PreparedGateRun,
 )
 from heddle.kernel.model import is_terminal
 from heddle.kernel.project_config import KernelError, load_project_config_from_cwd
@@ -112,20 +111,6 @@ def _parse(rest: list[str]) -> tuple[_Parsed | None, HeddleResult | None]:
         ),
         None,
     )
-
-
-def _delivery_projection(prepared: PreparedGateRun) -> dict[str, str | int]:
-    """Measure the capture before CLI framing and each indexed source once."""
-    transport = prepared.transport
-    optional = (
-        prepared.prior_reviews if prepared.optional_root_offset is not None else ()
-    )
-    return {
-        "route": delivery_route(prepared),
-        "required_bytes": len(transport.stdin.encode()),
-        "system_bytes": len((transport.system or "").encode()),
-        "optional_bytes": sum(len(report.content.encode()) for report in optional),
-    }
 
 
 # Canonical finding IDs are free text. Display only the gate IDs documented in
@@ -341,7 +326,7 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                         snapshot.state.review_assignments.sources,
                     )
             prepared_data = {
-                "delivery": _delivery_projection(prepared),
+                "delivery": entry.preview_delivery(context, prepared),
                 "preflight": {
                     "status": prepared.preflight.status,
                     "fatal_reason": prepared.preflight.fatal_reason,

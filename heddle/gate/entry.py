@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from heddle.contracts.gate_execution import VALID_OVERRIDE_AXES
@@ -54,6 +54,7 @@ from heddle.gate.types import (
     ResolvedGateInvocation,
     ResolvedGatePrompt,
     ReviewBasis,
+    failure_category,
 )
 from heddle.kernel.project_config import KernelError
 
@@ -269,6 +270,7 @@ def unverified_review_failure(
     Never check regenerated copies on behalf of an earlier launch.
     """
     from heddle.gate.io import (
+        REPORTS_DIR,
         discard_optional_reports,
         redact_text,
         temporary_artifacts,
@@ -288,8 +290,11 @@ def unverified_review_failure(
         if _published_attempt(
             workspace, directory, invocation, binding.get("publication")
         ):
-            with suppress(OSError):
-                marker.unlink()
+            # Private files that cleanup left behind keep the marker until a
+            # recovery records both with the publication.
+            if not os.path.lexists(directory / REPORTS_DIR):
+                with suppress(OSError):
+                    marker.unlink()
             continue
         if (
             invocation.assignment_id != prepared.assignment_id
@@ -341,6 +346,172 @@ def unverified_review_failure(
             interrupted_explicit_axes=frozenset(axes),
         )
     return None
+
+
+def _attempt_slot(invocation: ReviewInvocation) -> tuple[object, ...]:
+    """The slot-round and lane an attempt was launched for."""
+    return (
+        invocation.feature,
+        invocation.gate,
+        invocation.scope,
+        invocation.assignment_id,
+        invocation.round_number,
+        invocation.reviewer_slot,
+        invocation.execution.cli,
+    )
+
+
+def attempt_cleanup_inventory(
+    workspace: Path,
+    launch: ReviewInvocation,
+    *,
+    recorded_paths: set[str],
+    adopted: GateOutcome | None = None,
+) -> tuple[tuple[ArtifactRef, ...], tuple[str, ...]]:
+    """The private files that published attempts of ``launch``'s slot-round
+    left behind, with notes naming each attempt directory.
+
+    An attempt counts only when its unrecorded marker binds a create-only
+    publication of that slot-round: the same kind, digest, device, inode and
+    launch invocation, read back from the publication itself. An unreadable
+    marker, a replaced publication or an attempt that published nothing binds
+    nothing here. This binding never depends on whether any caller can use the
+    publication, and the files are inventoried as found, never compared with
+    current sources.
+
+    Only the attempt that published ``adopted`` gives artifacts, to be
+    recorded with that review, its marker hashed from the bytes that bound it.
+    They are described by ``private_remnant_notes`` with that outcome. A
+    second claimant adopts nothing. Every other bound attempt is described
+    with each remaining file and its digest. Those stay unrecorded, unchanged
+    and uncredited.
+    """
+    from heddle.gate.io import REPORTS_DIR, REPORTS_PENDING, gate_output_basename
+
+    output = (
+        None if adopted is None else adopted.review_result or adopted.retained_review
+    )
+    kind = "capture" if adopted is None or adopted.review_result is None else "review"
+    publication = "" if adopted is None else Path(adopted.artifact_relpath).name
+    stem = gate_output_basename(
+        launch.gate,
+        None if launch.scope == "feature" else launch.scope,
+        launch.execution.cli,
+    )
+    claimants: list[tuple[Path, ArtifactRef]] = []
+    others: list[tuple[Path, ArtifactRef, str]] = []
+    try:
+        entries = _recovery_entries(workspace)
+    except KernelError as error:
+        return (), (error.message,)
+    for directory in entries:
+        if not directory.name.startswith(f"{stem}.tmp."):
+            continue
+        marker = directory / REPORTS_PENDING
+        relative = marker.relative_to(workspace).as_posix()
+        if relative in recorded_paths:
+            continue
+        try:
+            if marker not in _recovery_entries(workspace, attempt=directory):
+                continue
+            relative, text = read_contained_utf8_artifact(
+                workspace, relative_path=relative
+            )
+            binding = strict_json(text.encode())
+            invocation = decode_review_invocation(binding["invocation"])
+        except (KernelError, OSError, ValueError, KeyError, TypeError):
+            continue  # Such a marker binds nothing.
+        recorded = binding.get("publication")
+        if (
+            _attempt_slot(invocation) != _attempt_slot(launch)
+            or not isinstance(recorded, dict)
+            or not _published_attempt(workspace, directory, invocation, recorded)
+        ):
+            continue
+        kept = ArtifactRef(
+            relative,
+            artifact_identity(text),
+            "temporary",
+            mode=_artifact_mode_for_workspace(workspace, relative),
+        )
+        if (
+            output is not None
+            and adopted is not None
+            and invocation == output.invocation
+            and recorded.get("kind") == kind
+            and recorded.get("sha256") == adopted.artifact_sha256
+        ):
+            claimants.append((directory, kept))
+        elif os.path.lexists(directory / REPORTS_DIR):
+            name = f"{stem}.{recorded['sha256']}.{recorded['kind']}.json"
+            others.append((directory, kept, name))
+    artifacts: tuple[ArtifactRef, ...] = ()
+    notes: list[str] = []
+    if len(claimants) > 1:
+        names = ", ".join(directory.name for directory, _ in claimants)
+        notes.append(
+            f"Attempts {names} each claim publication {publication}, so none of "
+            "their private files are adopted. Inspect them before removing them."
+        )
+    elif claimants and os.path.lexists(claimants[0][0] / REPORTS_DIR):
+        # Otherwise cleanup finished, so the marker is retired as usual. The
+        # adopted files travel with the outcome, which names them itself.
+        ((directory, kept),) = claimants
+        warnings: list[str] = []
+        artifacts = (*_remaining_report_artifacts(workspace, directory, warnings), kept)
+        notes.extend(warnings)
+    for directory, kept, name in others:
+        warnings = []
+        reports = _remaining_report_artifacts(workspace, directory, warnings)
+        files = "; ".join(
+            f"{ref.path} (sha256 {ref.sha256})" for ref in (*reports, kept)
+        )
+        notes.extend(
+            (
+                f"Private input cleanup did not finish for attempt "
+                f"{directory.name}, which published {name}. This launch does not "
+                "use that review, so the attempt's remaining private files and "
+                f"launch marker stay unrecorded and unchanged: {files}. Inspect "
+                "them before removing them.",
+                *warnings,
+            )
+        )
+    return artifacts, tuple(notes)
+
+
+def private_remnant_notes(artifacts: Iterable[ArtifactRef]) -> tuple[str, ...]:
+    """Describe each attempt's remaining private files and launch marker from
+    an outcome's own validated inventory, so a response names every one of
+    them whether or not recording that outcome succeeds.
+
+    Only an attempt whose private files remain is described. A launch marker
+    alone is retired as usual once its outcome is recorded.
+    """
+    from heddle.gate.io import REPORTS_DIR, REPORTS_PENDING
+
+    remaining: dict[PurePosixPath, list[ArtifactRef]] = {}
+    markers: dict[PurePosixPath, ArtifactRef] = {}
+    for ref in artifacts:
+        path = PurePosixPath(ref.path)
+        if ref.role != "temporary":
+            continue
+        if path.parent.name == REPORTS_DIR:
+            remaining.setdefault(path.parent.parent, []).append(ref)
+        elif path.name == REPORTS_PENDING:
+            markers[path.parent] = ref
+    notes: list[str] = []
+    for directory, files in remaining.items():
+        marker = markers.get(directory)
+        listed = "; ".join(
+            f"{ref.path} (sha256 {ref.sha256})"
+            for ref in (*files, *(() if marker is None else (marker,)))
+        )
+        kept = "private files" if marker is None else "private files and launch marker"
+        notes.append(
+            f"Private input cleanup did not finish for attempt {directory.name}. "
+            f"Its remaining {kept}: {listed}. Inspect them before removing them."
+        )
+    return tuple(notes)
 
 
 def unrecorded_review_results(
@@ -739,6 +910,30 @@ def validate_current_review_fields(result: ReviewResult, basis: ReviewBasis) -> 
         ) from error
 
 
+def preview_delivery(context: GateContext, prepared: PreparedGateRun) -> dict[str, Any]:
+    """Measure the launch before binding, framed at the reserved attempt path.
+
+    A count is estimated when it depends on the path still to be assigned:
+    the chunk and indexed pointers name it, and inline framing escapes the
+    bound private root. A fatal preflight refuses the launch, so only the
+    logical counts remain.
+    """
+    from heddle.gate.io import reserved_attempt_dir
+    from heddle.gate.preparation import delivery_projection, delivery_route
+    from heddle.gate.runner import physical_delivery
+
+    if prepared.preflight.fatal_reason:
+        return {**delivery_projection(prepared), "route": "refused"}
+    route = delivery_route(prepared)
+    estimated = route in {"chunked", "indexed"} or (
+        route == "inline" and prepared.optional_root_offset is not None
+    )
+    reserved = reserved_attempt_dir(context, prepared.invocation.exec_config.cli)
+    return delivery_projection(
+        prepared, physical_delivery(prepared, reserved), estimated=estimated
+    )
+
+
 def prepare_gate_run(
     context: GateContext,
     *,
@@ -1103,11 +1298,19 @@ def run_gate_for_runtime(
     for attempt in range(1, args.max_attempts + 1):
         runner = GateRunner(gate_type, args, context=context)
         summary, gate_exit = runner.run()
-        if summary.reason != "truncated-output" or attempt >= args.max_attempts:
+        # Only a lone truncation retries. Any accompanying fault stops it.
+        retry = failure_category(summary.reason) == (
+            FailureReason.TRUNCATED_OUTPUT,
+            False,
+        )
+        if not retry or attempt >= args.max_attempts:
             break
         _archive_attempt(summary, attempt)
 
     output_path = Path(summary.io.output) if summary.io.output else None
+    # Private files a failed cleanup left behind, logged before the log is
+    # published, are inventoried with every outcome.
+    leftovers, leftover_warnings = _private_leftovers(context, summary)
     if gate_exit == 0 and summary.retained_review is not None:
         from heddle.gate.retained import serialize_capture
 
@@ -1123,7 +1326,8 @@ def run_gate_for_runtime(
             capture=summary.retained_review,
             artifact=primary,
             structure_warnings=tuple(summary.output_contract.structure_warnings),
-            artifacts=artifacts,
+            artifacts=(*artifacts, *leftovers),
+            physical_delivery=runner.physical,
         )
     report_findings: list[dict] = []
     artifact_sha256: str | None
@@ -1200,29 +1404,47 @@ def run_gate_for_runtime(
             result=summary.review_result,
             artifact=primary,
             structure_warnings=tuple(structure_warnings),
-            artifacts=_emitted_gate_artifacts(context, summary, primary),
+            artifacts=(*_emitted_gate_artifacts(context, summary, primary), *leftovers),
+            physical_delivery=runner.physical,
         )
     reason = str(summary.reason or "execution-failure")
-    reports: tuple[ArtifactRef, ...] = ()
-    if summary.artifacts.prompt:
-        from heddle.gate.io import append_log
-
-        warnings: list[str] = []
-        reports = _remaining_report_artifacts(
-            _workspace_dir(context), Path(summary.artifacts.prompt).parent, warnings
-        )
-        for warning in warnings:
-            reason += f" {warning}"
-            if summary.artifacts.log:
-                append_log(Path(summary.artifacts.log), warning)
+    category, accompanied = failure_category(reason)
+    reason += "".join(f" {warning}" for warning in leftover_warnings)
+    if category == FailureReason.ANTIGRAVITY_QUOTA and (
+        accompanied or leftover_warnings
+    ):
+        # Exact consumers, such as the round's quota fallback and the stored
+        # run, receive the quota category alone. The summary keeps the whole
+        # reason, and its accompanying causes stay a warning here.
+        structure_warnings.append(reason)
+        reason = category
     failure_artifacts = _emitted_gate_artifacts(context, summary, None)
     return GateEngineFailure(
         gate_exit=gate_exit,
         reason=reason,
         rerun_recommended=rerun,
         structure_warnings=tuple(structure_warnings),
-        artifacts=(*failure_artifacts, *reports),
+        artifacts=(*failure_artifacts, *leftovers),
+        undispatched=runner.undispatched,
     )
+
+
+def _private_leftovers(
+    context: GateContext, summary: GateSummary
+) -> tuple[tuple[ArtifactRef, ...], list[str]]:
+    """The attempt's remaining private files, each inventory failure logged."""
+    if not summary.artifacts.prompt:
+        return (), []
+    from heddle.gate.io import append_log
+
+    warnings: list[str] = []
+    reports = _remaining_report_artifacts(
+        _workspace_dir(context), Path(summary.artifacts.prompt).parent, warnings
+    )
+    if summary.artifacts.log:
+        for warning in warnings:
+            append_log(Path(summary.artifacts.log), warning)
+    return reports, warnings
 
 
 def _findings_dict(findings: FindingsInfo | None) -> dict[str, Any]:

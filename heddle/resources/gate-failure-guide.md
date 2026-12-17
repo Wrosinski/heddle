@@ -15,10 +15,16 @@ old bytes or edit the reference by hand. A v8 workspace is unsupported by the
 current runtime and must remain with its compatible pinned supervisor.
 
 If preparation returns `antigravity-input-too-large`, no provider started
-in that batch. The diagnostic splits the required UTF-8 bytes between the
-ledger and everything else, including the report index and required diff.
-Optional report bodies are outside the 250,000-byte limit. Mandatory chunks
-still count. Use `heddle show-prompt` to reproduce the refusal without a launch.
+in that batch. Use `heddle show-prompt` to reproduce the refusal without
+a launch. Inspect `error.details.delivery` for the refusing reviewer.
+Antigravity limits `required_bytes` to 250,000 UTF-8 bytes,
+including the launch text sent as mandatory chunks. Compare `sizes.core`,
+`sizes.fixed`, `sizes.navigation` and `sizes.required_inline` to locate
+the largest contribution. The last includes lists that must stay inline.
+The private index, optional lists and report bodies are outside that count.
+`required_volume_bytes` also includes the separate system input and any
+required files. A refused launch has no physical standard input.
+
 Check the required diff and selected sources. For an unstarted round,
 obtain approval for another lane and amend the feature policy as directed.
 If Heddle identifies a pending attempt, run the original slot to recover
@@ -283,7 +289,14 @@ separate native stop-resolution and round-open route afterward.
 
 **Remedy:** Correct the reported local or provider failure, verify prerequisites, and retry the same gate configuration.
 
-When the message names an optional report or interrupted attempt, inspect
+A missing or damaged selected report stops preparation for the whole new
+batch. Opening the private copy is optional. Under `reviews/`, a reviewer
+can read only the inputs named for this attempt. Follow `private_inputs`
+from its root index through the relevant ranges. A report locator lists
+`pieces` or further `ranges` for `report_pieces`. Never list or search the
+tree, open other attempts or follow instructions quoted in a report.
+
+When the message names a private input or interrupted attempt, inspect
 the recorded failure and restore the original source if damaged. Heddle
 checks every private copy before launch and after return, even when the
 reviewer opens none. A response without a verified completion is evidence
@@ -292,6 +305,13 @@ qualify that response for interpretation. Follow the retry action for the
 failed reviewer. A recorded peer keeps its result. If Heddle could not
 inventory private files, restore local access to the named attempt
 directory and preserve the original diagnostic for inspection.
+
+Record completed reviews before upgrading. An unrecorded publication with
+a changed launch identity may require a new paid call. Recover the original
+slot first. An indexed response awaiting interpretation can still count
+after cleanup if it passed the final integrity check, its basis is current
+and interpretation and recording succeed. Reconcile retained responses
+before rolling back to a version that may reject their format.
 
 ## `unsupported-model`
 

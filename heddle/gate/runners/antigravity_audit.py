@@ -38,8 +38,15 @@ coverage verdict and the redacted audit record. It orders nothing:
   range parameters were never observed, so any other parameter may narrow
   the read.
 
-Each tool step is judged once, by its last update, in the order of its first
-appearance. Paths are placed as the ``reviews/`` check places them. File
+Each tool step is judged by its last update, in the order of its first
+appearance, and credit and every other verdict follow it. Each update is also
+judged at its own time in the stream, for denials alone, so no later update
+of a step erases what an earlier one did: its forbidden access counts, and a
+chunk it targets stays targeted from then on. An update that repeats its
+step's call is judged again only for command output it newly shows, so a
+directory change applies once. Reads and targets are placed by stream time,
+a read at its last update. Paths are placed as the ``reviews/`` check places
+them. File
 tools resolve relative paths against the launch directory; a ``run_command``
 starts at its ``Cwd`` or the launch directory, a ``cd`` moves it for the
 rest of that command, and ``send_command_input`` runs in the shell the
@@ -190,17 +197,40 @@ def audit_stream(
     transport_intact: bool,
 ) -> AuditResult:
     """Audit one launch's parsed events; see the module docstring."""
+    events = list(events)
     home = _normalized(Path.home())
-    audit = _Audit(
-        launch_dir=_normalized(launch_dir),
-        reviews_dir=reviews_dir,
-        temp_dir=temp_dir,
-        home=home,
-        data_dir=home / ".gemini" / "antigravity-cli",
-        chunks=_chunk_targets(route, chunk_paths),
-    )
+
+    def fresh() -> _Audit:
+        return _Audit(
+            launch_dir=_normalized(launch_dir),
+            reviews_dir=reviews_dir,
+            temp_dir=temp_dir,
+            home=home,
+            data_dir=home / ".gemini" / "antigravity-cli",
+            chunks=_chunk_targets(route, chunk_paths),
+        )
+
+    audit, timeline = fresh(), fresh()
     for step in _steps(events):
         audit.judge(step)
+    previous: dict[object, _Step] = {}
+    for step in _updates(events):
+        before = previous.get(step.key)
+        previous[step.key] = step
+        if (
+            before is None
+            or not step.same_call(before)
+            or (step.tool == "run_command" and step.output != before.output)
+        ):
+            timeline.judge(step)
+    for item in timeline.violations:
+        if (
+            item.reason is FailureReason.OUT_OF_SCOPE_ACCESS
+            and item not in audit.violations
+        ):
+            audit.violations.append(item)
+    for path, position in timeline.targeted.items():
+        audit.targeted[path] = min(position, audit.targeted.get(path, position))
     return audit.result(transport_intact)
 
 
@@ -226,42 +256,49 @@ class _Step:
     def ok(self) -> bool:
         return self.succeeded and self.output is not None
 
+    @property
+    def key(self) -> object:
+        """The step an update belongs to; one without an index stands alone."""
+        return self.index if self.index is not None else ("event", self.position)
+
+    def same_call(self, other: _Step) -> bool:
+        return (self.kind, self.tool, self.parameters) == (
+            other.kind,
+            other.tool,
+            other.parameters,
+        )
+
+
+def _updates(events: Iterable[Mapping[str, Any]]) -> list[_Step]:
+    """Every step update in stream order, placed at its event's number."""
+    updates = []
+    for number, event in enumerate(events):
+        update = event.get("step_update")
+        if event.get("event") == "step_update" and isinstance(update, dict):
+            updates.append(_step(number, update))
+    return updates
+
 
 def _steps(events: Iterable[Mapping[str, Any]]) -> list[_Step]:
     """Each step's last update, in the order of its first appearance."""
-    latest: dict[object, dict[str, Any]] = {}
-    order: list[object] = []
-    for number, event in enumerate(events):
-        if event.get("event") != "step_update":
-            continue
-        update = event.get("step_update")
-        if not isinstance(update, dict):
-            continue
-        index = update.get("step_index")
-        key: object = index if isinstance(index, int) else f"event-{number}"
-        if key not in latest:
-            order.append(key)
-        latest[key] = update
-    steps = []
-    for position, key in enumerate(order):
-        update = latest[key]
-        info = update.get("tool_info")
-        info = info if isinstance(info, dict) else {}
-        parameters = info.get("parameters")
-        index = update.get("step_index")
-        steps.append(
-            _Step(
-                position=position,
-                index=index if isinstance(index, int) else None,
-                kind=str(update.get("step_type") or ""),
-                state=update.get("state"),
-                tool=str(update.get("tool_name") or info.get("name") or ""),
-                parameters=parameters if isinstance(parameters, dict) else {},
-                output=info.get("output"),
-                error=info.get("error"),
-            )
-        )
-    return steps
+    return list({step.key: step for step in _updates(events)}.values())
+
+
+def _step(position: int, update: Mapping[str, Any]) -> _Step:
+    info = update.get("tool_info")
+    info = info if isinstance(info, dict) else {}
+    parameters = info.get("parameters")
+    index = update.get("step_index")
+    return _Step(
+        position=position,
+        index=index if isinstance(index, int) else None,
+        kind=str(update.get("step_type") or ""),
+        state=update.get("state"),
+        tool=str(update.get("tool_name") or info.get("name") or ""),
+        parameters=parameters if isinstance(parameters, dict) else {},
+        output=info.get("output"),
+        error=info.get("error"),
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -45,7 +45,7 @@ from heddle.gate.io import (
     verify_optional_reports,
     write_launch_record,
 )
-from heddle.gate.prompt import OPTIONAL_REPORT_ACCESS
+from heddle.gate.prompt import PRIVATE_INPUT_ACCESS
 from heddle.gate.results import (
     MAX_EVENT_BYTES,
     MAX_REVIEW_BYTES,
@@ -56,6 +56,7 @@ from heddle.gate.results import (
 from heddle.gate.runners.antigravity_audit import AuditResult, audit_stream
 from heddle.gate.runners.context_window import log_context, prompt_tokens
 from heddle.gate.runners.environment import gate_agent_env
+from heddle.gate.runners.structured import RunLog, ordered_causes
 from heddle.gate.types import (
     AgyVersion,
     CompactionEvent,
@@ -63,6 +64,8 @@ from heddle.gate.types import (
     ExecutionResult,
     FailureReason,
     PreparedGateRun,
+    note_monitor,
+    note_spawn,
 )
 from heddle.io.process import (
     LAUNCH_TOKEN_ENV,
@@ -192,9 +195,9 @@ def _pointer(index: Path) -> str:
             "index order: a chunk left unread fails the review. Your "
             "instructions continue in those chunks; follow them once every "
             "chunk is read.",
-            OPTIONAL_REPORT_ACCESS,
-            "Use only `view_file` for those reports. They cannot substitute for "
-            "mandatory chunks.",
+            PRIVATE_INPUT_ACCESS,
+            "Use only `view_file` for those private inputs. They cannot "
+            "substitute for mandatory chunks.",
             "",
         )
     )
@@ -255,6 +258,19 @@ def plan_transport(temp_dir: Path, prepared: PreparedGateRun) -> Transport:
     ).encode("utf-8")
     return Transport(
         files=files, launch_message=message, schema=schema, chunks=tuple(chunks)
+    )
+
+
+def transport_sizes(temp_dir: Path, prepared: PreparedGateRun) -> tuple[int, int, int]:
+    """The UTF-8 bytes of the launch message, of the mandatory chunks and of
+    their index for ``prepared`` launched from ``temp_dir``; the last two are
+    0 inline."""
+    transport = plan_transport(temp_dir, prepared)
+    index = transport.files.get(temp_dir / CHUNK_INDEX_NAME, b"")
+    return (
+        len(transport.files[transport.launch_message]),
+        sum(len(transport.files[chunk]) for chunk in transport.chunks),
+        len(index),
     )
 
 
@@ -482,15 +498,38 @@ def classify_outcome(
     them against the process, provider and terminal facts. Canonical
     validation of a successful object follows downstream.
     """
-    results = stream.results
     denied = [
-        result["denied_actions"] for result in results if result.get("denied_actions")
+        result["denied_actions"]
+        for result in stream.results
+        if result.get("denied_actions")
     ]
     # Row 1. The only deny rule is on agy's data directory, so a denial is a
     # forbidden read.
     if FailureReason.OUT_OF_SCOPE_ACCESS in violations or denied:
         detail = f"denied actions {denied}" if denied else "audited access"
         return Outcome(FailureReason.OUT_OF_SCOPE_ACCESS, detail)
+    return lane_outcome(
+        monitor,
+        stream,
+        model=model,
+        violations=violations,
+        uncovered=uncovered,
+        transport_intact=transport_intact,
+    )
+
+
+def lane_outcome(
+    monitor: MonitorResult,
+    stream: AgyStream,
+    *,
+    model: str,
+    violations: Collection[FailureReason] = (),
+    uncovered: bool = False,
+    transport_intact: bool = True,
+) -> Outcome | None:
+    """Rows 2 to 7 of the outcome table. After unauthorized access they name
+    the lane's own concurrent failure, which stays a cause."""
+    results = stream.results
     # Row 2.
     if FailureReason.ANTIGRAVITY_UNAPPROVED_TOOL in violations:
         return Outcome(FailureReason.ANTIGRAVITY_UNAPPROVED_TOOL, "audited tool")
@@ -631,26 +670,29 @@ def _launch(
                 f"launched: {'; '.join(changed)}"
             )
         verify_optional_reports(paths, prepared)
+        note_spawn()
 
+    # Until the access verdict, a diagnostic the gate log cannot take fails
+    # the run. After access, it costs none of the established causes.
+    log = RunLog(paths)
     try:
-        monitor = run_monitored(
-            command,
-            paths.raw_out,
-            monitor_config,
-            stdin_source=transport.launch_message,
-            env={**environment, LAUNCH_TOKEN_ENV: token},
-            cwd=checkout_root,
-            before_spawn=verify_before_spawn,
+        monitor = note_monitor(
+            run_monitored(
+                command,
+                paths.raw_out,
+                monitor_config,
+                stdin_source=transport.launch_message,
+                env={**environment, LAUNCH_TOKEN_ENV: token},
+                cwd=checkout_root,
+                before_spawn=verify_before_spawn,
+            )
         )
         stream = read_stream(paths.raw_out)
         context = agy_context(
             stream.events, f"{AGY_AUTO_COMPACT_ENV}={environment[AGY_AUTO_COMPACT_ENV]}"
         )
-        log_context(paths, context)
         # The post-run digest check binds credited reads to the frozen bytes.
         changes = file_changes(transport.files)
-        for change in changes:
-            append_log(paths.log, f"TransportWarning: during the run, {change}")
         audit = audit_stream(
             stream.events,
             launch_dir=checkout_root,
@@ -660,36 +702,89 @@ def _launch(
             chunk_paths=transport.chunks,
             transport_intact=not changes,
         )
-        _log_audit(paths, audit)
+        violations = {item.reason for item in audit.violations}
+        # Classified before any diagnostic is written, so no log failure
+        # can hide access.
         outcome = classify_outcome(
             monitor,
             stream,
             model=config.model,
-            violations={item.reason for item in audit.violations},
+            violations=violations,
             uncovered=bool(audit.uncovered),
             transport_intact=audit.transport_intact,
         )
-        failure: FailureReason | None
+        log.access = (
+            outcome is not None and outcome.reason is FailureReason.OUT_OF_SCOPE_ACCESS
+        )
+        with log.kept():
+            log_context(paths, context)
+        with log.kept():
+            for change in changes:
+                append_log(paths.log, f"TransportWarning: during the run, {change}")
+        with log.kept():
+            _log_audit(paths, audit)
+        classified: tuple[FailureReason | None, ...]
         if outcome is None:
-            failure = _write_response(paths, stream.results[0]["structured_output"])
+            classified = (
+                _write_response(paths, stream.results[0]["structured_output"]),
+            )
         else:
-            failure = outcome.reason
-            append_log(paths.log, f"AgyOutcome: {outcome.reason} ({outcome.detail})")
+            classified = (outcome.reason,)
+            with log.kept():
+                append_log(
+                    paths.log, f"AgyOutcome: {outcome.reason} ({outcome.detail})"
+                )
+            if log.access:
+                concurrent = lane_outcome(
+                    monitor,
+                    stream,
+                    model=config.model,
+                    violations=violations,
+                    uncovered=bool(audit.uncovered),
+                    transport_intact=audit.transport_intact,
+                )
+                if concurrent is not None:
+                    classified = (concurrent.reason,)
+                    with log.kept():
+                        append_log(
+                            paths.log,
+                            f"AgyOutcome: also {concurrent.reason} "
+                            f"({concurrent.detail})",
+                        )
+                else:
+                    # The content checks still run. The response is never
+                    # kept. Only an invalid one logs, so a lost line is one.
+                    invalid = True
+                    with log.kept():
+                        invalid = (
+                            _checked_response(
+                                paths, stream.results[0]["structured_output"]
+                            )
+                            is None
+                        )
+                    classified = (
+                        (FailureReason.INVALID_OUTPUT_STRUCTURE,) if invalid else ()
+                    )
     except (OSError, TransportChanged) as error:
         raise AgyRunFailed(str(error), version, stream_kept=True) from error
     finally:
         cleanup = finish_launch(paths.temp_dir, record, grace_s=args.term_grace_seconds)
-        for warning in cleanup.warnings:
-            append_log(paths.log, f"CleanupWarning: {warning}")
+        with log.kept():
+            for warning in cleanup.warnings:
+                append_log(paths.log, f"CleanupWarning: {warning}")
         if not cleanup.redacted:
             # Only verified redacted bytes leave the run temp directory: the
             # raw stream stays there for the next recovery pass, its launch
             # record says so, and no artifact names it (``unredacted_stream``).
-            append_log(
-                paths.log,
-                "ExecutionFailure: the raw stream could not be redacted, so it "
-                "is not kept or handed on",
-            )
+            with log.kept():
+                append_log(
+                    paths.log,
+                    "ExecutionFailure: the raw stream could not be redacted, so "
+                    "it is not kept or handed on",
+                )
+    failure, others = ordered_causes(
+        access=log.access, classified=classified, lost_log=log.lost
+    )
     if not cleanup.redacted:
         failure = failure or FailureReason.EXECUTION_FAILURE
     return ExecutionResult(
@@ -705,6 +800,7 @@ def _launch(
         agy_version=version,
         audit=audit.record,
         context=context,
+        other_failures=others,
     )
 
 
@@ -787,13 +883,22 @@ def _log_audit(paths: GatePaths, audit: AuditResult) -> None:
 
 def _write_response(paths: GatePaths, value: dict[str, Any]) -> FailureReason | None:
     """Write the selected object canonically and redacted, for validation."""
+    raw = _checked_response(paths, value)
+    if raw is None:
+        return FailureReason.INVALID_OUTPUT_STRUCTURE
+    paths.last_message.write_bytes(redact_bytes(raw))
+    return None
+
+
+def _checked_response(paths: GatePaths, value: dict[str, Any]) -> bytes | None:
+    """The selected object's canonical bytes, or None once the log says why
+    they are not a review."""
     try:
         raw = canonical_json(value, newline=True)
     except (ValueError, TypeError, RecursionError) as error:
         append_log(paths.log, f"NativeContentError: {error}")
-        return FailureReason.INVALID_OUTPUT_STRUCTURE
+        return None
     if len(raw) > MAX_REVIEW_BYTES:
         append_log(paths.log, "NativeContentError: review content exceeds byte limit")
-        return FailureReason.INVALID_OUTPUT_STRUCTURE
-    paths.last_message.write_bytes(redact_bytes(raw))
-    return None
+        return None
+    return raw

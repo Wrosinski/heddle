@@ -130,7 +130,9 @@ def test_codex_large_input_preserves_exact_capture_at_character_boundary(
     raw = text.encode("utf-8")
     paths.prompt.write_bytes(raw)
     prepared = SimpleNamespace(
-        transport=PromptTransport(system=None, stdin=text), diff_text=""
+        transport=PromptTransport(system=None, stdin=text),
+        diff_text="",
+        optional_root_offset=None,
     )
     source = _codex_stdin(paths, prepared)
     assert paths.prompt.read_bytes() == raw
@@ -168,7 +170,9 @@ def test_codex_large_input_refuses_bad_capture_or_launch_collision(
     text = "x" * 1_048_577
     paths.prompt.write_text(text)
     prepared = SimpleNamespace(
-        transport=PromptTransport(system=None, stdin=text), diff_text=""
+        transport=PromptTransport(system=None, stdin=text),
+        diff_text="",
+        optional_root_offset=None,
     )
     launch = paths.temp_dir / "launch.md"
     index = paths.temp_dir / "input-index.json"
@@ -553,9 +557,11 @@ NAMED_REVIEWS_ACCESS: dict[str, CodexCase] = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(NAMED_REVIEWS_ACCESS))
+@pytest.mark.parametrize(
+    "case", [*sorted(NAMED_REVIEWS_ACCESS), "read-log-fault", "permanent-log-fault"]
+)
 def test_ac21_named_reviews_access_fails_on_the_codex_lane(
-    tmp_path: Path, case: str
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
     Red discriminator (AC-21 (a); m6): a read, listing, search or write of a
@@ -565,13 +571,32 @@ def test_ac21_named_reviews_access_fails_on_the_codex_lane(
     `-C`, the feature directory in the native layout, is the common spelling.
     """
     layout = _review_layout(tmp_path)
-    at_root, steps = NAMED_REVIEWS_ACCESS[case]
+    failure = case.endswith("-log-fault")
+    faults = []
+    if failure:
+        from heddle.gate.runners import codex, structured
 
+        original = codex.append_log
+        raw = _layout_paths(layout).raw_out
+
+        def faulty(log, text):
+            if raw.exists() and (not faults or case == "permanent-log-fault"):
+                faults.append("fault")
+                raise OSError("post-stream diagnostic failure")
+            original(log, text)
+
+        monkeypatch.setattr(codex, "append_log", faulty)
+        monkeypatch.setattr(structured, "append_log", faulty)
+    at_root, steps = NAMED_REVIEWS_ACCESS["absolute-read" if failure else case]
     result, _ = _run_codex_stream(
         tmp_path, layout, steps(layout), workdir=layout.root if at_root else None
     )
-
     _assert_out_of_scope(result, case)
+    if failure:
+        from heddle.gate.types import FailureReason
+
+        assert FailureReason.EXECUTION_FAILURE in result.other_failures
+        assert len(faults) > 1 if case == "permanent-log-fault" else len(faults) == 1
 
 
 SHOWN_REVIEWS_ENTRIES: dict[str, CodexCase] = {

@@ -4,8 +4,7 @@ import hashlib
 import json
 import re
 import shlex
-from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from heddle.gate.cli import GateArgs
@@ -16,16 +15,14 @@ from heddle.gate.input_navigation import (
 )
 from heddle.gate.io import (
     GatePaths,
+    StagedInput,
     append_log,
-    optional_report_operation,
+    staged_input_failures,
+    temporary_artifacts,
     verify_optional_reports,
-    verify_staged_input,
+    verify_staged_inputs,
 )
-from heddle.gate.results import (
-    MAX_STREAM_BYTES,
-    TruncatedReviewError,
-    read_bounded,
-)
+from heddle.gate.results import TruncatedReviewError, read_bounded
 from heddle.gate.runners.codex_diagnostics import build_bundle
 from heddle.gate.runners.context_window import CLI_DEFAULT, log_context
 from heddle.gate.runners.environment import gate_agent_env
@@ -35,59 +32,143 @@ from heddle.gate.runners.review_scope import (
     unrecognized_warning,
     unwrap_shell,
 )
-from heddle.gate.runners.structured import read_native_stream
+from heddle.gate.runners.structured import (
+    NativeStream,
+    RunLog,
+    audited_result,
+    monitor_failure,
+    note_stream_fault,
+    ordered_causes,
+    read_native_stream,
+    with_lost_log,
+)
 from heddle.gate.types import (
     ContextInfo,
     ExecutionResult,
     FailureReason,
     PreparedGateRun,
+    note_monitor,
+    note_spawn,
+    note_staged,
 )
-from heddle.io.process import MonitorConfig, Termination, run_monitored
+from heddle.io.process import MonitorConfig, MonitorResult, Termination, run_monitored
 
 
-def _validate_prompt_capture(paths: GatePaths, prepared: PreparedGateRun) -> None:
-    verify_staged_input(
-        paths.prompt, prepared.transport.stdin.encode("utf-8"), "captured Codex prompt"
+def _prompt_capture(paths: GatePaths, prepared: PreparedGateRun) -> StagedInput:
+    return (
+        paths.prompt,
+        prepared.transport.stdin.encode("utf-8"),
+        "captured Codex prompt",
     )
 
 
-def _validate_input_index(paths: GatePaths, prepared: PreparedGateRun) -> None:
-    expected = navigation_index(prepared.transport.stdin, prepared.diff_text)
-    verify_staged_input(
-        paths.temp_dir / "input-index.json", expected, "captured Codex input index"
-    )
-    verify_staged_input(
-        paths.temp_dir / "launch.md",
-        _launch_instructions(
-            paths, prepared.transport.stdin.encode(), expected
-        ).encode(),
-        "captured Codex launch pointer",
-    )
-
-
-def verify_codex_navigation(paths: GatePaths, prepared: PreparedGateRun) -> None:
+def navigation_pointers(
+    paths: GatePaths, prepared: PreparedGateRun
+) -> tuple[StagedInput, ...]:
+    """The staged index and launch pointer of an indexed launch, else none."""
     if len(prepared.transport.stdin) <= CODEX_INLINE_LIMIT:
-        return
-    with (
-        optional_report_operation()
-        if prepared.optional_root_offset is not None
-        else nullcontext()
-    ):
-        _validate_prompt_capture(paths, prepared)
-        _validate_input_index(paths, prepared)
+        return ()
+    expected = navigation_index(prepared.transport.stdin, prepared.diff_text)
+    launch = _launch_instructions(
+        paths.temp_dir, prepared.transport.stdin.encode(), expected
+    )
+    return (
+        (paths.temp_dir / "input-index.json", expected, "captured Codex input index"),
+        (
+            paths.temp_dir / "launch.md",
+            launch.encode(),
+            "captured Codex launch pointer",
+        ),
+    )
 
 
-def _launch_instructions(paths: GatePaths, captured: bytes, index: bytes) -> str:
+class _LaunchChecks:
+    """The files one Codex launch has staged, and their checks.
+
+    Each pointer is recorded once it exists, so a check never calls a file
+    that was never staged missing. An indexed launch without private reports
+    checks its prompt and these pointers itself, before the spawn and after
+    the monitor. A failure that no check raised, before that last check,
+    gets one more check: every staged file that differs is added to it as a
+    note, and its type stays its own. With private reports the shared report
+    check covers them, and the runner checks after the launch or a failure.
+    """
+
+    def __init__(self, paths: GatePaths, prepared: PreparedGateRun) -> None:
+        self._paths = paths
+        self._prepared = prepared
+        self._own = (
+            prepared.optional_root_offset is None
+            and len(prepared.transport.stdin) > CODEX_INLINE_LIMIT
+        )
+        self.pointers: list[StagedInput] = []
+        self._finished = False
+        self._raised: BaseException | None = None
+
+    def stage(self, pointer: StagedInput) -> None:
+        """Write one pointer exclusively, then record it."""
+        with pointer[0].open("xb") as handle:
+            handle.write(pointer[1])
+        self.pointers.append(pointer)
+        note_staged(pointer)
+
+    def verify(self, *, after: bool = False) -> None:
+        """Check what is staged before the spawn, or ``after`` the monitor."""
+        if after:
+            self._finished = True
+            if not self._own:
+                return
+        try:
+            if self._prepared.optional_root_offset is not None:
+                verify_optional_reports(
+                    self._paths, self._prepared, pointers=self.pointers
+                )
+            elif self._own:
+                verify_staged_inputs(self._staged())
+        except BaseException as error:
+            self._raised = error
+            raise
+
+    def note_damage(self, failure: BaseException) -> None:
+        """Add every staged file that differs to a failure no check raised."""
+        if self._own and not self._finished and failure is not self._raised:
+            for message in staged_input_failures(self._staged()):
+                failure.add_note(message)
+
+    def log_damage(self) -> None:
+        """Log every staged file that differs when a result returned without
+        the check after the monitor: an audited access whose stream failed."""
+        if self._own and not self._finished:
+            for message in staged_input_failures(self._staged()):
+                append_log(self._paths.log, f"StagedInputCheck: {message}")
+
+    def _staged(self) -> tuple[StagedInput, ...]:
+        return (_prompt_capture(self._paths, self._prepared), *self.pointers)
+
+
+def transport_sizes(temp_dir: Path, prepared: PreparedGateRun) -> tuple[int, int, int]:
+    """The UTF-8 bytes on standard input, of the staged input and of its index
+    for ``prepared`` launched from ``temp_dir``; the last two are 0 inline."""
+    text = prepared.transport.stdin
+    captured = text.encode("utf-8")
+    if len(text) <= CODEX_INLINE_LIMIT:
+        return len(captured), 0, 0
+    index = navigation_index(text, prepared.diff_text)
+    launch = _launch_instructions(temp_dir, captured, index).encode("utf-8")
+    return len(launch), len(captured), len(index)
+
+
+def _launch_instructions(temp_dir: Path, captured: bytes, index: bytes) -> str:
     """Derive both pointers from the planned paths, independent of staged bytes."""
     return (
         "This gate's complete captured review input exceeds the inline transport "
         "limit and is supplied in a local UTF-8 file.\n"
         + json.dumps(
             {
-                "input_file": str(paths.prompt.absolute()),
+                "input_file": str(temporary_artifacts(temp_dir)["prompt"].absolute()),
                 "bytes": len(captured),
                 "sha256": hashlib.sha256(captured).hexdigest(),
-                "index_file": str((paths.temp_dir / "input-index.json").absolute()),
+                "index_file": str((temp_dir / "input-index.json").absolute()),
                 "index_bytes": len(index),
                 "index_sha256": hashlib.sha256(index).hexdigest(),
             },
@@ -100,22 +181,28 @@ def _launch_instructions(paths: GatePaths, captured: bytes, index: bytes) -> str
     )
 
 
-def _codex_stdin(paths: GatePaths, prepared: PreparedGateRun) -> Path:
+def _codex_stdin(
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    checks: _LaunchChecks | None = None,
+) -> Path:
     text = prepared.transport.stdin
     if len(text) <= CODEX_INLINE_LIMIT:
         return paths.prompt
-    _validate_prompt_capture(paths, prepared)
+    if checks is None:
+        checks = _LaunchChecks(paths, prepared)
+    # Before any pointer exists, one check names the staged prompt and, with
+    # private reports, every damaged private file.
+    checks.verify()
     captured = text.encode("utf-8")
     identity = hashlib.sha256(captured).hexdigest()
-    launch = paths.temp_dir / "launch.md"
-    index_path = paths.temp_dir / "input-index.json"
-    index = navigation_index(text, prepared.diff_text)
+    pointers = navigation_pointers(paths, prepared)
+    (index_path, index, _), (launch, _, _) = pointers
     if launch.exists():
         raise FileExistsError(f"captured Codex launch already exists: {launch}")
-    with index_path.open("xb") as handle:
-        handle.write(index)
-    with launch.open("x", encoding="utf-8") as handle:
-        handle.write(_launch_instructions(paths, captured, index))
+    for pointer in pointers:
+        # Only a staged pointer is checked after the launch or a failure.
+        checks.stage(pointer)
     append_log(
         paths.log,
         f"CodexInputDelivery: captured-file/v2 launch={launch} "
@@ -203,6 +290,27 @@ def execute_codex(
     args: GateArgs, paths: GatePaths, prepared: PreparedGateRun
 ) -> ExecutionResult:
     assert prepared.output_contract is not None
+    checks = _LaunchChecks(paths, prepared)
+    try:
+        result = _launch_codex(args, paths, prepared, checks)
+    except Exception as failure:
+        checks.note_damage(failure)
+        raise
+    log = RunLog(
+        paths, access=result.failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS
+    )
+    with log.kept():
+        checks.log_damage()
+    return result if log.lost is None else with_lost_log(result, log.lost)
+
+
+def _launch_codex(
+    args: GateArgs,
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    checks: _LaunchChecks,
+) -> ExecutionResult:
+    assert prepared.output_contract is not None
     (paths.temp_dir / "review-schema.json").write_text(
         prepared.output_contract.schema_json, encoding="utf-8"
     )
@@ -213,40 +321,93 @@ def execute_codex(
         poll_s=args.poll_seconds,
         term_grace_s=args.term_grace_seconds,
     )
-    stdin_source = _codex_stdin(paths, prepared)
+    stdin_source = _codex_stdin(paths, prepared, checks)
 
     def verify_before_spawn() -> None:
-        verify_codex_navigation(paths, prepared)
-        verify_optional_reports(paths, prepared)
+        # One check names the prompt, each staged pointer and, with private
+        # reports, each private file.
+        checks.verify()
+        note_spawn()
 
-    monitor = run_monitored(
-        command,
-        paths.raw_out,
-        config,
-        stdin_source=stdin_source,
-        env=gate_agent_env(),
-        before_spawn=verify_before_spawn,
+    monitor = note_monitor(
+        run_monitored(
+            command,
+            paths.raw_out,
+            config,
+            stdin_source=stdin_source,
+            env=gate_agent_env(),
+            before_spawn=verify_before_spawn,
+        )
     )
-    # With private reports the runner checks navigation after this adapter
-    # returns, so a changed pointer cannot preempt the review-scope audit.
-    if prepared.optional_root_offset is None:
-        verify_codex_navigation(paths, prepared)
+    # The stream is read and audited once. Every later check and derived
+    # artifact that fails leaves that verdict in place.
+    stream = read_native_stream(paths.raw_out)
+    # The audit always finishes. A diagnostic it could not write is a fault
+    # after the read: with access it cannot hide the verdict, and without
+    # access it still fails the run.
+    reached, fault, malformed = _reaches_reviews(args, paths, stream.visible_events)
+    if fault is not None and stream.fault is None:
+        stream = replace(stream, fault=fault)
+    outcome: ExecutionResult | Exception
     try:
-        parsed = read_native_stream(paths.raw_out)
+        note_stream_fault(paths, stream.fault, access=reached)
+        # With private reports the runner checks navigation after this
+        # adapter returns.
+        checks.verify(after=True)
+        if malformed is not None and not reached:
+            # Without access a malformed event fails the run.
+            raise malformed
+        outcome = _codex_result(
+            args, paths, prepared, monitor, stream, reached, malformed
+        )
+    except Exception as error:
+        outcome = error
+    return audited_result(paths, monitor, outcome, access=reached, fault=stream.fault)
+
+
+def _codex_result(
+    args: GateArgs,
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    monitor: MonitorResult,
+    stream: NativeStream,
+    access: bool,
+    malformed: ValueError | None = None,
+) -> ExecutionResult:
+    """Classify a returned provider run from its stream, final message and
+    access verdict. A ``malformed`` event the audit found leaves the stream
+    unclassifiable, like one that does not parse, and is also an execution
+    failure."""
+    # With access the run fails anyway: a diagnostic the gate log cannot
+    # take costs none of its causes. Without access it is raised.
+    log = RunLog(paths, access=access)
+
+    try:
+        if malformed is not None:
+            raise malformed
+        parsed = stream.parse()
         if paths.last_message.exists():
             read_bounded(paths.last_message)
     except (ValueError, UnicodeError) as error:
-        append_log(paths.log, f"NativeStreamError: {error}")
-        failure = (
-            FailureReason.TIMEOUT
-            if monitor.termination is Termination.TIMEOUT
-            else FailureReason.INACTIVITY_TIMEOUT
-            if monitor.termination is Termination.INACTIVITY
-            else FailureReason.NONZERO_EXIT
-            if monitor.exit_code != 0
-            else FailureReason.TRUNCATED_OUTPUT
-            if isinstance(error, TruncatedReviewError)
-            else FailureReason.INVALID_OUTPUT_STRUCTURE
+        with log.kept():
+            append_log(paths.log, f"NativeStreamError: {error}")
+        context = _codex_context()
+        with log.kept():
+            log_context(paths, context)
+        # Access outranks the stream failure, which stays a cause and
+        # therefore permits no retry.
+        failure, others = ordered_causes(
+            access=access,
+            classified=(
+                monitor_failure(monitor)
+                or (
+                    FailureReason.TRUNCATED_OUTPUT
+                    if isinstance(error, TruncatedReviewError)
+                    else FailureReason.INVALID_OUTPUT_STRUCTURE
+                ),
+            ),
+            noted=(FailureReason.EXECUTION_FAILURE,) if error is malformed else (),
+            lost_log=log.lost,
         )
         return ExecutionResult(
             monitor=monitor,
@@ -257,7 +418,8 @@ def execute_codex(
             filtered_jsonl_path=None,
             codex_diagnostics=None,
             json_message_path=None,
-            context=_codex_context(paths),
+            context=context,
+            other_failures=others,
         )
     bundle = build_bundle(
         raw_out=paths.raw_out,
@@ -292,16 +454,13 @@ def execute_codex(
         and paths.last_message.stat().st_size > 0,
         json_message_nonempty=paths.json_message.exists()
         and paths.json_message.stat().st_size > 0,
-        model_unsupported=_raw_model_unsupported(paths.raw_out),
+        model_unsupported=_model_unsupported(stream.text),
         transport_error=bundle.event_info.transport_error_count > 0,
         capacity_error=bundle.event_info.capacity_error_count > 0,
     )
     failure_reason = classify_codex(facts)
     response_warning = None
-    if _reaches_reviews(args, paths, bundle.parse_result.events):
-        # The `reviews/` rule outranks the lane's own classification.
-        failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
-    elif failure_reason is None or (
+    if failure_reason is None or (
         prepared.assignment_id is not None
         and failure_reason
         in {FailureReason.OUTPUT_LAST_MSG_EMPTY, FailureReason.MISSING_FINAL_MESSAGE}
@@ -316,6 +475,16 @@ def execute_codex(
         elif failure_reason is not None:
             response_warning = failure_reason.value
             failure_reason = None
+    context = _codex_context()
+    with log.kept():
+        log_context(paths, context)
+    # The `reviews/` rule outranks the lane's own classification, which
+    # stays a cause only when the output was not otherwise recoverable.
+    failure_reason, adapter_failures = ordered_causes(
+        access=access, classified=(failure_reason,), lost_log=log.lost
+    )
+    if access:
+        response_warning = None
     return ExecutionResult(
         monitor=monitor,
         cli_exit=monitor.exit_code,
@@ -327,58 +496,94 @@ def execute_codex(
         json_message_path=paths.json_message,
         response_warning=response_warning,
         response_channel="codex.output-last-message",
-        context=_codex_context(paths),
+        context=context,
+        other_failures=adapter_failures,
     )
 
 
-def _codex_context(paths: GatePaths) -> ContextInfo:
+def _codex_context() -> ContextInfo:
     """The Codex lane's context-window facts. Heddle sets no threshold, so
     Codex compacts at its own default or the user's configuration, and
     ``codex exec --json`` reports no compaction event, so none is recorded."""
-    context = ContextInfo(compaction_setting=CLI_DEFAULT, observable=False)
-    log_context(paths, context)
-    return context
+    return ContextInfo(compaction_setting=CLI_DEFAULT, observable=False)
 
 
-def _reaches_reviews(args: GateArgs, paths: GatePaths, events: list[dict]) -> bool:
-    """Whether any completed item named or showed a path under the feature's
-    ``reviews/`` outside this run's temp directory. Warnings go to the gate
-    log.
+# The lifecycle events of one item, each of which can show what it names.
+_ITEM_EVENTS = frozenset({"item.started", "item.updated", "item.completed"})
+
+
+def _reaches_reviews(
+    args: GateArgs, paths: GatePaths, events: list[dict]
+) -> tuple[bool, OSError | None, ValueError | None]:
+    """Whether any item named or showed a path under the feature's
+    ``reviews/`` outside this run's temp directory, the first failure to
+    write a warning to the gate log, and the first event whose ``type`` is
+    present but no string. Neither ends the audit early, so the verdict they
+    accompany survives for the caller to classify.
 
     Each ``command_execution`` item is its own process, so it starts in the
     ``-C`` directory; its command is checked with the shell wrapper removed,
-    and its ``aggregated_output`` is its shown output. A ``file_change``
-    item's paths are named; it returns no result.
+    and its completed ``aggregated_output`` is its shown output. A
+    ``file_change`` item's paths are named; it returns no result. What an
+    item names is checked in every lifecycle event, started and updated as
+    well as completed, so a command whose completion is lost or changed
+    keeps what it named. Each item logs a warning once per command or path
+    set it names, so a start and its identical completion are logged once.
     """
+    faults: list[OSError] = []
+
+    def warn(message: str) -> None:
+        try:
+            append_log(paths.log, message)
+        except OSError as error:
+            faults.append(error)
+
     workdir = _codex_workdir(args, paths)
     reached = False
+    malformed: ValueError | None = None
+    logged: set[tuple[object, ...]] = set()
     for event in events:
         item = event.get("item")
-        if event.get("type") != "item.completed" or not isinstance(item, dict):
+        phase = event.get("type")
+        if phase is not None and not isinstance(phase, str):
+            # Checked before set membership: an unhashable type raises there.
+            if malformed is None:
+                malformed = ValueError(
+                    f"codex event type is a {type(phase).__name__}, not a string"
+                )
             continue
+        if phase not in _ITEM_EVENTS or not isinstance(item, dict):
+            continue
+        completed = phase == "item.completed"
         kind = item.get("type")
         if kind == "command_execution":
             command = item.get("command")
             if isinstance(command, list):
                 command = shlex.join(str(part) for part in command)
-            output = item.get("aggregated_output")
-            if not isinstance(output, str):
-                append_log(paths.log, unrecognized_warning("codex", str(kind)))
-                output = None
+            script = unwrap_shell(command) if isinstance(command, str) else None
+            # Only a completion's output is what the command showed.
+            output = None
+            if completed:
+                output = item.get("aggregated_output")
+                if not isinstance(output, str):
+                    warn(unrecognized_warning("codex", str(kind)))
+                    output = None
+            named: tuple[str, ...] = ()
             verdict = reviews_access(
                 reviews_dir=paths.output.parent,
                 temp_dir=paths.temp_dir,
                 cwd=workdir,
-                command=unwrap_shell(command) if isinstance(command, str) else None,
+                command=script,
                 output=output,
             )
         elif kind == "file_change":
             changes = item.get("changes")
-            named = [
+            script = None
+            named = tuple(
                 change["path"]
                 for change in (changes if isinstance(changes, list) else ())
                 if isinstance(change, dict) and isinstance(change.get("path"), str)
-            ]
+            )
             verdict = reviews_access(
                 reviews_dir=paths.output.parent,
                 temp_dir=paths.temp_dir,
@@ -387,25 +592,24 @@ def _reaches_reviews(args: GateArgs, paths: GatePaths, events: list[dict]) -> bo
             )
         else:
             continue
-        if verdict.ambiguous:
-            append_log(paths.log, ambiguous_warning("codex", str(kind)))
+        key = (str(item.get("id")), kind, script, named)
+        if verdict.ambiguous and (*key, "ambiguous") not in logged:
+            logged.add((*key, "ambiguous"))
+            warn(ambiguous_warning("codex", str(kind)))
         if verdict.named or verdict.observed:
-            how = "named" if verdict.named else "showed"
-            append_log(
-                paths.log,
-                f"ReviewScope: out-of-scope access on the codex lane: a {kind} "
-                f"item {how} a path under reviews/ outside the run temp directory",
-            )
             reached = True
-    return reached
+            how = "named" if verdict.named else "showed"
+            if (*key, how) not in logged:
+                logged.add((*key, how))
+                warn(
+                    f"ReviewScope: out-of-scope access on the codex lane: a {kind} "
+                    f"item {how} a path under reviews/ outside the run temp "
+                    "directory",
+                )
+    return reached, faults[0] if faults else None, malformed
 
 
-def _raw_model_unsupported(raw_out: Path) -> bool:
-    content = (
-        read_bounded(raw_out, MAX_STREAM_BYTES).decode("utf-8")
-        if raw_out.exists()
-        else ""
-    )
+def _model_unsupported(content: str) -> bool:
     return bool(
         re.search(
             r"model is not supported when using Codex with a ChatGPT account"

@@ -11,14 +11,14 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal
 
 from heddle.gate.cli import GateArgs
-from heddle.gate.input_navigation import optional_report_files
 from heddle.gate.results import bind_review_invocation, canonical_json
 from heddle.gate.types import GateContext, PreparedGateRun
 from heddle.io.process import (
@@ -178,6 +178,20 @@ def reviews_dir(ctx: GateContext) -> Path:
     if ctx.workspace_dir is not None:
         return ctx.workspace_dir / "reviews"
     return ctx.repo_root / "plans"
+
+
+def reserved_attempt_dir(ctx: GateContext, cli: str) -> Path:
+    """The attempt directory a preview measures with: the real review
+    directory and temporary prefix, with eight placeholder characters where
+    the launch draws its random name."""
+    name = gate_output_basename(
+        ctx.gate_type.name,
+        ctx.milestone if ctx.gate_type.milestone_output_naming else None,
+        cli,
+    )
+    if ctx.workspace_dir is None:
+        name = f"{ctx.feature}.{name}"
+    return reviews_dir(ctx).resolve() / f"{name}.tmp.{'0' * 8}"
 
 
 def gate_artifact_location(ctx: GateContext, args: GateArgs) -> tuple[Path, str]:
@@ -438,20 +452,38 @@ def write_report_marker(
     atomic_write_text(directory / REPORTS_PENDING, canonical_json(data).decode())
 
 
-def _report_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]]:
-    for number, report in enumerate(prepared.prior_reviews, start=1):
-        for name, data in optional_report_files(number, report.content.encode()):
-            yield report.run_id, name, data
+def _private_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]]:
+    """Each frozen private file in delivery order with its planned label,
+    so a failure names the original report run or the collection it serves."""
+    inputs = prepared.review_inputs
+    if inputs is None:
+        return
+    for name, data in inputs.files.items():
+        yield inputs.labels[name], name, data
 
 
 def publish_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
-    """Write only generated filenames in this attempt's newly created directory."""
-    for source, name, data in _report_files(prepared):
+    """Write only generated filenames in this attempt's newly created directory.
+
+    A failed write names its file and error, then each file written before it
+    that is now damaged or missing. Files never written are not checked.
+    """
+    written = 0
+    for source, name, data in _private_files(prepared):
         try:
             with (paths.temp_dir / REPORTS_DIR / name).open("xb") as stream:
                 stream.write(data)
         except OSError as error:
-            raise OSError(f"{source} ({name}): {error}") from error
+            failure = f"{source} ({name}): {error}"
+            if written:
+                try:
+                    verify_optional_reports(
+                        paths, prepared, staged=False, written=written
+                    )
+                except OptionalReportError as damage:
+                    failure = f"{failure}. {damage}"
+            raise OSError(failure) from error
+        written += 1
 
 
 def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
@@ -461,27 +493,97 @@ def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
             raise ValueError(f"{label} changed ({path.name})")
 
 
+# A staged launch file: its path, its planned bytes and the label a failure names.
+type StagedInput = tuple[Path, bytes, str]
+
+
+def _staged_failures(inputs: Iterable[StagedInput]) -> list[tuple[str, Exception]]:
+    found: list[tuple[str, Exception]] = []
+    for path, expected, label in inputs:
+        try:
+            verify_staged_input(path, expected, label)
+        except ValueError as error:
+            found.append((str(error), error))
+        except OSError as error:
+            found.append((f"{label} ({path.name}): {error.strerror or error}", error))
+    return found
+
+
+def staged_input_failures(inputs: Iterable[StagedInput]) -> list[str]:
+    """Check each staged file on its own and name every one that differs."""
+    return [message for message, _ in _staged_failures(inputs)]
+
+
+def verify_staged_inputs(inputs: Iterable[StagedInput]) -> None:
+    """Check each staged file on its own, then raise one failure naming every
+    one that differs. A single failure is raised exactly as that file's check
+    raised it. Several are joined in an OSError when any could not be read,
+    else in a ValueError."""
+    found = _staged_failures(inputs)
+    if not found:
+        return
+    if len(found) == 1:
+        raise found[0][1]
+    message = ". ".join(text for text, _ in found)
+    if any(isinstance(error, OSError) for _, error in found):
+        raise OSError(message)
+    raise ValueError(message)
+
+
 def verify_optional_reports(
-    paths: GatePaths, prepared: PreparedGateRun, *, staged: bool = True
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    *,
+    staged: bool = True,
+    pointers: Iterable[StagedInput] = (),
+    written: int | None = None,
 ) -> None:
-    """Compare every piece and pointer with its frozen source, including unread ones."""
+    """Compare every piece and pointer with its frozen source, including unread ones.
+
+    Each expected name is checked on its own against the frozen bytes, never
+    through another file's contents, so one failure names every damaged or
+    missing file: the staged prompt, a lane's ``pointers`` and each private
+    file. Only an attempt directory replaced by a link stops first. A private
+    directory that cannot be opened, such as a missing one or a replacement
+    link, is named beside the staged files and never traversed. ``written``
+    limits the private files to that many first ones, those a failed
+    publication had already written.
+    """
     if prepared.optional_root_offset is None:
         return
-    with (
-        optional_report_operation(),
-        open_report_directory(paths.temp_dir) as directory,
-    ):
-        if staged:
-            verify_staged_input(
-                paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"
-            )
-        for source, name, data in _report_files(prepared):
-            try:
-                with open_report_file(directory, name) as stream:
-                    if stream.read(len(data) + 1) != data:
-                        raise OSError("bytes differ from the frozen source")
-            except OSError as error:
-                raise OSError(f"{source} ({name}): {error}") from error
+    with optional_report_operation():
+        if paths.temp_dir.is_symlink():
+            raise OSError("the attempt directory was replaced by a link")
+        prompt: tuple[StagedInput, ...] = (
+            (paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"),
+        )
+        failures = staged_input_failures((*(prompt if staged else ()), *pointers))
+        failures += _private_failures(paths.temp_dir, prepared, written)
+        if failures:
+            raise OSError(". ".join(failures))
+
+
+def _private_failures(
+    temp_dir: Path, prepared: PreparedGateRun, written: int | None
+) -> list[str]:
+    """Each private file that differs from its frozen source, or the private
+    directory itself when it cannot be opened safely."""
+    failures: list[str] = []
+    try:
+        with open_report_directory(temp_dir) as directory:
+            files = _private_files(prepared)
+            for source, name, data in (
+                files if written is None else islice(files, written)
+            ):
+                try:
+                    with open_report_file(directory, name) as stream:
+                        if stream.read(len(data) + 1) != data:
+                            raise OSError("bytes differ from the frozen source")
+                except OSError as error:
+                    failures.append(f"{source} ({name}): {error}")
+    except OSError as error:
+        failures.append(f"private report directory ({REPORTS_DIR}): {error}")
+    return failures
 
 
 @contextmanager
@@ -559,8 +661,11 @@ def publish_review_result(
     )
     # Publication is the first durable evidence of the original integrity
     # check. An interruption before this point must leave the marker intact.
+    # Private files that cleanup left behind keep it too, so a recovery can
+    # bind them to this publication. Recovery performs every binding check.
     try:
-        (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
+        if not os.path.lexists(paths.temp_dir / REPORTS_DIR):
+            (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
     except OSError as error:
         # The result is durable. Inventory the marker with its other scratch.
         warnings += (f"could not clear the report attempt marker: {error}",)

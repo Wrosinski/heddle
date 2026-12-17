@@ -30,12 +30,12 @@ baseline is independent of the checkout path: each was observed equal under two
 differently named temporary roots. The fix replaced it with normalization of
 Heddle-generated path labels only.
 
-AC-23 survivor pins: each Codex preparation decision (navigation, local
-instructions for the four gates, milestone insertion and construction) and
-Claude runs reproduce their recorded preparation byte for byte through the
-refactor and the fix. Each pin holds the effective digest, review basis, input
-hash and the exact replay text: the SHA-256 of the provider stdin, the exact
-system text, and the ordered runtime sections by first line and SHA-256.
+AC-23 survivor pins: replay the historical launch with its recorded manifest,
+and check the new private-input delivery separately. Both preserve the same
+review basis, system prompt and lane selection. Each pin holds the effective
+digest, review basis, input hash and the exact replay text. This includes
+the SHA-256 of the provider stdin, the exact system text, and ordered runtime
+sections by first line and SHA-256.
 
 AC-22 discriminators, red until the fix:
 
@@ -394,6 +394,73 @@ PINS: dict[str, Pin] = {
     ),
 }
 
+
+def _current(pin: Pin, effective: str, exact: str, stdin: str, manifest: str) -> Pin:
+    """Only the runtime manifest and identities derived from it may change."""
+    return replace(
+        pin,
+        identity=Identity(effective, pin.identity.basis, exact),
+        stdin_sha256=stdin,
+        sections=tuple(
+            (label, manifest if label == RUNTIME_MANIFEST else digest)
+            for label, digest in pin.sections
+        ),
+    )
+
+
+# Recorded 2026-12-17 on the same hosts with conditional name-bound guidance.
+CURRENT_PINS = {
+    "claude-milestone-review": _current(
+        PINS["claude-milestone-review"],
+        "150eba794142b74a4a4c513f95a061b02f36e0272e0851d8e83779527463b3ba",
+        "96c29201053a34a30a18d5c449890c599064344cd104d3e8bbff7ddc49fd5542",
+        "6c1f13296c8c186e85d24510300010c7faff6fa110367ec264dab7958896be13",
+        "d17b67f36bb58c36b1becc4144727567eec3ce2c4db43d654a157e8a27171480",
+    ),
+    "claude-review-test-scaffolding": _current(
+        PINS["claude-review-test-scaffolding"],
+        "1254737be140b7db3c875fad495ee0293a2b6d42c30c51a5f80401b133c9d211",
+        "078d44715a7efc549ac1cc311045cfee6a54940b247f1dea7c54b428ecab7b30",
+        "affe81cf21c9f01d192703627cfe1c5d2a25f400b7eb1e05591acad286e6281f",
+        "a3dea25114f3396a3b459c8363391acaad6cef7f537b57614083314a83f5e78f",
+    ),
+    "codex-milestone-review": _current(
+        PINS["codex-milestone-review"],
+        "1888841d7db210e7f21e1cae57a1dad4c3c39b72940280d163483da952ea6825",
+        "31594f77ec2a47e63d8c964c0134f1f41caa6ce87d9afcb33411fbedf8f543c1",
+        "983558be7f16e25e5d0f203dd6acbe9fa28e590680417b50972b6e62c9ae1202",
+        "ff12bd0e4cfcef990405c613032f6c9040947e2b0f6ebd193c7f4b0ca3fca9bb",
+    ),
+    "codex-navigation": _current(
+        PINS["codex-navigation"],
+        "4ad81b4379739aa862e7e28f05f48c226ec967cc8816c8588ac6f49a2266896e",
+        "5167228fd6a9025b4cf12dd3cc4e3c4c592092e82605e8b1b12e46be3e4a9b09",
+        "54e37019d6e79afd164d1c60cf499103a0843c8e278a9ba9a301717c80de4806",
+        "ff12bd0e4cfcef990405c613032f6c9040947e2b0f6ebd193c7f4b0ca3fca9bb",
+    ),
+    "codex-plan-review": _current(
+        PINS["codex-plan-review"],
+        "dc921eb011d3085a56d6ca8dcc9a1cb0455f29e33c9809ff832c98ba565a8f17",
+        "9b46a6b410c4118fab6e8dfd175b255e9d3e06407a19181508155adad16ff784",
+        "8f699f129827c13c2b7ef51d379ea3c6f2ae7a76aa96886908a3ec87eafdd1cb",
+        "980940d8994899f5cdadc308ece2518132e2b905b148f5427aef58289b14c5f9",
+    ),
+    "codex-review-test-scaffolding": _current(
+        PINS["codex-review-test-scaffolding"],
+        "b09e081dfed20804e56f7dbb41677e7cf062dcdf2cde8fd171790d0557b5b011",
+        "b2e3b7e235c5a469e07111102c9aa20fb54156af957da58dba17802c24f58db2",
+        "cb58f53179e410fe088101e6ba06dc5fc045d6a56b3042e2ab3147d521e61734",
+        "a3dea25114f3396a3b459c8363391acaad6cef7f537b57614083314a83f5e78f",
+    ),
+    "codex-spec-review": _current(
+        PINS["codex-spec-review"],
+        "5891f3486183b6c254e0dfa7260b248113bc14881fa608ed822242d859199978",
+        "ffe600f6567dbdfdb3fc5f802b955a878667e0a156747a7c6f9d45ac145d617f",
+        "46213ff9015c1a18a52cb3ef7bf3d37c2627fe9de41c454ffbb1e51684106096",
+        "cbf33722dc7a07d842daa5a0675afd1641a4305f96fde788bade52d374d21051",
+    ),
+}
+
 # AC-22 baseline, recorded 2026-11-24 at da1cffe: the milestone review whose
 # prepared diff carries the absolute checkout path in a source body and a
 # test-file body (`_checkout_bodies`).
@@ -439,7 +506,7 @@ AFFECTED = {
         MILESTONE,
         PRIMARY,
         AC22_CODEX_BASELINE,
-        PINS[AC22_CLAUDE_BASELINE_FIXTURE].identity,
+        CURRENT_PINS[AC22_CLAUDE_BASELINE_FIXTURE].identity,
         1,
         "MR-I1",
     ),
@@ -569,6 +636,50 @@ def _observe(prepared) -> Pin:
             (section.split("\n", 1)[0], _sha256(section))
             for section in prepared.runtime_sections
         ),
+    )
+
+
+def _historical_pin(ctx, prepared, role: str) -> Pin:
+    """Replay the original first round with its frozen pre-index manifest."""
+    from heddle.gate.input_navigation import NAVIGATION_POLICY
+    from heddle.gate.preparation import encode_gate_manifest
+    from heddle.gate.results import canonical_json
+
+    path = Path(__file__).parents[1] / "fixtures/review-session-inputs-v1.json"
+    manifest = json.loads(path.read_bytes())["lane_manifests"][role]
+    sections = tuple(
+        manifest if section.startswith(RUNTIME_MANIFEST) else section
+        for section in prepared.runtime_sections
+    )
+    stdin = "\n\n".join(
+        section for section in (prepared.prompt.transport.stdin, *sections) if section
+    ).strip()
+    if prepared.transport.stdin.startswith(NAVIGATION_POLICY + "\n\n"):
+        stdin = NAVIGATION_POLICY + "\n\n" + stdin
+    effective = hashlib.sha256(
+        canonical_json({"system": prepared.transport.system, "stdin": stdin})
+    ).hexdigest()
+    assert (
+        not ctx.prior_completed_runs
+        and not ctx.prior_decisions
+        and not ctx.prior_review_artifacts
+    )
+    records = (
+        ("domain", b"heddle.gate-input/v4"),
+        ("review_basis_hash", prepared.review_basis_hash.encode()),
+        ("effective_prompt_sha256", effective.encode()),
+        ("prior_completed_runs", b"0"),
+        ("decisions", b"[]"),
+        ("reviewer_slot", ctx.reviewer_slot.encode()),
+        ("document_review_context", ctx.document_review_context.encode()),
+    )
+    old_id = hashlib.sha256(encode_gate_manifest(records)).hexdigest()
+    return Pin(
+        Identity(effective, prepared.review_basis_hash, old_id),
+        stdin.startswith(NAVIGATION_POLICY + "\n\n"),
+        _sha256(stdin),
+        prepared.transport.system,
+        tuple((s.split("\n", 1)[0], _sha256(s)) for s in sections),
     )
 
 
@@ -864,9 +975,7 @@ def _pin_diff(observed: Pin, pinned: Pin) -> dict[str, tuple]:
 def test_ac23_survivor_prepared_identity_and_replay_text_equal_the_recorded_pin(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Survivor pin (AC-23): the prepared identities and replay text equal the
-    preparation recorded before the capability-table refactor and the
-    checkout-path fix, byte for byte."""
+    """Replay the old preparation byte for byte and pin current delivery."""
     fixture = FIXTURES[name]
     host = _host(tmp_path, monkeypatch, fixture.role, large=fixture.large)
     _context, prepared = _prepare(host, fixture.role, fixture.slot)
@@ -877,7 +986,10 @@ def test_ac23_survivor_prepared_identity_and_replay_text_equal_the_recorded_pin(
         f"FAIL AC-23 {name}: Codex preparation decisions taken "
         f"{sorted(_decisions(prepared))}, expected {sorted(fixture.decisions)}"
     )
-    differences = _pin_diff(_observe(prepared), PINS[name])
+    legacy = _historical_pin(_context, prepared, fixture.role)
+    assert legacy == PINS[name], _pin_diff(legacy, PINS[name])
+    assert prepared.review_basis_hash == legacy.identity.basis
+    differences = _pin_diff(_observe(prepared), CURRENT_PINS[name])
     assert not differences, f"FAIL AC-23 {name}: (observed, pinned) {differences}"
 
 
@@ -996,7 +1108,11 @@ def test_ac22_survivor_claude_milestone_review_embeds_no_diff_and_keeps_its_iden
     assert host.as_posix() in prepared.diff_text, "fixture lost its checkout bodies"
     assert "data/input.json" not in prepared.transport.stdin
     assert host.as_posix() not in prepared.transport.stdin
-    assert _observe(prepared) == PINS[AC22_CLAUDE_BASELINE_FIXTURE], (
+    assert (
+        _historical_pin(_context, prepared, MILESTONE)
+        == PINS[AC22_CLAUDE_BASELINE_FIXTURE]
+    )
+    assert _observe(prepared) == CURRENT_PINS[AC22_CLAUDE_BASELINE_FIXTURE], (
         "FAIL AC-22: the Claude identities differ from the recorded baseline"
     )
 
@@ -1194,8 +1310,8 @@ def test_ac22_recovery_reruns_a_member_whose_input_or_effective_digest_alone_dif
     host = _host(tmp_path, monkeypatch, MILESTONE)
     other = SECONDARY if slot == PRIMARY else PRIMARY
     pinned = {
-        PRIMARY: PINS["codex-milestone-review"].identity,
-        SECONDARY: PINS["claude-milestone-review"].identity,
+        PRIMARY: CURRENT_PINS["codex-milestone-review"].identity,
+        SECONDARY: CURRENT_PINS["claude-milestone-review"].identity,
     }
     changed = replace(
         pinned[slot], **{signal: _sha256(f"published before landing: {signal}")}
@@ -1216,7 +1332,7 @@ def test_ac22_recovery_reuses_a_current_publication_beside_a_stale_one(
     outputs would refuse the batch for reconciliation.
     """
     host = _host(tmp_path, monkeypatch, MILESTONE)
-    pinned = PINS["codex-milestone-review"].identity
+    pinned = CURRENT_PINS["codex-milestone-review"].identity
     _publish(
         host,
         MILESTONE,
@@ -1224,7 +1340,9 @@ def test_ac22_recovery_reuses_a_current_publication_beside_a_stale_one(
         replace(pinned, input=_sha256("published before landing: input")),
     )
     _publish(host, MILESTONE, PRIMARY, pinned)
-    _publish(host, MILESTONE, SECONDARY, PINS["claude-milestone-review"].identity)
+    _publish(
+        host, MILESTONE, SECONDARY, CURRENT_PINS["claude-milestone-review"].identity
+    )
     result, calls = _recover(monkeypatch)
     assert result.ok, result.to_envelope()
     assert calls == [], "FAIL AC-22: a current publication was not reused"
@@ -1396,7 +1514,7 @@ def test_ac22_recovery_still_refuses_a_publication_whose_launch_only_failed(
         host,
         MILESTONE,
         PRIMARY,
-        PINS["codex-milestone-review"].identity,
+        CURRENT_PINS["codex-milestone-review"].identity,
         reviewer_slot=SECONDARY,
     )
     before = state_path.read_bytes()
@@ -1473,7 +1591,7 @@ def test_ac22_survivor_recovery_still_refuses_any_other_binding_mismatch(
         host,
         MILESTONE,
         PRIMARY,
-        PINS["codex-milestone-review"].identity,
+        CURRENT_PINS["codex-milestone-review"].identity,
         **binding,
     )
     before = state_path.read_bytes()
@@ -1530,7 +1648,7 @@ def test_ac22_recovery_refuses_a_changed_identity_beside_another_binding_mismatc
             )
         },
     }[mismatch]
-    pinned = PINS["codex-milestone-review"].identity
+    pinned = CURRENT_PINS["codex-milestone-review"].identity
     _publish(host, MILESTONE, PRIMARY, replace(pinned, input=_CHANGED_INPUT), **binding)
     before = state_path.read_bytes()
     result, calls = _recover(monkeypatch)
@@ -1591,7 +1709,7 @@ def test_ac22_recovery_reruns_a_member_whose_capture_carries_a_changed_identity(
     refuse the batch.
     """
     host = _host(tmp_path, monkeypatch, MILESTONE)
-    pinned = PINS["codex-milestone-review"].identity
+    pinned = CURRENT_PINS["codex-milestone-review"].identity
     _publish(
         host,
         MILESTONE,
@@ -1599,7 +1717,9 @@ def test_ac22_recovery_reruns_a_member_whose_capture_carries_a_changed_identity(
         replace(pinned, input=_CHANGED_INPUT),
         outcome=_capture_outcome,
     )
-    _publish(host, MILESTONE, SECONDARY, PINS["claude-milestone-review"].identity)
+    _publish(
+        host, MILESTONE, SECONDARY, CURRENT_PINS["claude-milestone-review"].identity
+    )
     reviews = host / "plans" / V7_FEATURE / "reviews"
     captures = sorted(reviews.glob("*.capture.json"))
     assert len(captures) == 1, "fixture lost its capture"
@@ -1633,7 +1753,7 @@ def test_ac22_recovery_lets_the_next_round_run_past_a_capture_recorded_launch_le
     finding_id = AFFECTED["codex-milestone-diff"].finding_id
     host = _host(tmp_path, monkeypatch, MILESTONE)
     state_path = host / "plans" / V7_FEATURE / "state.yaml"
-    pinned = PINS["codex-milestone-review"].identity
+    pinned = CURRENT_PINS["codex-milestone-review"].identity
     _publish(host, MILESTONE, PRIMARY, replace(pinned, input=_CHANGED_INPUT))
     left = sorted((host / "plans" / V7_FEATURE / "reviews").glob("*.review.json"))
     assert len(left) == 1, "fixture lost its leftover"
@@ -1694,7 +1814,7 @@ def test_ac22_standalone_recovery_reruns_once_past_a_stale_capture(
     """
     host = _host(tmp_path, monkeypatch, MILESTONE)
     state_path = host / "plans" / V7_FEATURE / "state.yaml"
-    pinned = PINS["codex-milestone-review"].identity
+    pinned = CURRENT_PINS["codex-milestone-review"].identity
     _publish(
         host,
         MILESTONE,
@@ -1799,9 +1919,11 @@ def test_ac22_non_ascii_checkout_root_keeps_labels_relative_and_identities_equal
             f"docs/features/runtime/{V7_FEATURE}.md",
         ), labels
         identities.append(_observe(prepared).identity)
-    assert identities[0] == identities[1] == PINS["codex-milestone-review"].identity, (
-        "FAIL AC-22: identities differ under non-ASCII checkout roots"
-    )
+    assert (
+        identities[0]
+        == identities[1]
+        == CURRENT_PINS["codex-milestone-review"].identity
+    ), "FAIL AC-22: identities differ under non-ASCII checkout roots"
 
 
 def test_ac22_standalone_later_milestone_runs_past_a_superseded_capture(

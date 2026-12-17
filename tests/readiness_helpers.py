@@ -18,6 +18,7 @@ from tests.operational_model_helpers import (
     read,
     write,
 )
+from tests.review_session_input_helpers import manifest as runtime_manifest
 from tests.structured_review_helpers import (
     complete_scripted_prompt,
     native_providers,
@@ -124,12 +125,6 @@ def boundary_host(tmp_path, *, stage="implement", tier=2, enabled=None):
     (host / "src/example.py").write_text("VALUE = 7\n")
     (host / "src/other.py").write_text("OTHER = 7\n")
     return host, path
-
-
-def runtime_manifest(stdin):
-    marker = "===== BEGIN GATE RUNTIME MANIFEST =====\n"
-    tail = stdin.split(marker, 1)[1]
-    return json.JSONDecoder().raw_decode(tail)[0]
 
 
 def scripted_providers(monkeypatch, tmp_path, *, overrides=None, before_return=None):
