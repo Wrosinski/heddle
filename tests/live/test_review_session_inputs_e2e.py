@@ -266,6 +266,14 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
         )
         execution = live.run_trial(ctx, args, paths, prepared)
         trace = report["trace"]
+        if cli == "antigravity":
+            report["history"] = live.antigravity_history(
+                paths.raw_out.read_bytes(),
+                host,
+                prepared.transport.stdin,
+                targets[:1] + targets[2:] if case == "skip" else targets,
+                store=Path.home() / ".gemini/antigravity-cli",
+            )
         if execution.context is not None:
             report["context"] = asdict(execution.context)
         assert not trace["stream_failure"] and not trace["access_violations"]

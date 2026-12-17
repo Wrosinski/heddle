@@ -355,6 +355,14 @@ def test_ac11_harness_trial_fixture_reaches_real_adapter_once(
     validate_review(content, prepared)
     (call,) = calls
     assert control in call[1] and all(code not in call[1] for code in codes)
+    read = {
+        "antigravity": (
+            "one view_file call (recorded as read_file) with just the absolute path"
+        ),
+        "claude": "one Read with only the absolute file_path",
+        "codex": "one command of the form cat /absolute/path",
+    }[cli]
+    assert read in call[1] and "per selected file" in call[1]
     assert len(call[1].encode()) < 160000
     assert live.REVIEWERS[cli]["model"] in call[2]
 
@@ -1165,3 +1173,141 @@ def test_ac6_harness_fixture_names_cannot_supply_receipts(tmp_path):
     ]:
         with pytest.raises(AssertionError):
             check([_codex(cmd, "other", out)])
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_ac11_harness_history_confirms_observations_only(tmp_path, skip):
+    """D10. Require history for this probe, preserving zero downstream credit."""
+    import sqlite3
+
+    home = tmp_path / "synthetic-logs"
+    cwd = tmp_path / "trial"
+    cwd.mkdir()
+    session = "1ab978ac-1faf-4c62-89b5-e666eca7763e"
+    logs = home / "brain" / session / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    metadata = home / "conversations" / (session + ".db")
+    metadata.parent.mkdir()
+    prompt = "Private synthetic launch a0b2f3. Read the selected files only."
+    init = dict(event="init", conversation_id=session, init=dict(cwd=str(cwd)))
+    events = [init]
+    rows = [dict(step_index=0, type="USER_INPUT", status="DONE", content=prompt)]
+    targets = [
+        (cwd / "a", b"alpha\nx\n"),
+        (cwd / "b", b"beta"),
+        (cwd / "c", b"gamma\nx"),
+    ]
+    expected = targets[::2] if skip else targets
+    rendered = []
+    for i, (path, data) in enumerate(expected, start=1):
+        path.write_bytes(data)
+        lines = data.decode().splitlines()
+        count = len(lines)
+        render = "\n".join(f"{n}: {line}" for n, line in enumerate(lines, start=1))
+        if not data.endswith(b"\n"):
+            render += "\n(no newline at end of file)"
+        rendered.append(render.encode())
+        title = (
+            f"Created At: now\nCompleted At: now\nShowing lines 1-{count} of {count}\n"
+        )
+        rows.append(
+            dict(step_index=i, type="GENERIC", status="DONE", content=title + render)
+        )
+        info = dict(name="read_file", parameters=dict(Path=str(path)))
+        step = dict(step_index=i, step_type="tool", tool_name="read_file")
+        events.append(
+            dict(
+                event="step_update",
+                step_update=dict(step, state="ACTIVE", tool_info=info),
+            )
+        )
+        done = dict(info, output=f"{count} lines, {len(data)} bytes")
+        events.append(
+            dict(
+                event="step_update",
+                step_update=dict(step, state="DONE", tool_info=done),
+            )
+        )
+    rows.append(
+        dict(
+            step_index=len(rows),
+            type="PLANNER_RESPONSE",
+            status="DONE",
+            content="synthetic result",
+        )
+    )
+    rows.append(
+        dict(
+            step_index=len(rows),
+            type="GENERIC",
+            status="DONE",
+            content="synthetic structured answer",
+        )
+    )
+    events.append(dict(event="result", result=dict(status="SUCCESS")))
+
+    def jsonl(records):
+        return "".join(json.dumps(r) + "\n" for r in records).encode()
+
+    def inspect():
+        return live.antigravity_history(
+            jsonl(events), cwd, prompt, expected, store=home
+        )
+
+    full = logs / "transcript_full.jsonl"
+    short = logs / "transcript.jsonl"
+    short.write_bytes(
+        jsonl(
+            [
+                rows[0],
+                dict(rows[1], content="...", truncated_fields=["content"]),
+                *rows[2:],
+            ]
+        )
+    )
+    with sqlite3.connect(metadata) as conn:
+        conn.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+        conn.execute(
+            "INSERT INTO gen_metadata VALUES (1, ?)", (b"\x00".join(rendered),)
+        )
+    with pytest.raises((AssertionError, FileNotFoundError)):
+        inspect()
+    full.write_bytes(jsonl(rows))
+    checked = inspect()
+    assert checked["independent"] is False
+    assert checked["pieces"] == [live.digest(body) for _, body in expected]
+    assert checked["truncated"] == 1
+    assert checked["stored"] == len(expected)
+    exported = json.dumps(checked)
+    assert not any(
+        term in exported for term in (session, str(cwd), prompt, "alpha", "gamma")
+    )
+    for field, value in (
+        ("conversation_id", "../invalid"),
+        ("init", dict(cwd=str(tmp_path))),
+    ):
+        previous = init[field]
+        init[field] = value
+        with pytest.raises(AssertionError):
+            inspect()
+        init[field] = previous
+    for pos in (0, 1):
+        full.write_bytes(
+            jsonl(
+                [
+                    dict(row, content="unrelated") if i == pos else row
+                    for i, row in enumerate(rows)
+                ]
+            )
+        )
+        with pytest.raises(AssertionError):
+            inspect()
+    full.write_bytes(jsonl(rows))
+    short.write_bytes(jsonl([*rows[:1], dict(rows[1], content="conflict"), *rows[2:]]))
+    with pytest.raises(AssertionError):
+        inspect()
+    short.write_bytes(jsonl(rows))
+    with sqlite3.connect(metadata) as conn:
+        conn.execute("UPDATE gen_metadata SET data=?", (rendered[0],))
+    with pytest.raises(AssertionError):
+        inspect()
