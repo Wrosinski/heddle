@@ -93,6 +93,69 @@ def test_ac11_harness_effective_dispatch_uses_only_approved_profile(
         live.remaining(0, 61)
 
 
+@pytest.mark.parametrize("cli", ["claude", "codex", "antigravity"])
+def test_ac6_only_inspected_failed_retrieval_gets_one_replacement(tmp_path, cli):
+    source, replacement = tmp_path / "m2", tmp_path / "m2-recheck"
+    source.mkdir()
+    replacement.mkdir()
+    profile = dict(live.REVIEWERS[cli], version="v1")
+
+    def admit():
+        live.claim(
+            replacement, replacement.name, cli, "retrieve", profile, proof_id=None
+        )
+
+    with pytest.raises(AssertionError):
+        admit()
+    live.claim(source, source.name, cli, "retrieve", profile, proof_id=None)
+    claim = source / f"{cli}-retrieve.attempt"
+    result = claim.with_suffix(".json")
+    inspection = claim.with_suffix(".inspected")
+    saved = dict(
+        json.loads(claim.read_bytes()),
+        eligible=False,
+        inspection_required=True,
+        status="pending",
+        launches=1,
+        process_cleanup=True,
+    )
+
+    def save(**fields):
+        result.write_text(json.dumps({**saved, **fields}))
+        inspection.write_text(
+            json.dumps(
+                dict(
+                    process_cleanup=True,
+                    filesystem_cleanup=True,
+                    claim_sha256=live.digest(claim.read_bytes()),
+                    result_sha256=live.digest(result.read_bytes()),
+                )
+            )
+        )
+
+    save(status="retrieved", eligible=True)
+    with pytest.raises(AssertionError):
+        admit()
+    save()
+    result.write_bytes(result.read_bytes() + b"\n")
+    with pytest.raises(AssertionError):
+        admit()
+    save()
+    inspection.unlink()
+    with pytest.raises(AssertionError):
+        admit()
+    save()
+    assert not list(replacement.iterdir())
+    if cli == "antigravity":
+        with pytest.raises(AssertionError):
+            admit()
+        return
+    admit()
+    with pytest.raises(FileExistsError):
+        admit()
+    assert live.read_case(source, cli, "retrieve") == saved
+
+
 @pytest.mark.parametrize("failure", ["clipped", "no-channel", "timeout", "lost"])
 def test_ac11_harness_no_retries_or_escalation_after_stop(tmp_path, failure):
     """A spent launch is not new quota when the test process restarts."""
@@ -802,11 +865,11 @@ def test_ac6_harness_interleaved_workspace_and_long_report(tmp_path):
         *pair("Read", "config", dict(file_path=str(config)), "test"),
     ]
 
-    def check(body, workspace):
+    def check(body, workspace, **params):
         raw = b"\n".join(
             first
             + workspace
-            + pair("Read", "receipt", dict(file_path=str(chosen)), body)
+            + pair("Read", "receipt", dict(file_path=str(chosen), **params), body)
         )
         live.directed_tools(
             "claude",
@@ -835,6 +898,32 @@ def test_ac6_harness_interleaved_workspace_and_long_report(tmp_path):
     check("1\t" + text, others)
     with pytest.raises(AssertionError, match="unusable navigation"):
         check("1\t" + text + "\n2\t", others)
+
+    # A lookup can request just the rows surrounding a late entry. Only
+    # the exact named range containing the complete receipt is usable.
+    chosen.write_text("before\nreceipt c521.\nafter\n")
+    rows = "2\treceipt c521.\n3\tafter"
+    for params, body in (
+        (dict(offset=1, limit=2), rows),
+        (dict(offset=2, limit=3), rows),
+        (dict(offset=2, limit=2), rows.replace("3\t", "4\t")),
+        (dict(offset=2, limit=2), rows.replace("after", "unknown")),
+        (dict(offset=2, limit=2), rows.replace("c521.", "c5219.")),
+        (dict(offset=2, limit=2), rows.replace("2\t", "").replace("3\t", "")),
+        (dict(offset=2, limit=True), "2\treceipt c521."),
+        (dict(offset=2.0, limit=2), rows),
+        (dict(offset=0, limit=2), rows),
+        (dict(offset=2, limit=0), rows),
+        (dict(offset=2, limit=2, unknown=True), rows),
+        (dict(offset=1, limit=1), "1\tbefore"),
+    ):
+        with pytest.raises(AssertionError, match="unusable navigation"):
+            check(body, others, **params)
+    check(rows, others, offset=2, limit=2)
+    check("2\treceipt c521.", others, offset=2, limit=1)
+    check(rows + "\n4\t", others, offset=2)
+    check("1\tbefore\n2\treceipt c521.", others, limit=2)
+    chosen.write_text(text)
     # A legitimate private read does not authorize an outside experiment.
     for command in ("git diff HEAD -- tests/check.py", "python3 -B tests/check.py"):
         with pytest.raises(AssertionError):

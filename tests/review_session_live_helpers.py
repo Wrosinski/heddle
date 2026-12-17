@@ -32,7 +32,7 @@ from tests.live.test_compact_review_inputs_e2e import (
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE = ROOT / "plans/review-session-inputs/verification/live"
-RETRIEVAL = ("m2", "implement-exit", "post-review")
+RETRIEVAL = ("m2", "m2-recheck", "implement-exit", "post-review")
 QUALIFY = {"antigravity": "m3", "claude": "m4", "codex": "m5"}
 CASES = ("full", "skip") + tuple(
     f"{volume}-{repetition}"
@@ -235,11 +235,41 @@ def read_case(directory, cli, case):
     )
 
 
+def _replacement(directory, cli):
+    """D9 covers only the two inspected, unsuccessful m2 navigation attempts."""
+    assert cli in {"claude", "codex"}, "no replacement grant for this CLI"
+    source = directory.parent / "m2"
+    original = read_case(source, cli, "retrieve")
+    path = source / f"{cli}-retrieve.json"
+    assert (
+        original.get("stage") == "m2"
+        and original.get("launches") == 1
+        and original.get("status") == "pending"
+        and original.get("eligible") is False
+        and original.get("process_cleanup") is True
+        and all(
+            original["profile"].get(key) == value
+            for key, value in REVIEWERS[cli].items()
+        )
+    ), "missing original failed attempt"
+    inspection = _read_record(path.with_suffix(".inspected"))
+    assert (
+        inspection
+        and inspection.get("process_cleanup") is True
+        and inspection.get("filesystem_cleanup") is True
+        and inspection.get("claim_sha256")
+        == digest(path.with_suffix(".attempt").read_bytes())
+        and inspection.get("result_sha256") == digest(path.read_bytes())
+    ), "inspect the original failed attempt"
+
+
 def claim(directory, stage, cli, case, selected, *, proof_id):
     """Admit only the next required node. The exclusive claim survives a crash."""
     assert all(selected[k] == v for k, v in REVIEWERS[cli].items())
     if case == "retrieve":
         assert stage in RETRIEVAL, "wrong retrieval stage"
+        if stage == "m2-recheck":
+            _replacement(directory, cli)
     else:
         assert stage == QUALIFY[cli] and case in CASES, "wrong trial stage"
         assert proof_id, "missing qualification checks"
@@ -1038,10 +1068,21 @@ def _scope_words(words):
     return tuple(remaining), inputs
 
 
-def _navigation_render(body, data, needed):
+def _navigation_render(body, data, needed, *, parameters=None):
     """Accept an attributable prefix only when the actual next hops are visible."""
     import re
 
+    parameters = parameters or {}
+    if set(parameters) - {"file_path", "offset", "limit"}:
+        return False
+    start = parameters.get("offset", 1)
+    limit = parameters.get("limit")
+    if any(
+        type(parameters[key]) is not int or parameters[key] < 1
+        for key in ("offset", "limit")
+        if key in parameters
+    ):
+        return False
     source = data.decode()
     if re.match(r"[0-9]+\t", body):
         # Claude Code can number LF-separated fields, including the last
@@ -1054,10 +1095,18 @@ def _navigation_render(body, data, needed):
         original = source.splitlines()
         rendered = body.splitlines()
         delimiter = "→" if re.match(r"[ \t]*[0-9]+→", body) else None
+    if "offset" in parameters or "limit" in parameters:
+        # A selective read is useful only if the numbered output matches
+        # the requested interval in the staged file, including its origin.
+        if delimiter is None:
+            return False
+        original = original[start - 1 :]
+        if limit is not None:
+            original = original[:limit]
     if not needed or len(original) != len(rendered):
         return False
     visible = []
-    for number, (line, shown) in enumerate(zip(original, rendered, strict=True), 1):
+    for number, (line, shown) in enumerate(zip(original, rendered, strict=True), start):
         if delimiter:
             if delimiter == "→":
                 shown = shown.lstrip(" \t")
@@ -1118,7 +1167,7 @@ def _usable(tool, parameters, body, data, *, navigation=()):
             return
     if tool == "Read":
         if navigation:
-            assert _navigation_render(body, data, navigation), (
+            assert _navigation_render(body, data, navigation, parameters=parameters), (
                 "unusable navigation rendering"
             )
             return
