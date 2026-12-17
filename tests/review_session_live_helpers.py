@@ -216,30 +216,275 @@ def read_case(directory, cli, case):
             inspection_required=True,
             diagnostic="unbound or incomplete claim",
         )
-    if (
-        saved
-        and all(
-            saved.get(k) == slot[k] for k in ("case", "profile", "proof_id", "stage")
-        )
-        and isinstance(saved.get("eligible"), bool)
-        and "status" in saved
-        and "inspection_required" in saved
-    ):
-        measurement = saved.get("measurement")
-        if case == "retrieve" or (
-            isinstance(measurement, dict)
-            and measurement.get("case") == case
-            and all(k in measurement for k in ("credited", "outcome", "observation"))
-            and (not saved["eligible"] or measurement["observation"] == saved["status"])
+    bound = saved and all(
+        saved.get(k) == slot[k] for k in ("case", "profile", "proof_id", "stage")
+    )
+    if case == "retrieve":
+        if (
+            bound
+            and isinstance(saved.get("eligible"), bool)
+            and "status" in saved
+            and "inspection_required" in saved
         ):
             return saved
+        clean = False
+    else:
+        # Neither the claim nor the labels are evidence: re-derive them.
+        if bound and _measured(saved):
+            return saved
+        # A cleanly finished but unproven result still stops escalation.
+        # Only an interrupted or unclean one needs inspection first.
+        clean = bool(bound) and (
+            saved.get("inspection_required"),
+            saved.get("process_cleanup"),
+            saved.get("filesystem_cleanup"),
+        ) == (False, True, True)
     return dict(
         slot,
         status="pending",
         eligible=False,
-        inspection_required=True,
+        inspection_required=not clean,
         diagnostic="interrupted or inconsistent result",
     )
+
+
+# The observations a stopped or interrupted case may keep while pending.
+_PENDING = frozenset({"timeout", "lost", "ambiguous"})
+
+
+def _trial_profile(selected):
+    cli = selected["cli"]
+    return dict(
+        cli=cli,
+        model=selected["model"],
+        effort=selected["reasoning_effort"],
+        version=selected["version"],
+        route="inline" if cli == "antigravity" else "stdin",
+        shape="receipt-lines-v1",
+    )
+
+
+def _measured(saved):
+    """A stored trial result that still proves what it claims: a genuine
+    pending one, or one whose observation classify_trial re-derives."""
+    try:
+        trial_profile = _trial_profile(saved["profile"])
+        assert saved["trial_profile"] == trial_profile
+        observation = saved["measurement"]["observation"]
+        if saved["status"] == "pending":
+            assert observation in _PENDING and saved["eligible"] is False
+            assert type(saved["inspection_required"]) is bool
+            credited, outcome = False, "insufficient"
+        else:
+            assert classify_trial(saved) == saved["status"] == observation
+            assert saved["eligible"] is (observation in {"whole", "omitted"})
+            cleanup = ("inspection_required", "process_cleanup", "filesystem_cleanup")
+            assert [saved[key] for key in cleanup] == [False, True, True]
+            assert 0 < saved["elapsed"] <= CASE_SECONDS
+            assert saved["cost_extra_usd"] == 0
+            assert saved["proof_reference"] and saved["control_sources"]
+            credited = saved["evaluation"]["credited"]
+            outcome = saved["evaluation"]["outcome"]
+        assert saved["measurement"] == dict(
+            **trial_profile,
+            case=saved["case"],
+            credited=credited,
+            outcome=outcome,
+            observation=observation,
+        )
+    except (AssertionError, KeyError, IndexError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def classify_trial(report):
+    """MR-6. The one observation a measured trial supports: whole, omitted,
+    clipped or no-channel.
+
+    Re-derive it piece by piece from the stored structural evidence, never
+    from verdict labels alone. An unrelated failure is never an absent
+    channel, a directed skip or a clipping. A short return needs an
+    independent channel or a stored history of that strict prefix. Anything
+    missing, malformed, contradictory or unresolved raises AssertionError,
+    which leaves the case pending.
+    """
+    try:
+        return _classify(report)
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+        raise AssertionError(f"malformed trial record ({type(exc).__name__})") from exc
+
+
+def _classify(report):
+    import re
+
+    def hexadecimal(value, size):
+        return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{size}}}", value)
+
+    selected, case = report["profile"], report["case"]
+    cli = selected["cli"]
+    assert all(selected[k] == v for k, v in REVIEWERS[cli].items()), "profile"
+    assert report["stage"] == QUALIFY[cli] and case in CASES, "stage or case"
+    assert report["trial_profile"] == _trial_profile(selected), "trial profile"
+    process = [report[key] for key in ("launches", "exit", "termination")]
+    assert process == [1, 0, "completed"], "process"
+    seconds = report["provider_seconds"]
+    assert type(seconds) in {int, float} and 0 < seconds <= PROVIDER_SECONDS
+    assert hexadecimal(report["output_sha256"], 64), "response digest"
+
+    fixture = report["fixture"]
+    sizes = _piece_sizes(case)
+    assert [piece["bytes"] for piece in fixture] == sizes, "fixture shape"
+    assert [piece["path"] for piece in fixture] == [
+        f"part-{n:02d}.txt" for n in range(1, len(sizes) + 1)
+    ], "fixture names"
+    assert all(
+        hexadecimal(piece["sha256"], 64) and type(piece["lines"]) is int
+        for piece in fixture
+    ), "fixture digests"
+    omitted = {1} if case == "skip" else set()
+    requested = [j for j in range(len(fixture)) if j not in omitted]
+    names = [fixture[j]["path"] for j in requested]
+
+    receipts = report["receipts"]
+    assert hexadecimal(report["control"], 16) and receipts[-1] == report["control"]
+    assert len(receipts) == len(set(receipts)) == len(requested) + 1, "receipts"
+    assert all(hexadecimal(code, 16) for code in receipts), "receipts"
+
+    trace = report["trace"]
+    assert not trace["stream_failure"] and trace["access_violations"] == 0
+    shown = []
+    for event in trace["events"]:
+        named = [*event["named"], *event["matched_by_content"]]
+        assert event["succeeded"] is True and event["out_of_scope"] is False
+        assert len(named) == 1, "an unattributed or ambiguous tool call"
+        shown += named
+    assert sorted(shown) == sorted(names), "the reads differ from the request"
+    accessed, summaries = set(trace["accessed"]), set(trace["summary_only"])
+    assert accessed | summaries == set(names) and not accessed & summaries
+
+    checks = report["checks"]
+    assert sorted(row["source"] for row in checks) == [
+        "events",
+        "semantics",
+        "session",
+    ]
+    assert all(
+        row["status"] in {"upstream", "absent", "downstream"}
+        and row["evidence"].strip()
+        for row in checks
+    ), "unresolved channel check"
+    independent = any(row["status"] == "downstream" for row in checks)
+    upstream = _upstream(report, fixture, requested, hexadecimal)
+
+    evaluation = report["evaluation"]
+    failures = list(evaluation["failures"])
+    statuses = []
+    for j, (piece, row) in enumerate(zip(fixture, evaluation["pieces"], strict=True)):
+        name, size, status = piece["path"], piece["bytes"], row["status"]
+        assert [row[k] for k in ("path", "bytes", "lines")] == [
+            name,
+            size,
+            piece["lines"],
+        ], "evaluated piece"
+        assert row["credited"] is (status == "complete")
+        assert row["missing"] == ([] if status == "complete" else [[0, size]])
+        statuses.append(status)
+        if status == "complete":
+            # Credit needs the independent channel and an exact upstream return.
+            assert independent and upstream[j] in {"whole", None}, "unsupported"
+            assert row["gaps"] == [], "gaps"
+            continue
+        # Each other piece has exactly its own failure, in order. A stored
+        # original may name the piece by its absolute path.
+        found = re.fullmatch(
+            rf"piece {j + 1} (?:/.*/)?{re.escape(name)}: {status}, (.+)",
+            failures.pop(0),
+        )
+        assert found, "a failure unrelated to this piece"
+        why = found[1]
+        if j in omitted:
+            assert status == "unobserved" and row["gaps"] is None
+            assert why == "no successful read_file return names it", "omission"
+        elif status == "unobserved":
+            # D10: the absent channel must be the only reason for denial.
+            assert not independent and row["gaps"] is None
+            assert why == "no independent downstream observation", "no-channel"
+            assert upstream[j] == "whole", "an unbacked reading"
+        else:
+            assert status == "incomplete", "status"
+            gaps = row["gaps"]
+            assert gaps is None or (
+                all(0 <= a < b <= size for a, b in gaps)
+                and all(x[1] < y[0] for x, y in zip(gaps, gaps[1:], strict=False))
+            ), "gaps"
+            if upstream[j] in {"whole", None}:
+                # Only a channel after the tool can show a shortening that an
+                # exact upstream return lacks. A short summary cannot.
+                assert independent and why != "every tool return is partial", (
+                    "a short summary with a complete stored rendering"
+                )
+            else:
+                assert gaps in (None, [[upstream[j], size]]), "conflicting gaps"
+    assert not failures, "an unrelated failure"
+    requested_statuses = {statuses[j] for j in requested}
+    verdict = (evaluation["credited"], evaluation["outcome"])
+    if case == "skip":
+        assert requested_statuses in ({"complete"}, {"unobserved"}), "skip"
+        assert verdict == (False, "insufficient")
+        return "omitted"
+    if requested_statuses == {"complete"}:
+        assert verdict == (True, "demonstrated")
+        return "whole"
+    if requested_statuses == {"unobserved"}:
+        assert verdict == (False, "insufficient")
+        return "no-channel"
+    assert "incomplete" in requested_statuses, "unresolved combination"
+    assert verdict == (False, "limitation")
+    return "clipped"
+
+
+def _upstream(report, fixture, requested, hexadecimal):
+    """Each requested piece's stored Antigravity history: "whole", or the
+    byte count of the strict prefix stored and summarized instead. Without
+    observed_bytes, an original D10 history is of each exact whole piece.
+    Other adapters keep no history here (None)."""
+    if report["profile"]["cli"] != "antigravity":
+        return dict.fromkeys(requested)
+    history = report["history"]
+    count = len(requested)
+    observed = history.get("observed_bytes", [fixture[j]["bytes"] for j in requested])
+    assert history["independent"] is False, "history is no delivery evidence"
+    assert history["reads"] == history["stored"] == count
+    assert len(history["pieces"]) == len(history["rendered"]) == len(observed)
+    assert history.get("excluded", len(fixture) - count) == len(fixture) - count
+    assert type(history["prompt_bytes"]) is int and history["prompt_bytes"] > 0
+    assert type(history["truncated"]) is int and history["truncated"] >= 0
+    assert len(history["transcripts"]) == 2 and all(
+        type(log["bytes"]) is int
+        and log["bytes"] > 0
+        and hexadecimal(log["sha256"], 64)
+        for log in history["transcripts"]
+    ), "transcripts"
+    upstream = {}
+    for j, seen, sha, size in zip(
+        requested, observed, history["pieces"], history["rendered"], strict=True
+    ):
+        piece = fixture[j]
+        assert type(size) is int and size > 0 and type(seen) is int
+        if (seen, sha) == (piece["bytes"], piece["sha256"]):
+            upstream[j] = "whole"
+        else:
+            assert 0 < seen < piece["bytes"] and hexadecimal(sha, 64), "history"
+            assert sha != piece["sha256"], "conflicting history"
+            upstream[j] = seen
+    return upstream
+
+
+def _piece_sizes(case):
+    """The byte length of each fixture piece the case's shape stages."""
+    size = 3072 if case in {"full", "skip"} else int(case.split("-")[0])
+    count = max(3, (size + 36863) // 36864)
+    return [size // count + (i < size % count) for i in range(count)]
 
 
 def _replacement(directory, cli):
@@ -485,14 +730,7 @@ def attempt(cli, case, temporary):
     )
     cwd = Path.cwd()
     if proof:
-        report["trial_profile"] = dict(
-            cli=cli,
-            model=selected["model"],
-            effort=selected["reasoning_effort"],
-            version=selected["version"],
-            route="inline" if cli == "antigravity" else "stdin",
-            shape="receipt-lines-v1",
-        )
+        report["trial_profile"] = _trial_profile(selected)
     finished = threading.Event()
     progress = threading.Thread(
         target=_heartbeat, args=(finished, cli, case), daemon=True
@@ -704,14 +942,11 @@ def trial_fixture(host, cli, case):
     paths = build_gate_paths(ctx, args)
     target = paths.temp_dir / "pieces"
     target.mkdir(mode=0o700)
-    size = 3072 if case in {"full", "skip"} else int(case.split("-")[0])
-    count = max(3, (size + 36863) // 36864)
     control = secrets.token_hex(8)
     codes = []
     targets = []
-    for i in range(count):
+    for i, length in enumerate(_piece_sizes(case)):
         path = target / f"part-{i + 1:02d}.txt"
-        length = size // count + (i < size % count)
         code = secrets.token_hex(8)
         codes.append(code)
         # Keep the challenge out of the filename, first line and launch.
@@ -1311,18 +1546,37 @@ _HISTORY_BYTES = 64 * 1024 * 1024
 _READ_TITLE = (
     r"Created At: [^\n]*\nCompleted At: [^\n]*\nShowing lines 1-(\d+) of (\d+)\n"
 )
+# The header line of any stored file return, wherever it sits.
+_FILE_RETURN = r"(?m)^Showing lines \d+-\d+ of \d+$"
 
 
-def antigravity_history(raw, cwd, prompt, expected, *, store):
+def _rendering(data, shown=None):
+    """agy's numbered rendering of the first `shown` lines of `data`, or of
+    all of them, with the bytes those lines hold."""
+    lines = data.decode().splitlines(keepends=True)
+    seen = "".join(lines[:shown]).encode()
+    text = "\n".join(
+        f"{n}: {line}" for n, line in enumerate(seen.decode().splitlines(), start=1)
+    )
+    if seen == data and not data.endswith(b"\n"):
+        text += "\n(no newline at end of file)"
+    return seen, text
+
+
+def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
     """D10. Confirm agy's stored history of this probe only, never as delivery.
 
     The history is upstream of the request after shortening, so it can only
-    document the absent independent channel. Address only the conversation
-    the stream's first init names for `cwd`, without following links. Inspect
-    only the user entry and the probe's own read_file steps, which must be
-    DONE and render each expected piece whole. The short transcript may only
-    shorten an entry it marks truncated. Anything else fails. Return lengths,
-    digests and counts only.
+    document the absent independent channel or a tool return that was
+    already short. Address only the conversation the stream's first init
+    names for `cwd`, without following links. Inspect only the user entry and
+    the probe's own read_file steps. Each must be DONE with the size summary
+    of its stored rendering: the whole piece, or a strict line prefix that
+    the full transcript and the latest metadata hold too. Neither transcript
+    may hold another file return, and neither they nor the latest metadata
+    may hold an `excluded` piece's rendering. The short transcript may only
+    shorten an entry it marks truncated. Anything else fails. Return the
+    observed lengths, digests and counts only.
     """
     import re
     import sqlite3
@@ -1367,19 +1621,13 @@ def antigravity_history(raw, cwd, prompt, expected, *, store):
         call = reads.setdefault(update.get("step_index"), [parameters])
         call[0] = call[0] or parameters
         assert parameters in (None, {}, call[0]), "conflicting read_file updates"
-        call[1:] = [update.get("state"), info.get("error")]
+        call[1:] = [update.get("state"), info.get("error"), info.get("output")]
     assert all(type(i) is int for i in reads), "unindexed read_file step"
-    assert list(reads.values()) == [
+    assert [call[:3] for call in reads.values()] == [
         [{"Path": str(path)}, "DONE", None] for path, _ in expected
     ], "read_file steps differ from the selected pieces"
-
-    renders = []
-    for _, data in expected:
-        lines = data.decode().splitlines()
-        text = "\n".join(f"{n}: {line}" for n, line in enumerate(lines, start=1))
-        if not data.endswith(b"\n"):
-            text += "\n(no newline at end of file)"
-        renders.append((len(lines), text))
+    assert not {p for p, _ in excluded} & {p for p, _ in expected}, "excluded"
+    hidden = [_rendering(data)[1] for _, data in excluded]
 
     def rows(name):
         data = _beneath(store, "brain", session, ".system_generated", "logs", name)
@@ -1391,21 +1639,52 @@ def antigravity_history(raw, cwd, prompt, expected, *, store):
             for i in reads
         ]
         assert len(users) == 1 and all(len(e) == 1 for e in selected), "ambiguous"
-        return data, [users[0], *(e[0] for e in selected)]
+        chosen = [users[0], *(e[0] for e in selected)]
+        for entry in entries:
+            content = entry.get("content")
+            assert content is None or isinstance(content, str), "unexpected entry"
+            content = content or ""
+            # A final structured reply is no file return. Any other one is.
+            assert any(entry is c for c in chosen) or not re.search(
+                _FILE_RETURN, content
+            ), "an extra stored file return"
+            assert not any(text in content for text in hidden), "an omitted piece"
+        return data, entries, chosen
 
-    full, complete = rows("transcript_full.jsonl")
-    short, shown = rows("transcript.jsonl")
+    full, entries, complete = rows("transcript_full.jsonl")
+    short, others, shown = rows("transcript.jsonl")
+    # A shortened entry hides its content, so it needs a full counterpart.
+    counterparts = {
+        json.dumps([e.get(k) for k in ("step_index", "type", "status")])
+        for e in entries
+    }
+    assert all(
+        not e.get("truncated_fields")
+        or json.dumps([e.get(k) for k in ("step_index", "type", "status")])
+        in counterparts
+        for e in others
+    ), "a shortened entry without a full counterpart"
     user, *steps = complete
     assert not user.get("truncated_fields"), "truncated full user entry"
     stated = user.get("content")
     assert isinstance(stated, str) and prompt in stated, "the prompt is not stored"
-    for step, (count, text) in zip(steps, renders, strict=True):
+    observed, renders = [], []
+    for step, (_, data), call in zip(steps, expected, reads.values(), strict=True):
         found = re.fullmatch(_READ_TITLE + "(.*)", str(step.get("content")), re.S)
         assert (step.get("type"), step.get("status")) == ("GENERIC", "DONE")
         assert not step.get("truncated_fields"), "truncated full read"
-        assert found and found.groups() == (str(count), str(count), text), (
-            "partial, ranged or different read rendering"
+        lines = len(data.decode().splitlines())
+        assert found and found[2] == str(lines), "a ranged or different read"
+        count = int(found[1])
+        assert found[1] == str(count) and 1 <= count <= lines, "a ranged read"
+        # Whole or a strict line prefix, as stored and as summarized.
+        seen, text = _rendering(data, count)
+        assert found[3] == text, "a clipped, gapped or different read rendering"
+        assert call[3] == f"{count} lines, {len(seen)} bytes", (
+            "the size summary differs from the stored rendering"
         )
+        observed.append(seen)
+        renders.append(text)
     truncated = 0
     for whole, entry in zip(complete, shown, strict=True):
         same = ("type", "status", "step_index")
@@ -1422,20 +1701,26 @@ def antigravity_history(raw, cwd, prompt, expected, *, store):
     query = "SELECT instr(data, ?) FROM gen_metadata ORDER BY idx DESC LIMIT 1"
     uri = f"{database.as_uri()}?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as connection:
-        stored = sum(
-            bool((connection.execute(query, (text.encode(),)).fetchone() or [0])[0])
-            for _, text in renders
-        )
+
+        def present(text):
+            found = connection.execute(query, (text.encode(),)).fetchone()
+            return bool((found or [0])[0])
+
+        stored = sum(map(present, renders))
+        leaked = any(map(present, hidden))
     assert stored == len(expected), "a rendered read is missing from metadata"
+    assert not leaked, "the omitted piece is in the latest metadata"
     return dict(
         independent=False,
         reads=len(reads),
-        pieces=[digest(body) for _, body in expected],
-        rendered=[len(text.encode()) for _, text in renders],
+        pieces=[digest(seen) for seen in observed],
+        observed_bytes=[len(seen) for seen in observed],
+        rendered=[len(text.encode()) for text in renders],
         prompt_bytes=len(prompt.encode()),
         transcripts=[dict(bytes=len(d), sha256=digest(d)) for d in (full, short)],
         truncated=truncated,
         stored=stored,
+        excluded=len(excluded),
     )
 
 

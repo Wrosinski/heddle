@@ -75,6 +75,9 @@ ADMISSION = (
     "interpreted",
     "downstream-decoy",
     "same-size-downstream",
+    "superset-downstream",
+    "rendered-downstream",
+    "unrelated-downstream",
     "clipping-notice",
     "last-omitted",
     "foreign",
@@ -180,6 +183,12 @@ def _model_input(targets, case):
         middle = (path, body.replace(b"-", b"+", 1))
     if case == "downstream-decoy":
         middle = (path.with_suffix(".bak"), body)
+    if case == "superset-downstream":
+        middle = (path, body + b"\n")
+    if case == "rendered-downstream":
+        middle = (path, b"1\t" + body.replace(b"\n", b"\n2\t"))
+    if case == "unrelated-downstream":
+        middle = (path, b"not part of this piece")
     return (first, middle, last)
 
 
@@ -469,6 +478,9 @@ def _controls(inputs, case, expected):
             _check_observation(
                 dict(inputs, downstream=alternate), change, CONTROLS[change]
             )
+    if case == "13-unknown":
+        shortened = _model_input(inputs["targets"], "02-shortened-downstream")
+        _check_observation(dict(inputs, downstream=shortened), case, UNSEEN)
     if case == "12-long":
         change = "12-long-shortened"
         clipped = _model_input(inputs["targets"], change)
@@ -499,6 +511,16 @@ def admission(tmp_path, monkeypatch, cli, renderer, case):
         # A later valid interpretation cannot fill in the missing tool read.
         assert not evaluate(dict(bad, response_valid=True))["credited"]
     first, middle, last = denied["pieces"]
+    if case in {
+        "superset-downstream",
+        "rendered-downstream",
+        "same-size-downstream",
+        "unrelated-downstream",
+    }:
+        assert denied["outcome"] == "insufficient"
+        assert middle["status"] == "unobserved" and not middle["credited"]
+        assert middle["missing"] == [[0, 880]]
+        assert not any("received less" in f for f in denied["failures"])
     if case.startswith("foreign"):
         assert "out-of-scope-access" in denied["failures"][0]
     if case == "foreign-and-damage":

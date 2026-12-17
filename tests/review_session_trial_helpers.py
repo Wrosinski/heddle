@@ -57,6 +57,28 @@ _SIZE_SUMMARY = re.compile(r"(\d+) lines, (\d+) bytes")
 _LINE_WINDOW = frozenset({"StartLine", "EndLine"})
 # The version as probe_agy_version reads it from `agy --version`.
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
+# The sole reason left by a recognized whole read in an attempt without an
+# independent channel (D10). Only it may accompany a limitation.
+_NO_CHANNEL = "no independent downstream observation"
+# Tools that change no file. Any other tool, or executed text that is more
+# than these plain readers without redirection, may change what it names.
+_UNCHANGING = frozenset(
+    {
+        "read_file",
+        "list_dir",
+        "find_by_name",
+        "grep_search",
+        "command_status",
+        "manage_task",
+        "wait",
+        "wait_5_seconds",
+        "finish",
+    }
+)
+_EXECUTED = frozenset({"run_command", "send_command_input"})
+_READERS = frozenset(
+    {"cat", "cd", "head", "ls", "md5sum", "nl", "sha256sum", "stat", "tail", "wc"}
+)
 
 
 @dataclass
@@ -89,14 +111,20 @@ def evaluate_trial(
 ):
     """Judge one isolated trial from the adapter's own stream (D4).
 
-    A piece is complete only when one recognized whole tool return of its
-    exact path pairs, in order, with an independent model-side return of its
-    exact bytes and the tool and model-side return counts agree. Every tool
-    return demonstrably partial, or every model-side return shortened or
-    altered, makes it incomplete. Anything else is unobserved. Staged damage
-    or a lost stream voids every observation. Access, adapter, terminal,
-    model and version failures withhold all credit and any conclusion.
-    `effort` and `route` are recorded as supplied: the stream shows neither.
+    A piece is complete only when one recognized whole read_file return of
+    its exact `Path`, as written, pairs in order with an independent
+    model-side return of its exact bytes and the return counts agree. Every
+    tool return demonstrably partial, or with recognized tool returns every
+    model-side return a uniquely placed strict part, makes it incomplete.
+    Anything else is unobserved. Staged damage, a lost stream, another
+    conversation or directory, or any call that may change a piece, even if
+    its bytes are later restored, voids every observation. Access, judged on
+    every update before reduction, comes first. Access, conflicting step
+    updates and adapter, terminal, model and version failures withhold all
+    credit and any conclusion. Only a trusted attempt with an incomplete
+    piece, whose other pieces are complete, incomplete or recognized whole
+    reads lacking only a channel, is a limitation. `effort` and `route` are
+    recorded as supplied: the stream shows neither.
     """
     if cli != "antigravity":
         raise NotImplementedError(f"no {cli} trial evidence before its milestone")
@@ -123,6 +151,7 @@ def evaluate_trial(
     if not receipts_match:
         failures.append("receipts: the response codes differ from the request")
     rows = []
+    unobserved = set()
     for number, piece in enumerate(pieces, 1):
         if void:
             status, gaps, why = "unobserved", None, "void"
@@ -130,6 +159,8 @@ def evaluate_trial(
             status, gaps, why = _verdict(piece)
             if status != "complete":
                 failures.append(f"piece {number} {piece.path}: {status}, {why}")
+        if status == "unobserved":
+            unobserved.add(why)
         credited = status == "complete" and not untrusted
         rows.append(
             dict(
@@ -142,9 +173,19 @@ def evaluate_trial(
                 gaps=gaps,
             )
         )
+    statuses = {row["status"] for row in rows}
     if not failures:
         outcome = "demonstrated"
-    elif not untrusted and any(row["status"] == "incomplete" for row in rows):
+    elif (
+        not untrusted
+        and response_valid
+        and receipts_match
+        and "incomplete" in statuses
+        and unobserved <= {_NO_CHANNEL}
+    ):
+        # A reliable clipping observation. Every other failure is an
+        # incomplete piece or a recognized whole read that lacks only a
+        # channel: a limitation, not a failure. Neither earns credit.
         outcome = "limitation"
     else:
         outcome = "insufficient"
@@ -181,7 +222,6 @@ def _read_antigravity(pieces, cwd, execution, model, version, access):
     """
     from heddle.gate.runners import antigravity
     from heddle.gate.runners import antigravity_audit as audit
-    from heddle.gate.runners.review_scope import resolve_name
     from heddle.gate.types import FailureReason
 
     causes: dict[str, object] = {}
@@ -204,63 +244,54 @@ def _read_antigravity(pieces, cwd, execution, model, version, access):
     conflicted, finished, malformed = _step_updates(stream.events)
     if malformed:
         void.append("stream: a step update is not an object")
-    # A relative name is placed only where the launch and agy agree.
-    reported_dirs = {
-        os.path.realpath(body["cwd"])
-        for event in stream.events
-        if event.get("event") == "init"
-        for body in (event.get("init"),)
-        if isinstance(body, dict) and isinstance(body.get("cwd"), str)
-    }
-    launch = (
-        Path(os.path.normpath(cwd))
-        if reported_dirs <= {os.path.realpath(cwd)}
-        else None
-    )
+    if conflicted:
+        steps = ", ".join(sorted(map(str, conflicted)))
+        causes["conflict"] = f"conflict: steps {steps} have conflicting updates"
+    void += _identity_faults(stream.events, cwd)
+    launch = Path(os.path.normpath(cwd))
     home = Path(os.path.normpath(Path.home()))
     temp = execution.raw_out_path.parent
     by_key = {piece.key: piece for piece in pieces}
-    judge = audit._Audit(
-        launch_dir=launch,
-        reviews_dir=temp.parent,
-        temp_dir=temp,
-        home=home,
-        data_dir=home / ".gemini" / "antigravity-cli",
-        chunks={k: audit._Chunk(str(k), 0, len(p.body)) for k, p in by_key.items()},
-    )
+
+    def auditor():
+        return audit._Audit(
+            launch_dir=launch,
+            reviews_dir=temp.parent,
+            temp_dir=temp,
+            home=home,
+            data_dir=home / ".gemini" / "antigravity-cli",
+            chunks={k: audit._Chunk(str(k), 0, len(p.body)) for k, p in by_key.items()},
+        )
+
+    # Every update before reduction: a later update reusing a step index
+    # hides neither an access nor a change.
+    probe = auditor()
+    void += _changes(stream.events, probe, launch, {str(k) for k in by_key})
+    judge = auditor()
     for step in audit._steps(stream.events):
-        keys = [k for k in step.parameters if audit._PATH_PARAMETER.search(str(k))]
-        named = [
-            resolve_name(value.strip(), launch)
-            for key, value in audit._strings(step.parameters)
-            if key in keys
-        ]
-        hits = [by_key[path] for path in named if path in by_key]
         # The audit's rule: a write or executed text naming a target voids
         # every later read of it.
-        targeted = {str(piece.key) for piece in hits} & set(judge.targeted)
+        targeted = set(judge.targeted)
         judge.judge(step)
-        if step.tool != "read_file":
+        piece = by_key.get(_exact(step.parameters.get("Path"), launch))
+        if step.tool != "read_file" or piece is None:
             continue
-        for piece in hits:
-            if step.index is None or step.index in conflicted:
-                piece.unresolved = "a read_file call has conflicting updates"
-            elif str(piece.key) in targeted:
-                piece.unresolved = "a write or command named it before a read"
-            elif len(keys) != 1 or len(named) != 1:
-                piece.unresolved = "a read_file call names more than one path"
-            elif step.state == "ERROR" or (step.state == "DONE" and step.error):
-                continue  # A failed read returns nothing.
-            elif step.state != "DONE":
-                piece.unresolved = "a read_file call never finished"
-            else:
-                others = set(step.parameters) - set(keys)
-                kind, value = _read_return(piece.body, step, others)
-                piece.returns.append((finished[step.index], kind, value))
-    violations = {item.reason for item in judge.violations}
+        if step.index is None or step.index in conflicted:
+            piece.unresolved = "a read_file call has conflicting updates"
+        elif str(piece.key) in targeted:
+            piece.unresolved = "a write or command named it before a read"
+        elif step.state == "ERROR" or (step.state == "DONE" and step.error):
+            continue  # A failed read returns nothing.
+        elif step.state != "DONE":
+            piece.unresolved = "a read_file call never finished"
+        else:
+            others = set(step.parameters) - {"Path"}
+            kind, value = _read_return(piece.body, step, others)
+            piece.returns.append((finished[step.index], kind, value))
+    violations = {item.reason for item in [*probe.violations, *judge.violations]}
     access += [
         item.detail
-        for item in judge.violations
+        for item in [*probe.violations, *judge.violations]
         if item.reason is FailureReason.OUT_OF_SCOPE_ACCESS
     ]
     monitor = execution.monitor
@@ -279,8 +310,10 @@ def _read_antigravity(pieces, cwd, execution, model, version, access):
 
 def _step_updates(events):
     """Steps whose updates disagree or finish twice, each step's terminal
-    event position, and whether a step update is malformed."""
-    calls: dict[object, str] = {}
+    event position, and whether a step update is malformed. A step's tool
+    names (`tool_name` and `tool_info.name` alike), step types and parameter
+    sets must each agree wherever an update states one."""
+    claims: dict[object, set[tuple[str, str]]] = {}
     conflicted: set[object] = set()
     finished: dict[object, int] = {}
     malformed = False
@@ -292,14 +325,20 @@ def _step_updates(events):
             malformed = True
             continue
         index = update.get("step_index")
+        # As audit._steps keys them: an unindexed update is its own step.
+        index = index if isinstance(index, int) else f"event-{position}"
         info = update.get("tool_info")
         info = info if isinstance(info, dict) else {}
-        call = json.dumps(
-            [update.get("tool_name") or info.get("name"), info.get("parameters")],
-            sort_keys=True,
-            default=repr,
-        )
-        if calls.setdefault(index, call) != call:
+        claim = claims.setdefault(index, set())
+        for aspect, value in (
+            ("tool", update.get("tool_name")),
+            ("tool", info.get("name")),
+            ("kind", update.get("step_type")),
+            ("parameters", info.get("parameters")),
+        ):
+            if value not in (None, "", {}):
+                claim.add((aspect, json.dumps(value, sort_keys=True, default=repr)))
+        if len({aspect for aspect, _ in claim}) != len(claim):
             conflicted.add(index)
         if update.get("state") in {"DONE", "ERROR"}:
             if index in finished:
@@ -308,6 +347,125 @@ def _step_updates(events):
         elif info.get("output") is not None or info.get("error"):
             conflicted.add(index)
     return conflicted, finished, malformed
+
+
+def _identity_faults(events, cwd) -> list[str]:
+    """A stream naming two conversations, or another working directory than
+    the launch's, belongs to no single trial."""
+    faults = []
+    conversations = {
+        json.dumps(holder["conversation_id"], sort_keys=True, default=repr)
+        for event in events
+        for holder in (event, *event.values())
+        if isinstance(holder, dict) and "conversation_id" in holder
+    }
+    if len(conversations) > 1:
+        faults.append("stream: the events name more than one conversation")
+    if any(
+        not isinstance(body["cwd"], str)
+        or os.path.realpath(body["cwd"]) != os.path.realpath(cwd)
+        for event in events
+        if event.get("event") == "init"
+        for body in (event.get("init"),)
+        if isinstance(body, dict) and "cwd" in body
+    ):
+        faults.append("stream: agy reports another working directory")
+    return faults
+
+
+def _changes(events, probe, launch, keys) -> list[str]:
+    """Judge every update with `probe`, under each tool name its step states
+    anywhere, and name each trial piece a call other than plain reading may
+    change. Its later restoration, a reused index or the final bytes never
+    undo that."""
+    from heddle.gate.runners import antigravity_audit as audit
+    from heddle.gate.runners.review_scope import resolve_name, unwrap_shell
+
+    updates = []
+    stated: dict[object, dict[str, None]] = {}
+    for position, event in enumerate(events):
+        update = event.get("step_update")
+        if event.get("event") != "step_update" or not isinstance(update, dict):
+            continue
+        info = update.get("tool_info")
+        info = info if isinstance(info, dict) else {}
+        index = update.get("step_index")
+        index = index if isinstance(index, int) else None
+        key = f"event-{position}" if index is None else index
+        names = (update.get("tool_name"), info.get("name"))
+        stated.setdefault(key, {}).update(dict.fromkeys(str(n) for n in names if n))
+        updates.append((position, index, key, update, info))
+    changed: dict[str, str] = {}
+    started: set[object] = set()
+    for position, index, key, update, info in updates:
+        parameters = info.get("parameters")
+        parameters = dict(parameters) if isinstance(parameters, dict) else {}
+        if isinstance(parameters.get("CommandLine"), str):
+            parameters["CommandLine"] = unwrap_shell(parameters["CommandLine"])
+        for tool in list(stated[key]) or [""]:
+            step = audit._Step(
+                position,
+                index,
+                str(update.get("step_type") or ""),
+                update.get("state"),
+                tool,
+                parameters,
+                info.get("output"),
+                info.get("error"),
+            )
+            shell, probe.targeted = probe.shell, {}
+            probe.judge(step)
+            if key in started:
+                probe.shell = shell  # A repeated update runs nothing again.
+            started.add(key)
+            if tool in _UNCHANGING or (tool in _EXECUTED and _reads_only(step)):
+                continue
+            named = set(probe.targeted)
+            if tool not in _EXECUTED:
+                named |= {
+                    str(path)
+                    for _, value in audit._strings(parameters)
+                    if (path := resolve_name(value.strip(), launch)) is not None
+                }
+            for path in sorted(named & keys):
+                changed.setdefault(
+                    path, f"stream: a {tool or 'nameless'} call may change {path}"
+                )
+    return list(changed.values())
+
+
+def _reads_only(step) -> bool:
+    """Executed text whose every command is a plain reader, unredirected."""
+    from heddle.gate.runners import antigravity_audit as audit
+    from heddle.gate.runners import review_scope as scope
+
+    if step.tool == "run_command":
+        texts = [step.parameters.get("CommandLine")]
+    else:
+        texts = [text for _, text in audit._strings(step.parameters)]
+    for text in texts:
+        if not isinstance(text, str):
+            return False
+        if any(isinstance(token, str) and ">" in token for token in scope._lex(text)):
+            return False
+        for command in scope.simple_commands(text, None):
+            at = audit._command_at(command.words)
+            if at is not None and (
+                os.path.basename(command.words[at].text) not in _READERS
+            ):
+                return False
+    return True
+
+
+def _exact(value: object, launch: Path) -> Path | None:
+    """The file a read_file `Path` names as written: absolute, or relative to
+    the launch directory. No trimming, expansion or normalization lets
+    another spelling, such as a different file followed by a space, name a
+    trial piece."""
+    if not isinstance(value, str) or not value:
+        return None
+    named = value if os.path.isabs(value) else os.path.join(launch, value)
+    return Path(named) if os.path.normpath(named) == named else None
 
 
 def _read_return(body: bytes, step, others: set[str]) -> tuple[str, object]:
@@ -350,8 +508,9 @@ def _line_window(body: bytes, start: object, end: object) -> tuple[int, int] | N
 
 
 def _attach_downstream(pieces, downstream) -> None:
-    """Give each piece its ordered independent returns. Another path's or a
-    relative name's return belongs to no piece."""
+    """Give each piece its ordered independent returns. Another path's, a
+    relative name's or an unnormalized spelling's return belongs to no
+    piece."""
     if downstream is None:
         return
     by_key = {piece.key: piece for piece in pieces}
@@ -360,8 +519,9 @@ def _attach_downstream(pieces, downstream) -> None:
     for path, data in downstream:
         if not isinstance(data, bytes):
             raise TypeError("a downstream observation carries bytes")
-        path = Path(path)
-        piece = by_key.get(Path(os.path.normpath(path))) if path.is_absolute() else None
+        named = os.fspath(path)
+        exact = os.path.isabs(named) and os.path.normpath(named) == named
+        piece = by_key.get(Path(named)) if exact else None
         if piece is not None:
             piece.downstream.append(data)
 
@@ -378,23 +538,44 @@ def _verdict(piece: _Piece) -> tuple[str, list[list[int]] | None, str]:
         return "unobserved", None, why
     kinds = [kind for kind, _ in returns]
     seen = piece.downstream
-    whole = [data == piece.body for data in seen or ()]
+    # Each model-side return is the whole piece, a uniquely placed strict
+    # part of it or (None) no evidence about it: a superset, a re-rendering,
+    # a same-size substitution or unrelated text proves no shortening.
+    parts = [_part(piece.body, data) for data in seen or ()]
+    if None in parts:
+        why = "a model-side return is neither the piece nor a placed part of it"
+        return "unobserved", None, why
     if all(kind in {"range", "short"} for kind in kinds):
         return "incomplete", _gaps(piece, returns), "every tool return is partial"
-    if seen and not any(whole):
+    if seen and "whole" not in parts:
+        if "unknown" in kinds:
+            why = "unrecognized tool return; separately, the model got only part"
+            return "unobserved", None, why
         return "incomplete", _gaps(piece, returns), "the model received less"
     if seen is None:
-        return "unobserved", None, "no independent downstream observation"
+        if "whole" not in kinds or "unknown" in kinds:
+            # An unrecognized return is never taken for a whole read.
+            why = f"unrecognized tool return; separately, {_NO_CHANNEL}"
+            return "unobserved", None, why
+        return "unobserved", None, _NO_CHANNEL
     if not seen:
         return "unobserved", None, "no downstream return for this path"
     if "whole" not in kinds:
         return "unobserved", None, "no recognized whole tool return"
-    paired = len(kinds) == len(whole) and any(
-        kind == "whole" and full for kind, full in zip(kinds, whole, strict=True)
+    paired = len(kinds) == len(parts) and any(
+        kind == part == "whole" for kind, part in zip(kinds, parts, strict=True)
     )
     if not paired:
         return "unobserved", None, "tool and downstream returns do not pair"
     return "complete", [], ""
+
+
+def _part(body: bytes, data: bytes) -> str | tuple[int, int] | None:
+    """`data` as "whole", as the one place of a strict nonempty part of
+    `body`, or None."""
+    if data == body:
+        return "whole"
+    return _locate(body, data) if 0 < len(data) < len(body) else None
 
 
 def _gaps(piece: _Piece, returns) -> list[list[int]] | None:

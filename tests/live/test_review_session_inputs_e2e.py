@@ -273,6 +273,7 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
                 prepared.transport.stdin,
                 targets[:1] + targets[2:] if case == "skip" else targets,
                 store=Path.home() / ".gemini/antigravity-cli",
+                excluded=targets[1:2] if case == "skip" else (),
             )
         if execution.context is not None:
             report["context"] = asdict(execution.context)
@@ -356,6 +357,8 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
             assert set(trace["accessed"]) | set(trace["summary_only"]) == set(names)
             assert all(p["status"] == "unobserved" for p in verdict["pieces"])
             observation = "no-channel"
+        # Classify from the same structural checks on first use and after restart.
+        assert live.classify_trial(report) == observation
         report.update(
             status=observation,
             eligible=observation in {"whole", "omitted"},

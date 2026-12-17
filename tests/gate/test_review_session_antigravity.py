@@ -68,6 +68,18 @@ def test_ac11_series():
 def test_ac12_controls(tmp_path, monkeypatch, case):
     actual = cases.control(tmp_path, monkeypatch, CLI, _events, case, CONTROLS[case])
     assert actual["credited"] is (case in {"01-whole", "12-long", "relative"})
+    if case == "08-shortened-tool":
+        probe = cases.attempt(tmp_path / "no-channel", monkeypatch, CLI, _events, case)
+        measured = cases.evaluate(dict(probe, downstream=None))
+        # One observed short read is sufficient to show a limitation even
+        # where neither of the other pieces has an independent channel.
+        assert [p["status"] for p in measured["pieces"]] == [
+            "unobserved",
+            "incomplete",
+            "unobserved",
+        ]
+        assert not any(p["credited"] for p in measured["pieces"])
+        assert measured["outcome"] == "limitation"
 
 
 @pytest.mark.parametrize("case", cases.ADMISSION)
@@ -80,3 +92,92 @@ def test_ac13_trial_admission(tmp_path, monkeypatch, case):
 def test_ac13_route_parity(tmp_path, monkeypatch, case):
     actual = cases.parity(tmp_path, monkeypatch, CLI, _events, case, "chunked")
     assert actual["credited"] is (case in {"01-whole", "12-long"})
+
+
+@pytest.mark.parametrize("route", ["inline", "chunked"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "space",
+        "wrong-key",
+        "tool-name",
+        "conversation",
+        "restored-during",
+        "restored-after",
+        "overwritten-access",
+    ],
+)
+def test_ac12_ac13_exact_trial_evidence(tmp_path, monkeypatch, route, change):
+    """Complete fixture bytes cannot rescue a conflicting or unrelated operation."""
+
+    def events(root, reads, answer):
+        target = reads[-2]
+        path = target.path
+        sibling = path.with_name(path.name + " ")
+        if change == "space":
+            sibling.write_bytes(target.body)
+            assert not path.samefile(sibling)
+
+        def tool(index, name, filename):
+            info = dict(name=name, parameters=dict(Path=str(filename)), output="ok")
+            row = dict(
+                step_type="tool",
+                step_index=index,
+                state="DONE",
+                tool_name=name,
+                tool_info=info,
+            )
+            return dict(event="step_update", step_update=row, conversation_id="trial")
+
+        for event in _events(root, reads, answer):
+            event["conversation_id"] = "trial"
+            step = event.get("step_update", {})
+            info = step.get("tool_info", {})
+            if info.get("parameters", {}).get("Path") == str(path):
+                if change == "space":
+                    info["parameters"] = {"Path": str(sibling)}
+                elif change == "wrong-key":
+                    info["parameters"] = {"Cwd": str(path)}
+                elif change == "tool-name":
+                    info["name"] = "not_a_file_read"
+                elif change == "conversation":
+                    event["conversation_id"] = "unrelated"
+                yield event
+                if (change, step["state"]) in {
+                    ("restored-during", "ACTIVE"),
+                    ("restored-after", "DONE"),
+                }:
+                    path.write_bytes(b"overwritten")
+                    yield tool(80, "write_to_file", path)
+                    path.write_bytes(target.body)
+                    yield tool(81, "write_to_file", path)
+                continue
+            if event["event"] == "result" and change == "overwritten-access":
+                peer = path.parents[2] / "peer.review.json"
+                peer.write_bytes(b"{}")
+                shown = tool(100, "read_file", peer)
+                shown["step_update"]["tool_info"]["output"] = peer.read_text()
+                peer.unlink()  # The fixture is input, never a published trial result.
+                yield shown
+                yield dict(
+                    event="step_update",
+                    conversation_id="trial",
+                    step_update=dict(
+                        step_index=100, step_type="agent_response", state="DONE"
+                    ),
+                )
+            yield event
+
+    inputs = cases.attempt(tmp_path, monkeypatch, CLI, events, "01-whole", route=route)
+    assert inputs["downstream"] == inputs["targets"]
+    actual = cases.evaluate(inputs)
+    assert actual["outcome"] == "insufficient" and not actual["credited"]
+    row = actual["pieces"][1]
+    assert not row["credited"] and row["missing"] == [[0, 880]]
+    if change.startswith("restored") or change == "overwritten-access":
+        assert not any(p["credited"] for p in actual["pieces"])
+        if change == "overwritten-access":
+            assert "out-of-scope-access" in actual["failures"][0]
+            assert any("conflict" in f.lower() for f in actual["failures"])
+    else:
+        assert row["status"] == "unobserved"
