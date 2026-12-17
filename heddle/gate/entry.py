@@ -910,6 +910,30 @@ def validate_current_review_fields(result: ReviewResult, basis: ReviewBasis) -> 
         ) from error
 
 
+def preview_delivery(context: GateContext, prepared: PreparedGateRun) -> dict[str, Any]:
+    """Measure the launch before binding, framed at the reserved attempt path.
+
+    A count is estimated when it depends on the path still to be assigned:
+    the chunk and indexed pointers name it, and inline framing escapes the
+    bound private root. A fatal preflight refuses the launch, so only the
+    logical counts remain.
+    """
+    from heddle.gate.io import reserved_attempt_dir
+    from heddle.gate.preparation import delivery_projection, delivery_route
+    from heddle.gate.runner import physical_delivery
+
+    if prepared.preflight.fatal_reason:
+        return {**delivery_projection(prepared), "route": "refused"}
+    route = delivery_route(prepared)
+    estimated = route in {"chunked", "indexed"} or (
+        route == "inline" and prepared.optional_root_offset is not None
+    )
+    reserved = reserved_attempt_dir(context, prepared.invocation.exec_config.cli)
+    return delivery_projection(
+        prepared, physical_delivery(prepared, reserved), estimated=estimated
+    )
+
+
 def prepare_gate_run(
     context: GateContext,
     *,

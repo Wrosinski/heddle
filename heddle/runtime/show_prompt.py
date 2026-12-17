@@ -25,19 +25,13 @@ from heddle.contracts.result import ExitCode, HeddleError, HeddleResult
 from heddle.contracts.review_assignments import AssignmentSource
 from heddle.gate import entry
 from heddle.gate.cli import resolve_gate_execution
-from heddle.gate.io import reserved_attempt_dir
-from heddle.gate.preparation import (
-    delivery_projection,
-    delivery_route,
-    input_contract_for,
-)
+from heddle.gate.preparation import input_contract_for
 from heddle.gate.prompt import resolve_gate_prompt
 from heddle.gate.registry import GATES
 from heddle.gate.types import (
     GateContext,
     GateInvocationOverrides,
     GateType,
-    PreparedGateRun,
 )
 from heddle.kernel.model import is_terminal
 from heddle.kernel.project_config import KernelError, load_project_config_from_cwd
@@ -116,30 +110,6 @@ def _parse(rest: list[str]) -> tuple[_Parsed | None, HeddleResult | None]:
             feature=options.feature,
         ),
         None,
-    )
-
-
-def _delivery_projection(
-    context: GateContext, prepared: PreparedGateRun
-) -> dict[str, Any]:
-    """Measure the launch before binding, framed at the reserved attempt path.
-
-    A count is estimated when it depends on the path still to be assigned:
-    the chunk and indexed pointers name it, and inline framing escapes the
-    bound private root. A fatal preflight refuses the launch, so only the
-    logical counts remain.
-    """
-    from heddle.gate.runner import physical_delivery
-
-    if prepared.preflight.fatal_reason:
-        return {**delivery_projection(prepared), "route": "refused"}
-    route = delivery_route(prepared)
-    estimated = route in {"chunked", "indexed"} or (
-        route == "inline" and prepared.optional_root_offset is not None
-    )
-    reserved = reserved_attempt_dir(context, prepared.invocation.exec_config.cli)
-    return delivery_projection(
-        prepared, physical_delivery(prepared, reserved), estimated=estimated
     )
 
 
@@ -356,7 +326,7 @@ def show_prompt(parsed: ops.ShowPrompt) -> HeddleResult:
                         snapshot.state.review_assignments.sources,
                     )
             prepared_data = {
-                "delivery": _delivery_projection(context, prepared),
+                "delivery": entry.preview_delivery(context, prepared),
                 "preflight": {
                     "status": prepared.preflight.status,
                     "fatal_reason": prepared.preflight.fatal_reason,
