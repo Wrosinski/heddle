@@ -60,25 +60,35 @@ _VERSION = re.compile(r"\d+\.\d+\.\d+")
 # The sole reason left by a recognized whole read in an attempt without an
 # independent channel (D10). Only it may accompany a limitation.
 _NO_CHANNEL = "no independent downstream observation"
-# Tools that change no file. Any other tool, or executed text that is more
-# than these plain readers without redirection, may change what it names.
-_UNCHANGING = frozenset(
+# Trial integrity. A trial needs no write, so only explicitly understood
+# nonmutating activity leaves the pieces trusted. Any other tool, nameless
+# or unknown operation, or executed text beyond a metadata control read,
+# wherever it occurs and however it names its target, may change every piece.
+_EVENTS = frozenset({"init", "step_update", "result"})
+_BLANK = (None, "")
+_NONMUTATING = frozenset(
     {
         "read_file",
         "list_dir",
         "find_by_name",
         "grep_search",
         "command_status",
-        "manage_task",
         "wait",
         "wait_5_seconds",
         "finish",
     }
 )
-_EXECUTED = frozenset({"run_command", "send_command_input"})
-_READERS = frozenset(
-    {"cat", "cd", "head", "ls", "md5sum", "nl", "sha256sum", "stat", "tail", "wc"}
+# Steps that are no operation: the audit's known step kinds less a tool and
+# a delegation.
+_QUIET_KINDS = frozenset(
+    {"user_input", "agent_response", "finish", "system_message", "checkpoint"}
 )
+# The only executed text a trial may run: a metadata control read of plain
+# operands, as `command operand...` separated by single spaces. A plain word
+# leaves no quoting, expansion, redirection, separator or comment to a shell.
+_METADATA = (("ls",), ("wc", "-c"), ("sha256sum",))
+_COMMAND_PARAMETERS = frozenset({"CommandLine", "Cwd"})
+_PLAIN_WORD = re.compile(r"[\w./@%+,:-]+")
 
 
 @dataclass
@@ -117,8 +127,10 @@ def evaluate_trial(
     tool return demonstrably partial, or with recognized tool returns every
     model-side return a uniquely placed strict part, makes it incomplete.
     Anything else is unobserved. Staged damage, a lost stream, another
-    conversation or directory, or any call that may change a piece, even if
-    its bytes are later restored, voids every observation. Access, judged on
+    conversation or directory, an unrecognized event, or any step other than
+    a quiet step, a nonmutating tool or a plain `ls`, `wc -c` or `sha256sum`
+    metadata read, however it names its target and even if the bytes are
+    later restored, voids every observation. Access, judged on
     every update before reduction, comes first. Access, conflicting step
     updates and adapter, terminal, model and version failures withhold all
     credit and any conclusion. Only a trusted attempt with an incomplete
@@ -264,22 +276,18 @@ def _read_antigravity(pieces, cwd, execution, model, version, access):
         )
 
     # Every update before reduction: a later update reusing a step index
-    # hides neither an access nor a change.
+    # hides neither an access nor an operation.
     probe = auditor()
-    void += _changes(stream.events, probe, launch, {str(k) for k in by_key})
+    _probe_access(stream.events, probe)
+    void += _integrity(stream.events)
     judge = auditor()
     for step in audit._steps(stream.events):
-        # The audit's rule: a write or executed text naming a target voids
-        # every later read of it.
-        targeted = set(judge.targeted)
         judge.judge(step)
         piece = by_key.get(_exact(step.parameters.get("Path"), launch))
         if step.tool != "read_file" or piece is None:
             continue
         if step.index is None or step.index in conflicted:
             piece.unresolved = "a read_file call has conflicting updates"
-        elif str(piece.key) in targeted:
-            piece.unresolved = "a write or command named it before a read"
         elif step.state == "ERROR" or (step.state == "DONE" and step.error):
             continue  # A failed read returns nothing.
         elif step.state != "DONE":
@@ -373,13 +381,11 @@ def _identity_faults(events, cwd) -> list[str]:
     return faults
 
 
-def _changes(events, probe, launch, keys) -> list[str]:
+def _probe_access(events, probe) -> None:
     """Judge every update with `probe`, under each tool name its step states
-    anywhere, and name each trial piece a call other than plain reading may
-    change. Its later restoration, a reused index or the final bytes never
-    undo that."""
+    anywhere, so neither a reused index nor a later update hides an access."""
     from heddle.gate.runners import antigravity_audit as audit
-    from heddle.gate.runners.review_scope import resolve_name, unwrap_shell
+    from heddle.gate.runners.review_scope import unwrap_shell
 
     updates = []
     stated: dict[object, dict[str, None]] = {}
@@ -395,7 +401,6 @@ def _changes(events, probe, launch, keys) -> list[str]:
         names = (update.get("tool_name"), info.get("name"))
         stated.setdefault(key, {}).update(dict.fromkeys(str(n) for n in names if n))
         updates.append((position, index, key, update, info))
-    changed: dict[str, str] = {}
     started: set[object] = set()
     for position, index, key, update, info in updates:
         parameters = info.get("parameters")
@@ -413,48 +418,87 @@ def _changes(events, probe, launch, keys) -> list[str]:
                 info.get("output"),
                 info.get("error"),
             )
-            shell, probe.targeted = probe.shell, {}
+            shell = probe.shell
             probe.judge(step)
             if key in started:
                 probe.shell = shell  # A repeated update runs nothing again.
             started.add(key)
-            if tool in _UNCHANGING or (tool in _EXECUTED and _reads_only(step)):
-                continue
-            named = set(probe.targeted)
-            if tool not in _EXECUTED:
-                named |= {
-                    str(path)
-                    for _, value in audit._strings(parameters)
-                    if (path := resolve_name(value.strip(), launch)) is not None
-                }
-            for path in sorted(named & keys):
-                changed.setdefault(
-                    path, f"stream: a {tool or 'nameless'} call may change {path}"
-                )
-    return list(changed.values())
 
 
-def _reads_only(step) -> bool:
-    """Executed text whose every command is a plain reader, unredirected."""
-    from heddle.gate.runners import antigravity_audit as audit
-    from heddle.gate.runners import review_scope as scope
+def _integrity(events) -> list[str]:
+    """Why every piece may have changed during the trial, whatever it names:
+    an unrecognized event, or a step, judged on all its updates, that is
+    neither a quiet step, a nonmutating tool nor a metadata control read.
+    A later restoration, a reused index or the final bytes never undo it."""
+    faults: list[str] = []
+    names: dict[object, set[str]] = {}
+    kinds: dict[object, set[str]] = {}
+    parameters: dict[object, list[object]] = {}
+    loose: set[object] = set()
+    for position, event in enumerate(events):
+        kind = event.get("event")
+        if not isinstance(kind, str) or kind not in _EVENTS:
+            faults.append(f"stream: an unrecognized {kind!r} event")
+            continue
+        update = event.get("step_update")
+        if kind != "step_update" or not isinstance(update, dict):
+            continue  # A malformed update voids the attempt elsewhere.
+        index = update.get("step_index")
+        key = index if isinstance(index, int) else f"event-{position}"
+        info = update.get("tool_info")
+        if info is not None and not isinstance(info, dict):
+            loose.add(key)
+        info = info if isinstance(info, dict) else {}
+        stated = (update.get("tool_name"), info.get("name"))
+        names.setdefault(key, set()).update(str(n) for n in stated if n not in _BLANK)
+        step_type = update.get("step_type")
+        kinds.setdefault(key, set()).update(
+            [] if step_type in _BLANK else [str(step_type)]
+        )
+        if info.get("parameters") not in (None, {}):
+            parameters.setdefault(key, []).append(info["parameters"])
+    for key, stated in names.items():
+        what = _operation(stated, kinds[key], parameters.get(key, []), key in loose)
+        if what is not None:
+            faults.append(f"stream: step {key} is {what} and may change any piece")
+    return faults
 
-    if step.tool == "run_command":
-        texts = [step.parameters.get("CommandLine")]
-    else:
-        texts = [text for _, text in audit._strings(step.parameters)]
-    for text in texts:
-        if not isinstance(text, str):
-            return False
-        if any(isinstance(token, str) and ">" in token for token in scope._lex(text)):
-            return False
-        for command in scope.simple_commands(text, None):
-            at = audit._command_at(command.words)
-            if at is not None and (
-                os.path.basename(command.words[at].text) not in _READERS
-            ):
-                return False
-    return True
+
+def _operation(names, kinds, parameters, loose) -> str | None:
+    """None for explicitly understood nonmutating activity, else what it is."""
+    if not names:
+        if kinds and kinds <= _QUIET_KINDS and not parameters and not loose:
+            return None
+        return "a nameless or unknown operation"
+    if loose or not kinds <= _QUIET_KINDS | {"tool"}:
+        return "an unknown operation"
+    for name in sorted(names):
+        if name in _NONMUTATING:
+            continue
+        if name == "run_command" and parameters and all(map(_metadata, parameters)):
+            continue
+        return f"a {name} call"
+    return None
+
+
+def _metadata(parameters: object) -> bool:
+    """A metadata control read: `CommandLine` alone or with `Cwd`, as one
+    listed command word sequence then plain, non-option operands. No path,
+    wrapper, assignment or shell construct runs anything else."""
+    if not isinstance(parameters, dict) or not set(parameters) <= _COMMAND_PARAMETERS:
+        return False
+    text, cwd = parameters.get("CommandLine"), parameters.get("Cwd", "")
+    if not isinstance(text, str) or not isinstance(cwd, str):
+        return False
+    words = text.split(" ")
+    if not all(_PLAIN_WORD.fullmatch(word) for word in words):
+        return False
+    return any(
+        tuple(words[: len(form)]) == form
+        and len(words) > len(form)
+        and not any(word.startswith("-") for word in words[len(form) :])
+        for form in _METADATA
+    )
 
 
 def _exact(value: object, launch: Path) -> Path | None:

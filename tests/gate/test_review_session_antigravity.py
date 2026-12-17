@@ -104,6 +104,12 @@ def test_ac13_route_parity(tmp_path, monkeypatch, case):
         "conversation",
         "restored-during",
         "restored-after",
+        "restored-variable-during",
+        "restored-variable-after",
+        "restored-glob-during",
+        "restored-glob-after",
+        "restored-alias-during",
+        "restored-alias-after",
         "overwritten-access",
     ],
 )
@@ -143,14 +149,46 @@ def test_ac12_ac13_exact_trial_evidence(tmp_path, monkeypatch, route, change):
                 elif change == "conversation":
                     event["conversation_id"] = "unrelated"
                 yield event
-                if (change, step["state"]) in {
-                    ("restored-during", "ACTIVE"),
-                    ("restored-after", "DONE"),
-                }:
-                    path.write_bytes(b"overwritten")
-                    yield tool(80, "write_to_file", path)
-                    path.write_bytes(target.body)
-                    yield tool(81, "write_to_file", path)
+                if change.startswith("restored-") and (
+                    change.endswith("-during")
+                    and step["state"] == "ACTIVE"
+                    or change.endswith("-after")
+                    and step["state"] == "DONE"
+                ):
+                    import shlex
+                    import subprocess
+
+                    alias = path.with_name("same-file")
+                    if "alias" in change:
+                        alias.hardlink_to(path)
+                    for n, body in enumerate((b"overwritten", target.body), 80):
+                        if "variable" in change or "glob" in change:
+                            if "variable" in change:
+                                command = (
+                                    f'piece={shlex.quote(str(path))}; cat > "$piece"'
+                                )
+                            else:
+                                folder = shlex.quote(str(path.parent))
+                                command = f'set -- {folder}/*02.txt; cat > "$1"'
+                            subprocess.run(
+                                ["/bin/sh", "-c", command],
+                                input=body,
+                                cwd=root,
+                                check=True,
+                                timeout=2,
+                            )
+                            event = tool(n, "run_command", path)
+                            event["step_update"]["tool_info"]["parameters"] = dict(
+                                CommandLine=command, Cwd=str(root)
+                            )
+                        else:
+                            dest = alias if "alias" in change else path
+                            dest.write_bytes(body)
+                            event = tool(n, "write_to_file", dest)
+                        assert path.read_bytes() == body
+                        yield event
+                    if "alias" in change:
+                        alias.unlink()
                 continue
             if event["event"] == "result" and change == "overwritten-access":
                 peer = path.parents[2] / "peer.review.json"

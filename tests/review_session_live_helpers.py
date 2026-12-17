@@ -229,8 +229,9 @@ def read_case(directory, cli, case):
             return saved
         clean = False
     else:
-        # Neither the claim nor the labels are evidence: re-derive them.
-        if bound and _measured(saved):
+        # Neither the claim nor the labels are evidence: re-derive them, and
+        # bind them to the original admission, never a current proof.
+        if bound and _measured(saved, _read_record(directory / f"{cli}-channels.json")):
             return saved
         # A cleanly finished but unproven result still stops escalation.
         # Only an interrupted or unclean one needs inspection first.
@@ -264,25 +265,38 @@ def _trial_profile(selected):
     )
 
 
-def _measured(saved):
+def _proof_id(proof):
+    """The canonical digest of a `<cli>-channels.json` admission record."""
+    return digest(json.dumps(proof, sort_keys=True).encode())
+
+
+# What a positive result repeats exactly from its original admission.
+_ADMITTED = ("checks", "control_sources", "proof_reference", "profile")
+
+
+def _measured(saved, proof):
     """A stored trial result that still proves what it claims: a genuine
-    pending one, or one whose observation classify_trial re-derives."""
+    pending one, or one whose observation classify_trial re-derives and
+    whose admission is the original `proof`."""
     try:
         trial_profile = _trial_profile(saved["profile"])
         assert saved["trial_profile"] == trial_profile
         observation = saved["measurement"]["observation"]
+        cleanup = [saved[key] for key in ("process_cleanup", "filesystem_cleanup")]
         if saved["status"] == "pending":
             assert observation in _PENDING and saved["eligible"] is False
+            # Unconfirmed cleanup always needs inspection, whatever the flag.
             assert type(saved["inspection_required"]) is bool
+            assert saved["inspection_required"] or cleanup == [True, True]
             credited, outcome = False, "insufficient"
         else:
             assert classify_trial(saved) == saved["status"] == observation
             assert saved["eligible"] is (observation in {"whole", "omitted"})
-            cleanup = ("inspection_required", "process_cleanup", "filesystem_cleanup")
-            assert [saved[key] for key in cleanup] == [False, True, True]
+            assert [saved["inspection_required"], *cleanup] == [False, True, True]
             assert 0 < saved["elapsed"] <= CASE_SECONDS
             assert saved["cost_extra_usd"] == 0
-            assert saved["proof_reference"] and saved["control_sources"]
+            assert _proof_id(proof) == saved["proof_id"], "changed admission"
+            assert all(saved[key] == proof[key] for key in _ADMITTED), "admission"
             credited = saved["evaluation"]["credited"]
             outcome = saved["evaluation"]["outcome"]
         assert saved["measurement"] == dict(
@@ -352,15 +366,23 @@ def _classify(report):
 
     trace = report["trace"]
     assert not trace["stream_failure"] and trace["access_violations"] == 0
-    shown = []
+    shown, reported = [], set()
     for event in trace["events"]:
         named = [*event["named"], *event["matched_by_content"]]
         assert event["succeeded"] is True and event["out_of_scope"] is False
         assert len(named) == 1, "an unattributed or ambiguous tool call"
+        # Each piece needs its lane's reader. A listing is no read.
+        if cli == "antigravity":
+            assert event["tool"] == "read_file" and not event["matched_by_content"], (
+                "not a read_file of the piece"
+            )
+        assert set(event["report_ids"]) <= set(named), "inconsistent attribution"
+        reported |= set(event["report_ids"])
         shown += named
     assert sorted(shown) == sorted(names), "the reads differ from the request"
     accessed, summaries = set(trace["accessed"]), set(trace["summary_only"])
     assert accessed | summaries == set(names) and not accessed & summaries
+    assert accessed == reported, "inconsistent attribution"
 
     checks = report["checks"]
     assert sorted(row["source"] for row in checks) == [
@@ -635,6 +657,11 @@ def finish_series(directory, cli, report, proof):
 
     case = report["case"]
     prefix = CASES[: CASES.index(case) + 1]
+    # Only the original admission decides the series, never a changed proof.
+    original = _read_record(directory / f"{cli}-channels.json")
+    assert proof == original and _proof_id(proof) == report["proof_id"], (
+        "changed qualification checks"
+    )
     records = []
     for label in prefix:
         saved = read_case(directory, cli, label)
@@ -739,11 +766,7 @@ def attempt(cli, case, temporary):
     def expire(*_):
         raise TimeoutError("D2 case deadline")
 
-    report["proof_id"] = (
-        digest(json.dumps(proof, sort_keys=True).encode())
-        if proof is not None
-        else None
-    )
+    report["proof_id"] = _proof_id(proof) if proof is not None else None
     claim(directory, stage, cli, case, selected, proof_id=report["proof_id"])
     previous = signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, max(0.01, start + 870 - time.monotonic()))
@@ -1572,11 +1595,13 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
     names for `cwd`, without following links. Inspect only the user entry and
     the probe's own read_file steps. Each must be DONE with the size summary
     of its stored rendering: the whole piece, or a strict line prefix that
-    the full transcript and the latest metadata hold too. Neither transcript
-    may hold another file return, and neither they nor the latest metadata
-    may hold an `excluded` piece's rendering. The short transcript may only
-    shorten an entry it marks truncated. Anything else fails. Return the
-    observed lengths, digests and counts only.
+    the full transcript and the latest metadata hold too. A strict prefix
+    needs a record boundary there and no longer copy anywhere. Neither
+    transcript may hold another file return, and neither they nor any
+    generation's metadata may hold an `excluded` piece's rendering or any
+    distinctive numbered line of it. The short transcript may only shorten
+    an entry it marks truncated. Anything else fails. Return the observed
+    lengths, digests and counts only.
     """
     import re
     import sqlite3
@@ -1627,7 +1652,15 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
         [{"Path": str(path)}, "DONE", None] for path, _ in expected
     ], "read_file steps differ from the selected pieces"
     assert not {p for p, _ in excluded} & {p for p, _ in expected}, "excluded"
-    hidden = [_rendering(data)[1] for _, data in excluded]
+    # An excluded piece's rendering, and each of its distinctive numbered
+    # lines: any fragment is a partial return of it.
+    legitimate = [prompt, *(_rendering(data)[1] for _, data in expected)]
+    hidden = []
+    for _, data in excluded:
+        lines = data.decode().splitlines()
+        numbered = [f"{n}: {line}" for n, line in enumerate(lines, 1) if line.strip()]
+        hidden += [_rendering(data)[1], *numbered]
+    hidden = [text for text in hidden if not any(text in t for t in legitimate)]
 
     def rows(name):
         data = _beneath(store, "brain", session, ".system_generated", "logs", name)
@@ -1648,8 +1681,21 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
             assert any(entry is c for c in chosen) or not re.search(
                 _FILE_RETURN, content
             ), "an extra stored file return"
-            assert not any(text in content for text in hidden), "an omitted piece"
+        assert not copied(entries, hidden), "an omitted piece"
         return data, entries, chosen
+
+    def copied(entries, texts):
+        """Whether any string an entry holds contains one of `texts`."""
+        stack, found = list(entries), False
+        while stack and not found:
+            value = stack.pop()
+            if isinstance(value, dict):
+                stack += [*value, *value.values()]
+            elif isinstance(value, list):
+                stack += value
+            elif isinstance(value, str):
+                found = any(text in value for text in texts)
+        return found
 
     full, entries, complete = rows("transcript_full.jsonl")
     short, others, shown = rows("transcript.jsonl")
@@ -1668,7 +1714,7 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
     assert not user.get("truncated_fields"), "truncated full user entry"
     stated = user.get("content")
     assert isinstance(stated, str) and prompt in stated, "the prompt is not stored"
-    observed, renders = [], []
+    observed, renders, longer = [], [], []
     for step, (_, data), call in zip(steps, expected, reads.values(), strict=True):
         found = re.fullmatch(_READ_TITLE + "(.*)", str(step.get("content")), re.S)
         assert (step.get("type"), step.get("status")) == ("GENERIC", "DONE")
@@ -1685,6 +1731,12 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
         )
         observed.append(seen)
         renders.append(text)
+        if seen != data:
+            # A short return is only its exact extent: no stored copy runs on.
+            longer.append((text, f"{text}\n{count + 1}: "))
+    assert not copied([*entries, *others], [after for _, after in longer]), (
+        "a longer stored copy of a short return"
+    )
     truncated = 0
     for whole, entry in zip(complete, shown, strict=True):
         same = ("type", "status", "step_index")
@@ -1695,21 +1747,39 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
         else:
             assert not marked and entry.get("content") == whole.get("content")
 
-    # Presence of each rendering only; the stored metadata is never returned.
+    # Whether known synthetic text is present only; the stored metadata is
+    # never returned. The latest generation holds each rendering. No
+    # generation may hold an omitted fragment or run on past a short return,
+    # whose stored extent a record boundary (NUL or the data's end) confirms.
     _beneath(store, "conversations", f"{session}.db", limit=None)
     database = Path(store).absolute() / "conversations" / f"{session}.db"
-    query = "SELECT instr(data, ?) FROM gen_metadata ORDER BY idx DESC LIMIT 1"
+    latest = " FROM gen_metadata ORDER BY idx DESC LIMIT 1"
+    queries = dict(
+        present="SELECT instr(data, ?1) > 0" + latest,
+        bounded="SELECT data = ?1 OR substr(data, 1, ?2) = ?3 OR "
+        "substr(data, -?2) = ?4 OR instr(data, ?5) > 0" + latest,
+        anywhere="SELECT EXISTS (SELECT 1 FROM gen_metadata WHERE instr(data, ?1))",
+    )
     uri = f"{database.as_uri()}?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as connection:
 
-        def present(text):
-            found = connection.execute(query, (text.encode(),)).fetchone()
-            return bool((found or [0])[0])
+        def holds(kind, text):
+            raw = text.encode()
+            values = (raw, len(raw) + 1, raw + b"\0", b"\0" + raw, b"\0" + raw + b"\0")
+            row = connection.execute(
+                queries[kind], values[: 5 if kind == "bounded" else 1]
+            )
+            return bool((row.fetchone() or [0])[0])
 
-        stored = sum(map(present, renders))
-        leaked = any(map(present, hidden))
+        stored = sum(holds("present", text) for text in renders)
+        leaked = any(holds("anywhere", text) for text in hidden)
+        extent = all(
+            holds("bounded", text) and not holds("anywhere", after)
+            for text, after in longer
+        )
     assert stored == len(expected), "a rendered read is missing from metadata"
-    assert not leaked, "the omitted piece is in the latest metadata"
+    assert not leaked, "the omitted piece is in the generation metadata"
+    assert extent, "no stored boundary confirms the extent of a short return"
     return dict(
         independent=False,
         reads=len(reads),

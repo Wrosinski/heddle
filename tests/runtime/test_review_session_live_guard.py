@@ -161,13 +161,27 @@ def test_ac11_harness_no_retries_or_escalation_after_stop(tmp_path, failure):
     """A spent launch is not new quota when the test process restarts."""
     profile = dict(live.REVIEWERS["antigravity"], version="v1")
 
-    def admit(case, stage="m3"):
-        live.claim(tmp_path, stage, "antigravity", case, profile, proof_id="bound")
+    independent = failure != "no-channel"
+    _, key = _bound_proof(tmp_path, profile, independent)
 
-    def record(case, status, eligible):
-        data = _measured_probe(case, status, profile, "bound", independent=True)
-        assert data["eligible"] is eligible
-        (tmp_path / f"antigravity-{case}.json").write_text(json.dumps(data))
+    def admit(case, stage="m3"):
+        live.claim(tmp_path, stage, "antigravity", case, profile, proof_id=key)
+
+    def record(case, status):
+        data = _measured_probe(case, status, profile, key, independent=independent)
+        live._write_once(tmp_path / f"antigravity-{case}.json", data)
+        checked = live.read_case(tmp_path, "antigravity", case)
+        assert checked == data
+        assert checked["measurement"]["observation"] == status
+        if status == "clipped":
+            assert sum(p["bytes"] for p in checked["fixture"]) == 300000
+            assert checked["evaluation"]["pieces"][1]["gaps"] == [[25000, 33334]]
+            assert checked["measurement"]["outcome"] == "limitation"
+        elif status in {"timeout", "lost"}:
+            assert checked["status"] == "pending" and checked["inspection_required"]
+            (tmp_path / f"antigravity-{case}.inspected").write_text(
+                "synthetic tree reviewed"
+            )
 
     with pytest.raises(AssertionError, match="stage"):
         admit("full", "m4")
@@ -176,18 +190,20 @@ def test_ac11_harness_no_retries_or_escalation_after_stop(tmp_path, failure):
         admit("full")
     with pytest.raises(AssertionError, match="inspect interrupted"):
         admit("skip")
-    record("full", "whole", True)
+    record("full", "whole" if independent else "no-channel")
     with pytest.raises(AssertionError, match="changed qualification"):
         live.claim(tmp_path, "m3", "antigravity", "skip", profile, proof_id="revised")
     admit("skip")
-    record("skip", "omitted", True)
-    admit("300000-1")
-    record("300000-1", failure, False)
-    with pytest.raises(AssertionError, match="stop escalation"):
-        admit("300000-2")
-    assert not (tmp_path / "antigravity-300000-2.attempt").exists()
-    with pytest.raises(FileExistsError):
+    record("skip", "omitted")
+    if independent:
         admit("300000-1")
+        record("300000-1", failure)
+    denied = "300000-2" if independent else "300000-1"
+    with pytest.raises(AssertionError, match="stop escalation"):
+        admit(denied)
+    assert not (tmp_path / f"antigravity-{denied}.attempt").exists()
+    with pytest.raises(FileExistsError):
+        admit("300000-1" if independent else "full")
 
 
 def test_ac11_harness_d6_and_bound_controls(tmp_path, monkeypatch):
@@ -692,6 +708,9 @@ def test_ac11_harness_pending_full_followed_by_required_skip(
 
     cli = "antigravity"
     directory = _synthetic_stage(tmp_path, monkeypatch)
+    directory.mkdir(mode=0o700, parents=True)
+    proof, _ = _bound_proof(directory, live.profile(cli, {}), False)
+    monkeypatch.setattr(live, "qualification_evidence", lambda *a: proof)
     calls = []
 
     def summarize(**values):
@@ -1283,6 +1302,28 @@ def test_ac11_harness_history_confirms_observations_only(tmp_path, skip):
         inspect()
     short.write_bytes(jsonl(rows))
     if skip:
+        multiline = [f"Record 02/{i:03d} synthetic" for i in range(12)]
+        multiline[6] = "Receipt 1587abc043047788"
+        # This is an omitted file. Only a fragment, never its entire body,
+        # is present in otherwise matching generation metadata.
+        for start, end in ((1, 8), (5, 9)):
+            hidden_lines = "\n".join(
+                f"{i}: {multiline[i - 1]}" for i in range(start, end + 1)
+            ).encode()
+            with sqlite3.connect(metadata) as conn:
+                conn.execute(
+                    "UPDATE gen_metadata SET data=?",
+                    (b"\x00".join([*rendered, hidden_lines]),),
+                )
+            with pytest.raises(AssertionError):
+                live.antigravity_history(
+                    jsonl(events),
+                    cwd,
+                    prompt,
+                    expected,
+                    store=home,
+                    excluded=[(targets[1][0], "\n".join(multiline).encode())],
+                )
         hidden = b"1: beta\n(no newline at end of file)"
         extra = dict(
             step_index=len(rows),
@@ -1332,6 +1373,9 @@ def test_ac11_harness_history_confirms_observations_only(tmp_path, skip):
         )
         for log in (full, short):
             log.write_bytes(jsonl([rows[0], shortened, *rows[2:]]))
+        # A substring hit in a longer return is not an exact prefix result.
+        with pytest.raises(AssertionError):
+            inspect()
         with sqlite3.connect(metadata) as conn:
             conn.execute(
                 "UPDATE gen_metadata SET data=?",
@@ -1376,11 +1420,22 @@ def _measured_probe(case, status, profile, proof_id, *, independent=False):
     failures = []
     receipts = []
     digests = []
+    renders = []
+    downstream = []
     names = []
-    for i in (1, 2, 3):
+    sizes = [33334] * 3 + [33333] * 6 if case == "300000-1" else [1024] * 3
+    for i, size in enumerate(sizes, 1):
         name = f"part-{i:02d}.txt"
-        digest = live.digest(bytes([i]) * 1024)
-        fixture.append(dict(path=name, sha256=digest, bytes=1024, lines=12))
+        code = f"{i:016x}"
+        records = [
+            f"Record {i:02d}/{j:03d} ".encode() + b"value " * 14 + b"\n"
+            for j in range(size // 95 + 2)
+        ]
+        records[len(records) // 2] = f"Receipt {code}\n".encode()
+        raw = b"".join(records)[:size]
+        lines = len(raw.splitlines())
+        digest = live.digest(raw)
+        fixture.append(dict(path=name, sha256=digest, bytes=size, lines=lines))
         omit = i == 2 and case == "skip"
         if not omit:
             names.append(name)
@@ -1394,7 +1449,14 @@ def _measured_probe(case, status, profile, proof_id, *, independent=False):
                     out_of_scope=False,
                 )
             )
-            receipts.append(f"{i:016x}")
+            receipts.append(code)
+            renders.append(len(live._rendering(raw)[1].encode()))
+            if independent:
+                observed = raw[:25000] if status == "clipped" and i == 2 else raw
+                assert code.encode() in observed
+                downstream.append(
+                    dict(path=name, bytes=len(observed), sha256=live.digest(observed))
+                )
             digests.append(digest)
         credited = independent and not omit
         if not credited:
@@ -1407,11 +1469,11 @@ def _measured_probe(case, status, profile, proof_id, *, independent=False):
         pieces.append(
             dict(
                 path=name,
-                bytes=1024,
-                lines=12,
+                bytes=size,
+                lines=lines,
                 status="complete" if credited else "unobserved",
                 credited=credited,
-                missing=[] if credited else [[0, 1024]],
+                missing=[] if credited else [[0, size]],
                 gaps=[] if credited else None,
             )
         )
@@ -1434,12 +1496,12 @@ def _measured_probe(case, status, profile, proof_id, *, independent=False):
         stored=len(digests),
         reads=len(digests),
         pieces=digests,
-        rendered=[1091] * len(digests),
+        rendered=renders,
         prompt_bytes=1200,
         truncated=0,
-        transcripts=[dict(bytes=10240, sha256=d * 64) for d in "cd"],
+        transcripts=[dict(bytes=sum(renders) + 10240, sha256=d * 64) for d in "cd"],
     )
-    return dict(
+    record = dict(
         case=case,
         profile=profile,
         stage="m3",
@@ -1479,6 +1541,50 @@ def _measured_probe(case, status, profile, proof_id, *, independent=False):
         proof_reference="verification/synthetic.log",
         control_sources={"fixture": "a" * 64},
     )
+    if independent:
+        record["downstream"] = downstream
+    if status == "clipped":
+        pieces[1].update(
+            status="incomplete",
+            credited=False,
+            gaps=[[25000, sizes[1]]],
+            missing=[[0, sizes[1]]],
+        )
+        evaluation.update(
+            outcome="limitation",
+            failures=["piece 2 part-02.txt: incomplete, the model received less"],
+        )
+        record["measurement"].update(outcome="limitation")
+    if status in {"timeout", "lost"}:
+        live._pending(record, status, "synthetic interruption")
+        for key in (
+            "evaluation",
+            "history",
+            "receipts",
+            "trace",
+            "downstream",
+            "output_sha256",
+        ):
+            record.pop(key, None)
+        record.update(filesystem_cleanup=False, inspection_required=True)
+    return record
+
+
+def _bound_proof(directory, profile, independent):
+    record = _measured_probe(
+        "full",
+        "whole" if independent else "no-channel",
+        profile,
+        None,
+        independent=independent,
+    )
+    proof = {
+        k: record[k]
+        for k in ("checks", "control_sources", "proof_reference", "profile")
+    }
+    proof.update(controls={str(n): True for n in range(1, 15)}, proof_sha256="b" * 64)
+    live._write_once(directory / "antigravity-channels.json", proof)
+    return proof, live.digest(json.dumps(proof, sort_keys=True).encode())
 
 
 def test_ac11_live_measurement_requires_consistent_evidence():
@@ -1540,18 +1646,38 @@ def test_ac11_live_measurement_requires_consistent_evidence():
 
 
 @pytest.mark.parametrize(
-    "missing", ["history", "piece", "trace", "receipts", "failure"]
+    "missing",
+    [
+        "history",
+        "piece",
+        "trace",
+        "receipts",
+        "failure",
+        "tool",
+        "source",
+        "proof",
+        "channels",
+    ],
 )
 def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
     """Neither a matching slot nor a status label establishes a measured result."""
     profile = dict(live.REVIEWERS["antigravity"], version="1.5.32")
+    proof, key = _bound_proof(tmp_path, profile, False)
     for case, status in (("full", "no-channel"), ("skip", "omitted")):
-        live.claim(tmp_path, "m3", "antigravity", case, profile, proof_id="bound")
-        saved = _measured_probe(case, status, profile, "bound")
+        live.claim(tmp_path, "m3", "antigravity", case, profile, proof_id=key)
+        saved = _measured_probe(case, status, profile, key)
         live._write_once(tmp_path / f"antigravity-{case}.json", saved)
     p = tmp_path / "antigravity-full.json"
     changed = json.loads(p.read_bytes())
-    if missing == "piece":
+    if missing == "tool":
+        changed["trace"]["events"][1]["tool"] = "list_dir"
+    elif missing == "source":
+        changed["control_sources"]["fixture"] = "8" * 64
+    elif missing == "proof":
+        changed["proof_reference"] = "verification/different.log"
+    elif missing == "channels":
+        changed["checks"][0]["evidence"] = "different"
+    elif missing == "piece":
         changed["evaluation"]["pieces"].pop()
     elif missing == "failure":
         changed["evaluation"]["failures"].append("version: differs")
@@ -1562,7 +1688,7 @@ def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
         tmp_path,
         "antigravity",
         saved,
-        dict(checks=saved["checks"], controls={str(i): True for i in range(1, 15)}),
+        proof,
     )
     series = live.read_case(tmp_path, "antigravity", "series")
     assert series["outcome"] == "pending" and not series["credited"]
@@ -1570,13 +1696,24 @@ def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
 
 
 @pytest.mark.parametrize(
-    "bad", ["denied", "lost-piece", "unconfirmed-omission", "mixed-profile"]
+    "bad",
+    [
+        "denied",
+        "lost-piece",
+        "unconfirmed-omission",
+        "mixed-profile",
+        "tool",
+        "source",
+        "proof",
+        "channels",
+    ],
 )
 def test_ac11_restart_requires_demonstrated_prefix(tmp_path, bad):
     profile = dict(live.REVIEWERS["antigravity"], version="1.5.32")
+    _, key = _bound_proof(tmp_path, profile, True)
     for case, status in (("full", "whole"), ("skip", "omitted")):
-        live.claim(tmp_path, "m3", "antigravity", case, profile, proof_id="bound")
-        saved = _measured_probe(case, status, profile, "bound", independent=True)
+        live.claim(tmp_path, "m3", "antigravity", case, profile, proof_id=key)
+        saved = _measured_probe(case, status, profile, key, independent=True)
         live._write_once(tmp_path / f"antigravity-{case}.json", saved)
     p = tmp_path / (
         "antigravity-skip.json"
@@ -1584,7 +1721,15 @@ def test_ac11_restart_requires_demonstrated_prefix(tmp_path, bad):
         else "antigravity-full.json"
     )
     changed = json.loads(p.read_bytes())
-    if bad == "denied":
+    if bad == "tool":
+        changed["trace"]["events"][1]["tool"] = "list_dir"
+    elif bad == "source":
+        changed["control_sources"]["fixture"] = "8" * 64
+    elif bad == "proof":
+        changed["proof_reference"] = "verification/different.log"
+    elif bad == "channels":
+        changed["checks"][0]["evidence"] = "different"
+    elif bad == "denied":
         changed["measurement"].update(outcome="insufficient", credited=False)
     elif bad == "lost-piece":
         changed["evaluation"]["pieces"].pop()
@@ -1594,5 +1739,37 @@ def test_ac11_restart_requires_demonstrated_prefix(tmp_path, bad):
         changed["trace"]["summary_only"].append("part-02.txt")
     p.write_text(json.dumps(changed))
     with pytest.raises(AssertionError):
-        live.claim(tmp_path, "m3", "antigravity", "300000-1", profile, proof_id="bound")
+        live.claim(tmp_path, "m3", "antigravity", "300000-1", profile, proof_id=key)
     assert not (tmp_path / "antigravity-300000-1.attempt").exists()
+
+
+def test_ac11_restart_checks_pending_cleanup_before_omission(tmp_path):
+    profile = dict(live.REVIEWERS["antigravity"], version="1.5.32")
+    _, key = _bound_proof(tmp_path, profile, False)
+    live.claim(tmp_path, "m3", "antigravity", "full", profile, proof_id=key)
+    record = _measured_probe("full", "timeout", profile, key)
+    record.update(
+        inspection_required=False, filesystem_cleanup=False, process_cleanup=False
+    )
+    live._write_once(tmp_path / "antigravity-full.json", record)
+    with pytest.raises(AssertionError, match="inspect"):
+        live.claim(tmp_path, "m3", "antigravity", "skip", profile, proof_id=key)
+    assert not (tmp_path / "antigravity-skip.attempt").exists()
+    (tmp_path / "antigravity-full.inspected").write_text("reviewed and cleaned")
+    live.claim(tmp_path, "m3", "antigravity", "skip", profile, proof_id=key)
+
+
+def test_ac11_restart_rejects_malformed_volume_separately(tmp_path):
+    profile = dict(live.REVIEWERS["antigravity"], version="1.5.32")
+    _, key = _bound_proof(tmp_path, profile, True)
+    for case, status in (("full", "whole"), ("skip", "omitted"), ("300000-1", "whole")):
+        live.claim(tmp_path, "m3", "antigravity", case, profile, proof_id=key)
+        saved = _measured_probe(
+            "skip" if case == "skip" else "full", status, profile, key, independent=True
+        )
+        saved["case"] = saved["measurement"]["case"] = case
+        live._write_once(tmp_path / f"antigravity-{case}.json", saved)
+    assert live.read_case(tmp_path, "antigravity", "300000-1")["status"] == "pending"
+    with pytest.raises(AssertionError, match="stop escalation"):
+        live.claim(tmp_path, "m3", "antigravity", "300000-2", profile, proof_id=key)
+    assert not (tmp_path / "antigravity-300000-2.attempt").exists()
