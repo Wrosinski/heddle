@@ -58,6 +58,7 @@ from heddle.gate.preparation import (
 )
 from heddle.gate.registry import GATES, VERDICT_PRODUCING_GATES
 from heddle.gate.types import (
+    CLEANUP_WARNING,
     FailureReason,
     GateCanonicalReview,
     GateEngineFailure,
@@ -68,6 +69,7 @@ from heddle.gate.types import (
     GateType,
     PreparedGateRun,
     ResolvedGateInvocation,
+    failure_category,
 )
 from heddle.kernel.model import FeatureSnapshot, resolve_snapshot
 from heddle.kernel.project_config import KernelError, ProjectConfig, feature_state_path
@@ -3108,14 +3110,22 @@ def _gate_result(
                 severity=Severity.ADVISORY,
                 code="gate-output-structure",
                 message=(
+                    f"{parsed.gate} artifact {artifact_relpath} "
+                    f"was not accepted: {warning}"
+                )
+                if gate_exit != 0
+                else (
+                    # A cleanup failure the gate log could not record is no
+                    # structure drift in the accepted review.
+                    f"{parsed.gate} artifact {artifact_relpath} was accepted. "
+                    f"{warning}; inspect and remove the private files its "
+                    "attempt lists"
+                )
+                if failure_category(warning)[0] == CLEANUP_WARNING
+                else (
                     f"{parsed.gate} artifact {artifact_relpath} was accepted with "
                     f"recoverable structure drift: {warning}; inspect the original "
                     "review and normalize its presentation if coherence requires"
-                )
-                if gate_exit == 0
-                else (
-                    f"{parsed.gate} artifact {artifact_relpath} "
-                    f"was not accepted: {warning}"
                 ),
             )
             for warning in structure_warnings
@@ -3213,7 +3223,7 @@ def _failed_run_error(
             f"the {name} gate run did not complete cleanly: {failure_reason}{attempt}"
         ),
         hint=_failure_guidance_hint(
-            failure_reason.partition(":")[0], artifacts, workspace
+            failure_category(failure_reason)[0], artifacts, workspace
         ),
         details=(
             {"delivery": {**delivery_projection(refused), "route": "refused"}}

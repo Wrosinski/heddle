@@ -331,18 +331,18 @@ UTF-8 after serialization.
 | `physical_stdin_bytes` | Actual adapter input including framing. A preview with `physical_estimated` uses a placeholder for the future attempt path. |
 | `transport_payload_bytes`, `transport_index_bytes` | Payload and index for mandatory transport. Private pages use separate counts. |
 
-Each cited grant and each required source listed separately for a review
-without a feature workspace counts toward `sizes.required_inline`. Their
-serialized rows grow with the number of sources. The fixed pointers and
-collection counts belong to `sizes.navigation`.
+For plan review, find the `grants` workspace duty in `duties`. It points
+to the plan's Integrated Witness Proposal and the decisions in `state.yaml`.
+Read the proposal and check each cited decision ID in the ledger. For a grant
+made at the research checkpoint, follow the explicit local reference in the
+proposal. The duty lists those references in order, separated by a spaced
+vertical bar. A reference grants no execution authority.
 
-For plan review, use an explicit decision link such as
-`[D7](state.yaml#D7)` in the Integrated Witness Proposal, or put spaces
-around a dash that separates a decision from technical text. Plain
-`D7—read/write` and `D7—draft/notes` both cite D7. Enclose a literal path
-in backticks or use a file link that displays its own path. Check the
-grant sources in `duties`. A citation directs the reviewer to the decision
-and grants no execution authority.
+The serialized grant duty and the individual source rows for a review
+without a feature workspace count toward `sizes.required_inline`. Only
+the explicit research references can lengthen the grant duty in the same
+workspace. Additional decision IDs in prose add no launch bytes. Fixed
+navigation pointers and collection counts belong to `sizes.navigation`.
 
 A refused launch has no physical byte counts. Consult `duties` for required
 sources and workspace reads. Listing a workspace duty does not verify it.
@@ -357,6 +357,11 @@ displayed, the preview reports `open_ref_count` in place of `open_refs`.
 Use `heddle status` for the detailed references.
 
 ### Before upgrading or rolling back
+
+Preview reviews that were close to the Antigravity input limit. The new
+duty labels and navigation instructions can make a short list cost more
+bytes than before. A launch that previously fit can exceed 250,000 bytes
+even when every required block stays the same.
 
 Record completed reviews before upgrading. An unrecorded publication can
 need a new provider call when the launch identity changes. A recorded review

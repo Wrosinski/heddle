@@ -1,9 +1,10 @@
-"""Bounded, strict event capture shared by the two native review adapters."""
+"""Bounded, strict event capture shared by the two native review adapters,
+and AC-7's one cause order with its gate-log rule for every lane."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
@@ -134,72 +135,143 @@ def monitor_failure(monitor: MonitorResult) -> FailureReason | None:
     return None
 
 
+def ordered_causes(
+    *,
+    access: bool,
+    unattributed: FailureReason | None = None,
+    classified: Iterable[FailureReason | None] = (),
+    noted: Iterable[FailureReason | None] = (),
+    lost_log: OSError | None = None,
+) -> tuple[FailureReason | None, tuple[FailureReason, ...]]:
+    """AC-7's one cause order, from each lane's candidate causes as data.
+
+    Forbidden access comes first, then a stream whose results cannot be
+    attributed, then the lane's own classification in its order, then any
+    failure noted after the run. Each detected cause is kept once, so none
+    permits a retry. A gate-log write that failed after access
+    (``lost_log``) is an execution failure and never hides access; without
+    access it is raised. Return the primary cause, or None, and the others.
+    """
+    if lost_log is not None and not access:
+        raise lost_log
+    causes = tuple(
+        dict.fromkeys(
+            cause
+            for cause in (
+                FailureReason.OUT_OF_SCOPE_ACCESS if access else None,
+                unattributed,
+                *classified,
+                *noted,
+                FailureReason.EXECUTION_FAILURE if lost_log is not None else None,
+            )
+            if cause is not None
+        )
+    )
+    return (causes[0] if causes else None), causes[1:]
+
+
+class RunLog:
+    """A run's diagnostic gate-log writes under AC-7's rule. Until
+    ``access`` is set, a write the log cannot take is raised. Once the run
+    established out-of-scope access, it is kept as ``lost`` for
+    ``ordered_causes`` and noted as a post-run error where the log allows."""
+
+    def __init__(self, paths: GatePaths, *, access: bool = False) -> None:
+        self.paths = paths
+        self.access = access
+        self.lost: OSError | None = None
+
+    @contextmanager
+    def kept(self) -> Iterator[None]:
+        """Run one diagnostic write, or several, under the rule."""
+        try:
+            yield
+        except OSError as error:
+            if not self.access:
+                raise
+            if self.lost is None:
+                self.lost = error
+            _note_post_run(self.paths, error)
+
+
+def with_lost_log(result: ExecutionResult, error: OSError) -> ExecutionResult:
+    """``result`` after a gate-log write that followed it failed: one more
+    execution failure when it established access, else ``error`` raised."""
+    failure, others = ordered_causes(
+        access=result.failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS,
+        classified=(result.failure_reason, *result.other_failures),
+        lost_log=error,
+    )
+    return replace(result, failure_reason=failure, other_failures=others)
+
+
+def note_stream_fault(paths: GatePaths, fault: OSError | None, *, access: bool) -> None:
+    """A stream that failed after its bytes were read: without access the
+    fault is raised, before any classification; with access the gate log
+    keeps its message if it can, and classification still runs."""
+    if fault is None:
+        return
+    if not access:
+        raise fault
+    _note_post_run(paths, fault)
+
+
 def audited_result(
     paths: GatePaths,
     monitor: MonitorResult,
-    stream: NativeStream,
-    reaches: Callable[[list[dict[str, Any]]], bool],
-    classify: Callable[[bool], ExecutionResult],
+    outcome: ExecutionResult | Exception,
+    *,
+    access: bool,
+    fault: OSError | None,
 ) -> ExecutionResult:
-    """Audit access once, before anything that can fail, then classify.
+    """A native lane's result from its audit's access verdict, its
+    classification ``outcome`` (a result, or the exception classification
+    raised) and the stream ``fault``, all as data.
 
     Access to ``reviews/`` is checked in every complete event the bounded
-    stream shows, so no fault after the read, malformed field, later read or
-    derived artifact can hide it. ``classify`` receives the verdict. When it
-    or the stream fails after access, access stays the primary cause, the
-    provider's own ending and this failure follow it, and the gate log keeps
-    the failure's message if it can be written. Without access the failure
-    is raised unchanged.
+    stream shows, before anything that can fail, so no fault after the read,
+    malformed field, later read or derived artifact can hide it. When
+    classification or the stream fails after access, access stays the
+    primary cause, the provider's own ending and this failure follow it, and
+    the gate log keeps the failure's message if it can be written. Without
+    access the failure is raised unchanged.
 
     A stream that failed after its bytes were read, with access, is still
     classified from those bytes, which access keeps from counting, so the
     provider's own findings stay causes beside the fault.
     """
-    access = reaches(stream.visible_events)
-    fault = stream.fault
-    try:
-        if fault is not None:
-            if not access:
-                raise fault
-            _note_post_run(paths, fault)
-        result = classify(access)
-    except Exception as error:
+    if isinstance(outcome, Exception):
         if not access:
-            raise
-        _note_post_run(paths, error)
-    else:
-        if fault is None:
-            return result
-        causes = dict.fromkeys(
-            cause
-            for cause in (
-                FailureReason.OUT_OF_SCOPE_ACCESS,
-                result.failure_reason,
-                *result.other_failures,
-                FailureReason.EXECUTION_FAILURE,
-            )
-            if cause is not None
+            raise outcome
+        _note_post_run(paths, outcome)
+        failure, others = ordered_causes(
+            access=True,
+            classified=(monitor_failure(monitor),),
+            noted=(FailureReason.EXECUTION_FAILURE,),
         )
-        return replace(
-            result,
-            failure_reason=FailureReason.OUT_OF_SCOPE_ACCESS,
-            other_failures=tuple(causes)[1:],
-            response_warning=None,
+        return ExecutionResult(
+            monitor=monitor,
+            cli_exit=monitor.exit_code,
+            failure_reason=failure,
+            raw_out_path=paths.raw_out,
+            msg_out_path=paths.last_message,
+            filtered_jsonl_path=None,
+            codex_diagnostics=None,
+            json_message_path=None,
+            other_failures=others,
         )
-    ended = monitor_failure(monitor)
-    return ExecutionResult(
-        monitor=monitor,
-        cli_exit=monitor.exit_code,
-        failure_reason=FailureReason.OUT_OF_SCOPE_ACCESS,
-        raw_out_path=paths.raw_out,
-        msg_out_path=paths.last_message,
-        filtered_jsonl_path=None,
-        codex_diagnostics=None,
-        json_message_path=None,
-        other_failures=(
-            *(() if ended is None else (ended,)),
-            FailureReason.EXECUTION_FAILURE,
-        ),
+    if fault is None:
+        return outcome
+    failure, others = ordered_causes(
+        access=access,
+        classified=(outcome.failure_reason, *outcome.other_failures),
+        noted=(FailureReason.EXECUTION_FAILURE,),
+    )
+    return replace(
+        outcome,
+        failure_reason=failure,
+        other_failures=others,
+        response_warning=None,
     )
 
 

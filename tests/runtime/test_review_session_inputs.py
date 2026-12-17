@@ -1077,7 +1077,16 @@ def test_ac7_corrupt_staging_blocks_one_spawn_and_preserves_peer(
 
 
 @pytest.mark.parametrize(
-    "fault", ["intact", "damaged", "forbidden", "both", "later-codex", "later-claude"]
+    "fault",
+    [
+        "intact",
+        "cleanup",
+        "damaged",
+        "forbidden",
+        "both",
+        "later-codex",
+        "later-claude",
+    ],
 )
 def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
     tmp_path, monkeypatch, fault
@@ -1109,6 +1118,15 @@ def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
         raw.write_bytes(partial + b"\n" + access if later else access + partial)
 
     _watch_monitor(monkeypatch, claude if cli == "claude" else codex, after=truncate)
+    if fault == "cleanup":
+        remove = shutil.rmtree
+
+        def refuse(path, *args, **kwargs):
+            if Path(path) in roots:
+                raise PermissionError("cannot clean truncated launch")
+            return remove(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", refuse)
     result = run_slot(SCAFFOLD, SECONDARY if cli == "claude" else PRIMARY)
     (attempt,) = _attempts(state)
     if fault == "intact":
@@ -1123,6 +1141,9 @@ def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
     assert attempt["source"] is None and attempt["interpretation"] is None
     detail = json.dumps(result.to_envelope())
     assert "truncated-output" in detail
+    if fault == "cleanup":
+        assert "cannot clean truncated launch" in detail + _log(state, attempt)
+        assert (roots[0].parent / REPORTS_PENDING).exists()
     if fault in {"damaged", "both"}:
         assert manifest(calls[0][1])["private_inputs"]["index"] in detail
     if foreign_access:
@@ -1261,6 +1282,93 @@ def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
     detail = json.dumps(recovered.to_envelope())
     assert root.parent.name in detail and "cleanup" in detail.lower()
     assert attempt["attempt_id"] in detail
+
+
+@pytest.mark.parametrize(
+    "later",
+    ["none", "response", "replaced-listing", "audit-write-error", "status-write-error"],
+)
+def test_ac5_ac7_antigravity_keeps_completed_peer_access(tmp_path, monkeypatch, later):
+    """A completed peer read remains decisive across updates and diagnostics."""
+    policy = entry(SCAFFOLD, primary=SOL, secondary=NEON)
+    host, state = current_host(
+        tmp_path, monkeypatch, stage="scaffold", overrides={SCAFFOLD: policy}
+    )
+    _enable_anti(host)
+    (host / AUX).parent.mkdir()
+    (host / AUX).touch()
+    primary = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    peer = run_slot(SCAFFOLD, PRIMARY)
+    assert peer.ok and peer.data["accepted"] and len(primary) == 1
+    (original,) = _attempts(state)
+    artifact = host / peer.data["artifact"]
+    before = artifact.read_bytes()
+
+    def access(cli, text, stream):
+        assert cli == "antigravity"
+        if later == "replaced-listing":
+            stream.run("rg -l TODO plans", str(artifact.relative_to(host)))
+            initial = stream.events[-1]["step_update"]
+            assert initial["state"] == "DONE"
+            updated = dict(
+                initial, tool_info=dict(initial["tool_info"], output="plans/plan.md")
+            )
+            stream.events.append(dict(event="step_update", step_update=updated))
+            return
+        read_event(cli, stream, artifact, output=before.decode())
+        completed = stream.events[-1]["step_update"]
+        assert completed["state"] == "DONE"
+        if later == "response":
+            stream.events.append(
+                dict(
+                    event="step_update",
+                    step_update=dict(
+                        conversation_id=completed["conversation_id"],
+                        step_index=completed["step_index"],
+                        state="DONE",
+                        step_type="agent_response",
+                    ),
+                )
+            )
+
+    calls = providers(
+        monkeypatch, host, lambda *_: review_content(SCAFFOLD), event=access
+    )
+    failed_writes = []
+    if later.endswith("-write-error"):
+        from heddle.gate import runner
+
+        module, prefix = (
+            (antigravity, "AgyCall:")
+            if later == "audit-write-error"
+            else (runner, "Status:")
+        )
+        append = module.append_log
+
+        def fail_call(log, message):
+            if message.startswith(prefix):
+                failed_writes.append(message)
+                raise OSError("injected log write failure")
+            return append(log, message)
+
+        monkeypatch.setattr(module, "append_log", fail_call)
+
+    result = execute(ops.RunGate(SCAFFOLD, feature=V7_FEATURE, **NEON))
+    assert len(calls) == 1 and len(primary) == 1
+    earlier, failed = _attempts(state)
+    assert earlier == original and artifact.read_bytes() == before
+    if later.endswith("-write-error"):
+        assert failed_writes
+    assert result.exit_code == 3 and not result.ok
+    assert failed["source"] is None and failed["interpretation"] is None
+    assert failed["outcome"]["kind"] == "engine-failure"
+    reason = failed["outcome"]["reason"]
+    assert reason.startswith("out-of-scope-access"), reason
+    assert reason in result.error.message
+    if later.endswith("-write-error"):
+        assert "execution-failure" in reason
+        detail = json.dumps(result.to_envelope()) + _log(state, failed)
+        assert "injected log write failure" in detail
 
 
 @pytest.mark.parametrize(
@@ -1479,6 +1587,104 @@ def test_ac7_claude_size_failure_survives_foreign_read(tmp_path, monkeypatch, fo
     assert "invalid-output-structure" in reason or "byte limit" in reason
     assert "byte limit" in _log(state, attempt)
     assert not list((state.parent / "reviews").glob("*.capture.json"))
+
+
+@pytest.mark.parametrize(
+    "reviewer", [SOL, OPUS, NEON], ids=["codex", "claude", "antigravity"]
+)
+@pytest.mark.parametrize("damage", ["intact", "altered", "missing"])
+def test_ac5_ac7_prompt_integrity_without_a_private_index(
+    tmp_path, monkeypatch, reviewer, damage
+):
+    """The staged prompt is mandatory even on discovery with no optional files."""
+    host, state = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="plan-review",
+        overrides={PLAN: entry(PLAN, primary=reviewer)},
+    )
+    if reviewer == NEON:
+        _enable_anti(host)
+    calls = providers(monkeypatch, host, lambda *_: review_content(PLAN))
+    adapter = {"codex": codex, "claude": claude, "antigravity": antigravity}[
+        reviewer["cli"]
+    ]
+    monitor = adapter.run_monitored
+    checked = []
+
+    def after_dispatch(command, raw_out, *args, **kwargs):
+        if adapter != antigravity:
+            kwargs["before_spawn"]()
+        result = monitor(command, raw_out, *args, **kwargs)
+        prompt = raw_out.parent / "prompt.md"
+        text = prompt.read_text()
+        assert private_root(text, host, state.parent) is None
+        assert text == calls[-1][1] and raw_out.stat().st_size
+        checked.append(prompt)
+        if damage == "altered":
+            prompt.write_bytes(b"!" + prompt.read_bytes()[1:])
+        if damage == "missing":
+            prompt.unlink()
+        return result
+
+    monkeypatch.setattr(adapter, "run_monitored", after_dispatch)
+    result = execute(ops.RunGate(PLAN, feature=V7_FEATURE, **reviewer))
+    assert len(calls) == len(checked) == 1
+    (attempt,) = _attempts(state)
+    if damage == "intact":
+        assert result.exit_code == 0 and result.ok and result.data["accepted"]
+        assert attempt["outcome"]["kind"] == "canonical-review"
+        return
+    assert result.exit_code == 3 and not result.ok
+    assert attempt["outcome"]["kind"] == "engine-failure"
+    assert attempt["source"] is None and attempt["interpretation"] is None
+    reason = attempt["outcome"]["reason"]
+    assert "prompt.md" in reason and reason in result.error.message
+    detail = json.dumps(result.to_envelope())
+    assert attempt["attempt_id"] in detail and "retry" in detail.lower()
+
+
+@pytest.mark.parametrize(
+    "reviewer", [SOL, OPUS, NEON], ids=["codex", "claude", "antigravity"]
+)
+def test_ac7_missing_private_directory_cannot_hide_prompt_damage(
+    tmp_path, monkeypatch, reviewer
+):
+    host, state = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="scaffold",
+        overrides={SCAFFOLD: entry(SCAFFOLD, primary=reviewer)},
+    )
+    if reviewer == NEON:
+        _enable_anti(host)
+    (host / AUX).parent.mkdir()
+    (host / AUX).touch()
+    removed = []
+
+    def damage(cli, text):
+        root, index = _index(text, host, state)
+        assert AUX in items(root, index, "untracked_files")
+        prompt = root.parent / "prompt.md"
+        assert prompt.read_text() == text
+        prompt.write_text("changed after dispatch")
+        shutil.rmtree(root)
+        removed.append(root)
+        return review_content(SCAFFOLD)
+
+    calls = providers(monkeypatch, host, damage)
+    result = execute(ops.RunGate(SCAFFOLD, feature=V7_FEATURE, **reviewer))
+    assert len(calls) == len(removed) == 1
+    assert result.exit_code == 3 and not result.ok
+    (attempt,) = _attempts(state)
+    assert attempt["outcome"]["kind"] == "engine-failure"
+    assert attempt["source"] is None and attempt["interpretation"] is None
+    reason = attempt["outcome"]["reason"]
+    assert removed[0].name in reason
+    assert "prompt.md" in reason, reason
+    assert reason in result.error.message
+    detail = json.dumps(result.to_envelope())
+    assert attempt["attempt_id"] in detail and "retry" in detail.lower()
 
 
 @pytest.mark.parametrize("damage_prompt", [False, True])
@@ -1706,6 +1912,131 @@ def test_ac7_cleanup_leaves_one_peer_for_standalone_verification(tmp_path, monke
         "codex",
         "antigravity",
     ]
+
+
+@pytest.mark.parametrize("access", ["allowed", "peer"])
+@pytest.mark.parametrize(
+    "log_failure", [False, True], ids=["cleanup-only", "cleanup-and-log"]
+)
+def test_ac7_ac10_cleanup_log_failure_preserves_the_returned_outcome(
+    tmp_path, monkeypatch, access, log_failure
+):
+    """Cleanup and diagnostic failures must not change provider response credit."""
+    from heddle.gate import runner
+
+    host, state = _scaffold(tmp_path, monkeypatch)
+    first_calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    peer = run_slot(SCAFFOLD, SECONDARY)
+    assert peer.ok and peer.data["accepted"] and len(first_calls) == 1
+    (original,) = _attempts(state)
+    artifact = host / peer.data["artifact"]
+    before = artifact.read_bytes()
+    remaining = {}
+    failed_writes = []
+
+    def observe(cli, text, stream):
+        root, index = _index(text, host, state)
+        assert AUX in items(root, index, "untracked_files")
+        remaining.update(
+            {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.iterdir()}
+        )
+        if access == "peer":
+            return read_event(cli, stream, artifact, output=before.decode())
+        return []
+
+    calls = providers(
+        monkeypatch, host, lambda *_: review_content(SCAFFOLD), event=observe
+    )
+    remove = shutil.rmtree
+    append = runner.append_log
+
+    def refuse(path, *args, **kwargs):
+        if any(Path(path) == p.parent for p in remaining):
+            raise PermissionError("injected private cleanup failure")
+        return remove(path, *args, **kwargs)
+
+    def fail_warning(log, message):
+        if message.startswith("CleanupWarning:"):
+            failed_writes.append(message)
+            raise OSError("injected cleanup diagnostic write failure")
+        return append(log, message)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(shutil, "rmtree", refuse)
+        if log_failure:
+            faults.setattr(runner, "append_log", fail_warning)
+        result = run_slot(SCAFFOLD, PRIMARY)
+    assert len(calls) == len(first_calls) == 1 and remaining
+    assert bool(failed_writes) == log_failure
+    earlier, attempt = _attempts(state)
+    assert earlier == original and artifact.read_bytes() == before
+    inventory = {state.parent / a["path"]: a["sha256"] for a in attempt["artifacts"]}
+    for file, digest in remaining.items():
+        assert file.is_file() and inventory.get(file) == digest
+    if access == "peer":
+        assert result.exit_code == 3 and not result.ok
+        assert attempt["source"] is None and attempt["interpretation"] is None
+        assert attempt["outcome"]["kind"] == "engine-failure"
+        reason = attempt["outcome"]["reason"]
+        assert reason.startswith("out-of-scope-access"), reason
+        assert reason in result.error.message
+    else:
+        assert result.exit_code == 0 and result.ok and result.data["accepted"]
+        assert attempt["outcome"]["kind"] == "canonical-review"
+        assert result.data["run_id"] == attempt["attempt_id"]
+    detail = json.dumps(result.to_envelope()) + _log(state, attempt)
+    assert (
+        attempt["attempt_id"] in detail and "injected private cleanup failure" in detail
+    )
+    if log_failure:
+        assert "injected cleanup diagnostic write failure" in detail
+
+
+def test_ac7_cleanup_keeps_neon_quota_fallback(tmp_path, monkeypatch):
+    """Cleanup adds a warning to the failed attempt. Its round still needs Opus."""
+    from tests.gate import test_antigravity_runner as lane
+
+    agy = lane.install_agy(tmp_path, monkeypatch)
+    host, state = current_host(
+        tmp_path,
+        monkeypatch,
+        stage="implement",
+        overrides={MILESTONE: entry(MILESTONE, primary=NEON)},
+    )
+    (host / AUX).parent.mkdir(exist_ok=True)
+    (host / AUX).touch()
+    agy.scenario(
+        [lane.init_event(), lane.quota_line("RESOURCE_EXHAUSTED", False), {"$exit": 3}]
+    )
+    remaining = []
+    remove = shutil.rmtree
+
+    def refuse_once(path, *args, **kwargs):
+        if (
+            not remaining
+            and Path(path).name == "reports"
+            and (Path(path).parent / REPORTS_PENDING).exists()
+        ):
+            remaining.extend(Path(path).iterdir())
+            raise PermissionError("injected cleanup failure on quota")
+        return remove(path, *args, **kwargs)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(shutil, "rmtree", refuse_once)
+        result = lane.run_gate(MILESTONE)
+    attempts = _attempts(state)
+    assert remaining and len(agy.launches()) == 1
+    assert "injected cleanup failure on quota" in _log(state, attempts[0])
+    assert result.ok, result.error
+    assert len(agy.claude_calls()) == 1
+    failed, accepted = lane.gate_rows(state)
+    assert failed["failure_reason"].startswith("antigravity-quota")
+    assert result.data["fallback_from"]["run_id"] == failed["run_id"]
+    assert accepted["execution_config"]["model"] == OPUS["model"]
+    assert any(d.code == "model-fallback" for d in result.diagnostics)
+    assert {state.parent / a["path"] for a in attempts[0]["artifacts"]} >= set(
+        remaining
+    )
 
 
 def test_ac7_ac10_cleanup_failure_reports_every_file_without_losing_credit(

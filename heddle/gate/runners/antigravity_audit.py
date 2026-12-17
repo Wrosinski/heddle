@@ -39,7 +39,11 @@ coverage verdict and the redacted audit record. It orders nothing:
   the read.
 
 Each tool step is judged once, by its last update, in the order of its first
-appearance. Paths are placed as the ``reviews/`` check places them. File
+appearance. Forbidden access is also judged in each earlier update that the
+next one replaces, so a later update never erases it: a call of its own,
+whose directory changes stand, or shown command output. Coverage and every
+other verdict follow the last update. Paths are placed as the ``reviews/``
+check places them. File
 tools resolve relative paths against the launch directory; a ``run_command``
 starts at its ``Cwd`` or the launch directory, a ``cd`` moves it for the
 rest of that command, and ``send_command_input`` runs in the shell the
@@ -50,6 +54,7 @@ grounds nothing.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -217,6 +222,8 @@ class _Step:
     parameters: dict[str, Any]
     output: Any
     error: Any
+    # The step's earlier updates, in stream order.
+    earlier: tuple[_Step, ...] = ()
 
     @property
     def succeeded(self) -> bool:
@@ -226,11 +233,18 @@ class _Step:
     def ok(self) -> bool:
         return self.succeeded and self.output is not None
 
+    def same_call(self, other: _Step) -> bool:
+        return (self.kind, self.tool, self.parameters) == (
+            other.kind,
+            other.tool,
+            other.parameters,
+        )
+
 
 def _steps(events: Iterable[Mapping[str, Any]]) -> list[_Step]:
-    """Each step's last update, in the order of its first appearance."""
-    latest: dict[object, dict[str, Any]] = {}
-    order: list[object] = []
+    """Each step's last update, with its earlier ones, in the order of its
+    first appearance."""
+    updates: dict[object, list[Mapping[str, Any]]] = {}
     for number, event in enumerate(events):
         if event.get("event") != "step_update":
             continue
@@ -239,29 +253,31 @@ def _steps(events: Iterable[Mapping[str, Any]]) -> list[_Step]:
             continue
         index = update.get("step_index")
         key: object = index if isinstance(index, int) else f"event-{number}"
-        if key not in latest:
-            order.append(key)
-        latest[key] = update
-    steps = []
-    for position, key in enumerate(order):
-        update = latest[key]
-        info = update.get("tool_info")
-        info = info if isinstance(info, dict) else {}
-        parameters = info.get("parameters")
-        index = update.get("step_index")
-        steps.append(
-            _Step(
-                position=position,
-                index=index if isinstance(index, int) else None,
-                kind=str(update.get("step_type") or ""),
-                state=update.get("state"),
-                tool=str(update.get("tool_name") or info.get("name") or ""),
-                parameters=parameters if isinstance(parameters, dict) else {},
-                output=info.get("output"),
-                error=info.get("error"),
-            )
-        )
-    return steps
+        updates.setdefault(key, []).append(update)
+    return [
+        _step(position, every[-1], tuple(_step(position, u) for u in every[:-1]))
+        for position, every in enumerate(updates.values())
+    ]
+
+
+def _step(
+    position: int, update: Mapping[str, Any], earlier: tuple[_Step, ...] = ()
+) -> _Step:
+    info = update.get("tool_info")
+    info = info if isinstance(info, dict) else {}
+    parameters = info.get("parameters")
+    index = update.get("step_index")
+    return _Step(
+        position=position,
+        index=index if isinstance(index, int) else None,
+        kind=str(update.get("step_type") or ""),
+        state=update.get("state"),
+        tool=str(update.get("tool_name") or info.get("name") or ""),
+        parameters=parameters if isinstance(parameters, dict) else {},
+        output=info.get("output"),
+        error=info.get("error"),
+        earlier=earlier,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -311,6 +327,7 @@ class _Audit:
 
     # Steps -------------------------------------------------------------- #
     def judge(self, step: _Step) -> None:
+        found = self.judge_earlier(step)
         if step.kind == "subagent":
             self.flag(
                 FailureReason.ANTIGRAVITY_UNAPPROVED_TOOL,
@@ -324,6 +341,37 @@ class _Audit:
             self.unknown_steps.append(
                 {"step": step.index, "kind": step.kind, "state": step.state}
             )
+        self.violations += [
+            item for item in dict.fromkeys(found) if item not in self.violations
+        ]
+
+    def judge_earlier(self, step: _Step) -> list[AuditViolation]:
+        """The forbidden access of each earlier update the next one replaces:
+        a call of its own, whose directory changes then stand, or shown
+        command output. Nothing else of theirs counts."""
+        found: list[AuditViolation] = []
+        for item, following in zip(
+            step.earlier, (*step.earlier, step)[1:], strict=True
+        ):
+            moves = not item.same_call(following)
+            if not moves and not (
+                item.tool == "run_command"
+                and isinstance(item.output, str)
+                and item.output != following.output
+            ):
+                continue
+            apart = copy.copy(self)
+            apart.violations, apart.warnings, apart.calls = [], [], []
+            apart.unknown_steps, apart.targeted, apart.reads = [], {}, []
+            apart.judge(item)
+            found += [
+                violation
+                for violation in apart.violations
+                if violation.reason is FailureReason.OUT_OF_SCOPE_ACCESS
+            ]
+            if moves:
+                self.shell = apart.shell
+        return found
 
     def judge_tool(self, step: _Step) -> None:
         call: dict[str, Any] = {

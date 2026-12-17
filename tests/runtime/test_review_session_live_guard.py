@@ -1787,6 +1787,7 @@ def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
     "bad",
     [
         "denied",
+        "tool-count",
         "lost-piece",
         "unconfirmed-omission",
         "mixed-profile",
@@ -1814,6 +1815,8 @@ def test_ac11_restart_requires_demonstrated_prefix(tmp_path, bad):
         changed["receipts"][1] = f"{2:016x}"
     elif bad == "order":
         changed["receipts"][:2] = changed["receipts"][:2][::-1]
+    elif bad == "tool-count":
+        changed["observed_tool_calls"] = 0
     elif bad == "tool":
         changed["trace"]["events"][1]["tool"] = "list_dir"
     elif bad == "source":
@@ -1831,6 +1834,8 @@ def test_ac11_restart_requires_demonstrated_prefix(tmp_path, bad):
     else:
         changed["trace"]["summary_only"].append("part-02.txt")
     p.write_text(json.dumps(changed))
+    if bad == "tool-count":
+        assert live.read_case(tmp_path, "antigravity", target)["status"] == "pending"
     with pytest.raises(AssertionError):
         live.claim(tmp_path, "m3", "antigravity", "300000-1", profile, proof_id=key)
     assert not (tmp_path / "antigravity-300000-1.attempt").exists()
@@ -2601,7 +2606,12 @@ def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, faul
 
 @pytest.mark.parametrize(
     "change",
-    [dict(failed_request_check="launch"), dict(turns=65), dict(turns_observed=False)],
+    [
+        dict(failed_request_check="launch"),
+        dict(turns=65),
+        dict(turns_observed=False),
+        pytest.param(dict(observed_tool_calls=0), id="tool-count"),
+    ],
 )
 def test_ac11_restart_checks_claude_turns_and_request_status(tmp_path, change):
     cli = "claude"

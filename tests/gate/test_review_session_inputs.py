@@ -105,6 +105,17 @@ LEDGER = "DISPOSITION RERUN LEDGER"
 TESTS = "RELEVANT TEST FILES"
 MISSING = "FAIL missing prepared review input description"
 
+
+def _grant_source(workspace, *links):
+    return " | ".join(
+        (
+            f"{workspace}/plan.md#integrated-witness-proposal",
+            f"{workspace}/state.yaml#decisions",
+            *links,
+        )
+    )
+
+
 # Independent source bindings for _host and _prepare. Each role's exact duties
 # are compared to these even when preparation and delivery agree with each other.
 SOURCES = {
@@ -132,7 +143,7 @@ SOURCES = {
         ("milestone_diff", "changed_files", "untracked_files", "overlap"),
         "receipt.diff",
     ),
-    "grants": "plans/receipts/state.yaml#D7",
+    "grants": _grant_source("plans/receipts"),
     "tests": "tests/",
     "relevant_tests": TESTS,
     "verification": "assignment-1",
@@ -451,6 +462,16 @@ def _has_resolution_actor(text):
     return "resolution source: user" in text or '"resolution_source":"user"' in text
 
 
+def _assert_grant_source(run, workspace, *links):
+    # These first rounds carry no private index. The reviewer must see the
+    # same single workspace duty as the frozen description.
+    expected = [("workspace", _grant_source(workspace, *links))]
+    for rows in (_records(_layout(run)), manifest(run.transport.stdin)["duties"]):
+        assert [
+            (row["kind"], row["source"]) for row in rows if row["name"] == "grants"
+        ] == expected
+
+
 def _native_plan(tmp_path, monkeypatch, proposal):
     from heddle.gate import entry
     from heddle.kernel.model import resolve_snapshot
@@ -645,37 +666,38 @@ class TestPreparation:
         else:
             _assert_required_delta(first, last)
 
-    @pytest.mark.parametrize(
-        "proposal",
-        [
-            "Under [Decision D7](state.yaml#D7)—actions/checkout@v4 may run locally.",
-            "Under [Decision D7](state.yaml#D7) — actions/checkout@v4 may run locally.",
-            "CI/CD—[D7 approval](state.yaml#D7)—read/write access approved.",
-            "CI/CD—[Decision **D7** approved](state.yaml#D7)—read/write access.",
-            "Decision [D7](state.yaml#D7)—actions/checkout@v4 may run locally.",
-            "Decision [D7](state.yaml#D7) — actions/checkout@v4 may run locally.",
-            "CI/CD—[D7](state.yaml#D7)—read/write access approved.",
-            "CI/CD—[**D7**](state.yaml#D7)—read/write access approved.",
-            "See [D7](state.yaml#D7)—the/file.md for local approval.",
-            "D7—local execution approved.",
-            "**D7**—local execution approved.",
-            "Decision [D7](state.yaml#D7)—read/write access "
-            "to the disposable test host approved.",
-            "Decision [D7](state.yaml#D7) — read/write access approved.",
-            "**D7**—**CI/CD** approved.",
-            "D7—read/write access approved.",
-            "|Grant|Scope|\n|---|---|\n|D7|fixtures/one\\|D19\\|two.txt|",
-            "|Grant|Scope|\n|---|---|\n|D7|tests/lane.py|",
-        ],
-    )
-    def test_ac4_grant_at_markdown_boundary(self, tmp_path, monkeypatch, proposal):
-        run, workspace = _native_plan(tmp_path, monkeypatch, proposal)
-        assert [
-            r["source"] for r in _records(_layout(run)) if r["name"] == "grants"
-        ] == [f"{workspace}/state.yaml#D7"]
+    def test_ac4_grant_at_markdown_boundary(self, tmp_path):
+        # The proposal and state are authoritative. Changing the prose in
+        # that section must never enumerate IDs or change the launch.
+        ctx = _host(tmp_path, PLAN)
+        template = ctx.plan_content.replace(
+            "Verify each receipt.",
+            "See [research](brief.md#outside-the-proposal) for verification.",
+        )
+
+        def capture(proposal):
+            ctx.plan_content = template.replace("D7 permits fixtures.", proposal)
+            ctx.plan_path.write_text(ctx.plan_content)
+            return _prepare(ctx)
+
+        one = capture("D7 permits fixtures.")
+        many = capture(" / ".join(f"D{i}" for i in range(1, 21)))
+        ambiguous = capture(
+            "CI/CD—[Decision **D7**](state.yaml#D7)—read/write access.\n\n"
+            "|File|Scope|\n|---|---|\n"
+            r"|fixtures/one\|D7\|two.txt|D7—draft/notes.md|"
+        )
+        for other in (many, ambiguous):
+            assert one.prompt.transport == other.prompt.transport
+            assert one.transport == other.transport
+            assert _sizes(one) == _sizes(other)
+        for run in (one, many, ambiguous):
+            _assert_duties(run)
 
     @pytest.mark.parametrize("source", ["flat", "grants"])
     def test_ac2_repeated_duty_sources_are_required_material(self, tmp_path, source):
+        targets = [f"docs/proposals/receipts.md#trial-{i}" for i in range(20)]
+
         def prepare(count):
             if source == "flat":
                 role = "spec-review"
@@ -701,38 +723,55 @@ class TestPreparation:
                 name = "reports"
             else:
                 ctx = _host(tmp_path, PLAN)
-                ids = [f"D{i}" for i in range(1, count + 1)]
+                links = " ".join(
+                    f"[research](../../{target})" for target in targets[:count]
+                )
                 ctx.plan_content = ctx.plan_content.replace(
-                    "D7 permits fixtures.", "/".join(ids) + " permits fixtures."
+                    "D7 permits fixtures.", "D7 permits fixtures. " + links
                 )
                 ctx.plan_path.write_text(ctx.plan_content)
-                expected = [
-                    f"{ctx.workspace_dir.relative_to(ctx.repo_root)}/state.yaml#{key}"
-                    for key in ids
-                ]
+                expected = [_grant_source("plans/receipts", *targets[:count])]
                 name = "grants"
             run = _prepare(ctx)
             records = [r["source"] for r in _records(_layout(run)) if r["name"] == name]
             assert records == expected
             return run
 
-        _assert_required_delta(prepare(1), prepare(8 if source == "flat" else 20))
+        if source == "flat":
+            _assert_required_delta(prepare(1), prepare(8))
+            return
+
+        # Only the actual serialized research targets can grow inline. Adding
+        # the first one must not reclassify the fixed grant source or labels.
+        document = tmp_path / "docs/proposals/receipts.md"
+        document.parent.mkdir(parents=True)
+        document.write_text("".join(f"## Trial {i}\n\n" for i in range(len(targets))))
+        first, many = prepare(0), prepare(len(targets))
+        assert first.prompt.transport == many.prompt.transport
+        _assert_required_delta(first, many)
+        _assert_grant_source(many, "plans/receipts", *targets)
+        assert _sizes(many)["required_inline"] - _sizes(first)[
+            "required_inline"
+        ] == sum(len((" | " + link).encode()) for link in targets)
 
     def test_ac1_proposal_names_native_grant_sources(self, tmp_path, monkeypatch):
         proposal = (
             "Decision **D7** grants local execution. The research grant is in "
-            "[the research checkpoint](brief.md#local-grant).\n\n"
+            "[the checkpoint](brief.md#local-grant).\n\n"
             "See the [research grant](../../docs/proposals/receipts.md#scope) "
             "and the [style guide](../../docs/style.md).\n\n"
             "[Research grant](../../docs/proposals/receipts(v2).md#scope), "
             "[research grant](<../../docs/proposals/two words.md#scope>) "
             "and [research permission].\n\n"
             "See [research](../../docs/proposals/test%C2%A0grant.md#scope) "
-            "and [research](../../docs/proposals/family%E2%80%8Dgrant.md#scope)."
+            "and [research](../../docs/proposals/family%E2%80%8Dgrant.md#scope).\n\n"
+            "Recheck [research](../../docs/proposals/receipts.md#scope) "
+            "and [the checkpoint](brief.md#local-grant)."
         )
         run, workspace = _native_plan(tmp_path, monkeypatch, proposal)
-        assert _duty_sources(run, "grants", "workspace") == {
-            f"{workspace}/state.yaml#D7",
+        _assert_grant_source(
+            run,
+            workspace,
             f"{workspace}/brief.md#local-grant",
             "docs/proposals/receipts.md#scope",
             "docs/proposals/receipts(v2).md#scope",
@@ -740,58 +779,20 @@ class TestPreparation:
             "docs/proposals/shortcut.md#scope",
             "docs/proposals/test\u00a0grant.md#scope",
             "docs/proposals/family\u200dgrant.md#scope",
-        }
-
-    @pytest.mark.parametrize(
-        "proposal",
-        [
-            r"The local path is fixtures/one\|D7\|two.txt. No journey requested.",
-            "|File|Scope|\n|---|---|\n" + r"|fixtures/one\|D7\|two.txt|None|",
-        ],
-    )
-    def test_ac4_literal_pipes_in_paths_are_not_grants(
-        self, tmp_path, monkeypatch, proposal
-    ):
-        run, _ = _native_plan(tmp_path, monkeypatch, proposal)
-        assert not _duty_sources(run, "grants", "workspace")
-
-    @pytest.mark.parametrize(
-        "proposal",
-        [
-            "The only input file is [D7—draft/notes.md](D7—draft/notes.md). "
-            "No journey requested.",
-            "|File|Scope|\n|---|---|\n|D7—draft/notes.md|None|",
-            "The only input file is D7—draft/notes.md.",
-            "|File|Scope|\n|---|---|\n|D7—draft/project.code-workspace|None|",
-            "The local file is [D7—draft/meeting%20notes](D7—draft/meeting%20notes).",
-            "The local file is [D7—draft/meeting notes](D7—draft/meeting%20notes).",
-            "The local file is D7—draft/config.test_spec.",
-            "The local file is [D7—draft/notes](D7—draft/notes).",
-        ],
-    )
-    def test_ac4_dashed_path_does_not_invent_grant(
-        self, tmp_path, monkeypatch, proposal
-    ):
-        run, _ = _native_plan(tmp_path, monkeypatch, proposal)
-        assert not _duty_sources(run, "grants", "workspace")
+        )
 
     def test_ac1_proposal_examples_are_not_grants(self, tmp_path, monkeypatch):
         examples = (
             "No journey requested.\n\n"
-            "<!-- withdrawn example D88 -->\n\n"
-            "~~~md\nExample decision D89\n~~~\n\n"
+            "<!-- [research](brief.md#comment) -->\n\n"
+            "~~~md\n[research](brief.md#code)\n~~~\n\n"
             "[style guide](../../docs/D90/guide.md)\n\n"
             "A literal example: `[research](dummy.md)`.\n\n"
             "[research](https://example.invalid/research.md) and "
-            "[research](../../../outside.md).\n\n"
-            "See <https://example.invalid/D91/guide> or "
-            "https://example.invalid/D92/notes, "
-            "<D93@example.invalid> and person.D94@example.invalid."
-            "\n\nKeep https://example.invalid/name—D95 and docs/file–D96 "
-            "and D97—name@example.invalid as data."
+            "[research](../../../outside.md)."
         )
-        run, _ = _native_plan(tmp_path, monkeypatch, examples)
-        assert not _duty_sources(run, "grants", "workspace")
+        run, workspace = _native_plan(tmp_path, monkeypatch, examples)
+        _assert_grant_source(run, workspace)
 
     def test_ac1_mnemonic_git_prefix_keeps_unrepresented_test(self, tmp_path):
         from heddle.gate.diff import resolve_diff
@@ -847,18 +848,7 @@ class TestPreparation:
         ctx.prior_decisions[0]["resolution_source"] = "policy"
         run = _prepare(ctx)
         assert "resolution source: policy" in run.transport.stdin
-        assert _duty_sources(run, "grants", "workspace") == {
-            "plans/receipts/state.yaml#D7"
-        }
-
-        # Ordinary possessives and compact lists are prose citations too.
-        ctx.plan_content = ctx.plan_content.replace(
-            "D7 permits fixtures.",
-            "D7's local approval and D12/D13 apply. D14,D15 cover collection.",
-        )
-        ctx.plan_path.write_text(ctx.plan_content)
-        refs = _duty_sources(_prepare(ctx), "grants", "workspace")
-        assert refs == {f"plans/receipts/state.yaml#D{i}" for i in (7, 12, 13, 14, 15)}
+        _assert_grant_source(run, "plans/receipts")
 
     def test_ac1_frozen_tests_root_controls_classification(self, tmp_path, monkeypatch):
         from heddle.gate import preparation

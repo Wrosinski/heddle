@@ -56,6 +56,7 @@ from heddle.gate.results import (
 from heddle.gate.runners.antigravity_audit import AuditResult, audit_stream
 from heddle.gate.runners.context_window import log_context, prompt_tokens
 from heddle.gate.runners.environment import gate_agent_env
+from heddle.gate.runners.structured import RunLog, ordered_causes
 from heddle.gate.types import (
     AgyVersion,
     CompactionEvent,
@@ -671,6 +672,9 @@ def _launch(
         verify_optional_reports(paths, prepared)
         note_spawn()
 
+    # Until the access verdict, a diagnostic the gate log cannot take fails
+    # the run. After access, it costs none of the established causes.
+    log = RunLog(paths)
     try:
         monitor = note_monitor(
             run_monitored(
@@ -687,11 +691,8 @@ def _launch(
         context = agy_context(
             stream.events, f"{AGY_AUTO_COMPACT_ENV}={environment[AGY_AUTO_COMPACT_ENV]}"
         )
-        log_context(paths, context)
         # The post-run digest check binds credited reads to the frozen bytes.
         changes = file_changes(transport.files)
-        for change in changes:
-            append_log(paths.log, f"TransportWarning: during the run, {change}")
         audit = audit_stream(
             stream.events,
             launch_dir=checkout_root,
@@ -701,8 +702,9 @@ def _launch(
             chunk_paths=transport.chunks,
             transport_intact=not changes,
         )
-        _log_audit(paths, audit)
         violations = {item.reason for item in audit.violations}
+        # Classified before any diagnostic is written, so no log failure
+        # can hide access.
         outcome = classify_outcome(
             monitor,
             stream,
@@ -711,14 +713,28 @@ def _launch(
             uncovered=bool(audit.uncovered),
             transport_intact=audit.transport_intact,
         )
-        failure: FailureReason | None
-        others: tuple[FailureReason, ...] = ()
+        log.access = (
+            outcome is not None and outcome.reason is FailureReason.OUT_OF_SCOPE_ACCESS
+        )
+        with log.kept():
+            log_context(paths, context)
+        with log.kept():
+            for change in changes:
+                append_log(paths.log, f"TransportWarning: during the run, {change}")
+        with log.kept():
+            _log_audit(paths, audit)
+        classified: tuple[FailureReason | None, ...]
         if outcome is None:
-            failure = _write_response(paths, stream.results[0]["structured_output"])
+            classified = (
+                _write_response(paths, stream.results[0]["structured_output"]),
+            )
         else:
-            failure = outcome.reason
-            append_log(paths.log, f"AgyOutcome: {outcome.reason} ({outcome.detail})")
-            if failure is FailureReason.OUT_OF_SCOPE_ACCESS:
+            classified = (outcome.reason,)
+            with log.kept():
+                append_log(
+                    paths.log, f"AgyOutcome: {outcome.reason} ({outcome.detail})"
+                )
+            if log.access:
                 concurrent = lane_outcome(
                     monitor,
                     stream,
@@ -728,32 +744,47 @@ def _launch(
                     transport_intact=audit.transport_intact,
                 )
                 if concurrent is not None:
-                    others = (concurrent.reason,)
-                    append_log(
-                        paths.log,
-                        f"AgyOutcome: also {concurrent.reason} ({concurrent.detail})",
+                    classified = (concurrent.reason,)
+                    with log.kept():
+                        append_log(
+                            paths.log,
+                            f"AgyOutcome: also {concurrent.reason} "
+                            f"({concurrent.detail})",
+                        )
+                else:
+                    # The content checks still run. The response is never
+                    # kept. Only an invalid one logs, so a lost line is one.
+                    invalid = True
+                    with log.kept():
+                        invalid = (
+                            _checked_response(
+                                paths, stream.results[0]["structured_output"]
+                            )
+                            is None
+                        )
+                    classified = (
+                        (FailureReason.INVALID_OUTPUT_STRUCTURE,) if invalid else ()
                     )
-                elif (
-                    _checked_response(paths, stream.results[0]["structured_output"])
-                    is None
-                ):
-                    # The content checks still run. The response is never kept.
-                    others = (FailureReason.INVALID_OUTPUT_STRUCTURE,)
     except (OSError, TransportChanged) as error:
         raise AgyRunFailed(str(error), version, stream_kept=True) from error
     finally:
         cleanup = finish_launch(paths.temp_dir, record, grace_s=args.term_grace_seconds)
-        for warning in cleanup.warnings:
-            append_log(paths.log, f"CleanupWarning: {warning}")
+        with log.kept():
+            for warning in cleanup.warnings:
+                append_log(paths.log, f"CleanupWarning: {warning}")
         if not cleanup.redacted:
             # Only verified redacted bytes leave the run temp directory: the
             # raw stream stays there for the next recovery pass, its launch
             # record says so, and no artifact names it (``unredacted_stream``).
-            append_log(
-                paths.log,
-                "ExecutionFailure: the raw stream could not be redacted, so it "
-                "is not kept or handed on",
-            )
+            with log.kept():
+                append_log(
+                    paths.log,
+                    "ExecutionFailure: the raw stream could not be redacted, so "
+                    "it is not kept or handed on",
+                )
+    failure, others = ordered_causes(
+        access=log.access, classified=classified, lost_log=log.lost
+    )
     if not cleanup.redacted:
         failure = failure or FailureReason.EXECUTION_FAILURE
     return ExecutionResult(

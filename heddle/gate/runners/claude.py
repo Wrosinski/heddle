@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -38,7 +37,10 @@ from heddle.gate.runners.review_scope import (
 )
 from heddle.gate.runners.structured import (
     NativeStream,
+    RunLog,
     audited_result,
+    note_stream_fault,
+    ordered_causes,
     read_native_stream,
 )
 from heddle.gate.types import (
@@ -221,15 +223,13 @@ def execute_claude(
     reached, ambiguous, fault = _reaches_reviews(paths, stream.visible_events)
     if fault is not None and stream.fault is None:
         stream = replace(stream, fault=fault)
-    return audited_result(
-        paths,
-        monitor,
-        stream,
-        lambda _: reached,
-        lambda access: _claude_result(
-            paths, prepared, monitor, stream, access, ambiguous
-        ),
-    )
+    outcome: ExecutionResult | Exception
+    try:
+        note_stream_fault(paths, stream.fault, access=reached)
+        outcome = _claude_result(paths, prepared, monitor, stream, reached, ambiguous)
+    except Exception as error:
+        outcome = error
+    return audited_result(paths, monitor, outcome, access=reached, fault=stream.fault)
 
 
 def _claude_result(
@@ -249,24 +249,15 @@ def _claude_result(
     # Neither a response after unauthorized access nor one from a stream that
     # cannot be audited is ever kept.
     withheld = access or ambiguous
-    unlogged = False
-
-    def note(write: Callable[..., object], *args: object) -> None:
-        # With access the run fails anyway: a diagnostic the gate log cannot
-        # take costs none of its causes and becomes an execution failure.
-        # Without access the write failure is raised.
-        nonlocal unlogged
-        try:
-            write(*args)
-        except OSError:
-            if not access:
-                raise
-            unlogged = True
+    # With access the run fails anyway: a diagnostic the gate log cannot
+    # take costs none of its causes. Without access it is raised.
+    log = RunLog(paths, access=access)
 
     try:
         events = stream.parse().events
     except (ValueError, UnicodeError) as error:
-        note(append_log, paths.log, f"NativeStreamError: {error}")
+        with log.kept():
+            append_log(paths.log, f"NativeStreamError: {error}")
         events = []
         failure_reason = classify_claude(
             monitor, paths.raw_out, events, content=stream.text
@@ -279,7 +270,8 @@ def _claude_result(
         failure_reason = classify_claude(
             monitor, paths.raw_out, events, content=stream.text
         )
-        note(_log_model_change, paths, events)
+        with log.kept():
+            _log_model_change(paths, events)
         terminals = [event for event in events if event.get("type") == "result"]
         if failure_reason is None:
             if (
@@ -305,36 +297,30 @@ def _claude_result(
                     )
                 except (ValueError, TypeError, RecursionError) as error:
                     failure_reason = FailureReason.INVALID_OUTPUT_STRUCTURE
-                    note(append_log, paths.log, f"NativeContentError: {error}")
+                    with log.kept():
+                        append_log(paths.log, f"NativeContentError: {error}")
                 else:
                     if len(raw) > MAX_REVIEW_BYTES:
                         failure_reason = FailureReason.INVALID_OUTPUT_STRUCTURE
-                        note(
-                            append_log,
-                            paths.log,
-                            "NativeContentError: review content exceeds byte limit",
-                        )
+                        with log.kept():
+                            append_log(
+                                paths.log,
+                                "NativeContentError: review content exceeds byte limit",
+                            )
                     elif not withheld:
                         paths.last_message.write_bytes(raw)
     context = claude_context(events)
-    note(log_context, paths, context)
+    with log.kept():
+        log_context(paths, context)
     # The `reviews/` rule outranks an unattributable stream, which outranks
     # the lane's own classification. Each stays a cause, so none permits a
     # retry. The content checks above still ran.
-    causes = tuple(
-        dict.fromkeys(
-            cause
-            for cause in (
-                FailureReason.OUT_OF_SCOPE_ACCESS if access else None,
-                FailureReason.INVALID_OUTPUT_STRUCTURE if ambiguous else None,
-                failure_reason,
-                FailureReason.EXECUTION_FAILURE if unlogged else None,
-            )
-            if cause is not None
-        )
+    failure_reason, other_failures = ordered_causes(
+        access=access,
+        unattributed=FailureReason.INVALID_OUTPUT_STRUCTURE if ambiguous else None,
+        classified=(failure_reason,),
+        lost_log=log.lost,
     )
-    failure_reason = causes[0] if causes else None
-    other_failures = causes[1:]
     return ExecutionResult(
         monitor=monitor,
         cli_exit=monitor.exit_code,

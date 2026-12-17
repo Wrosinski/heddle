@@ -40,6 +40,7 @@ from heddle.gate.results import (
 from heddle.gate.results import bind_review_invocation as bind_review_invocation
 from heddle.gate.types import (
     DiffResult,
+    FailureReason,
     FindingsInfo,
     GateCanonicalReview,
     GateContext,
@@ -53,6 +54,7 @@ from heddle.gate.types import (
     ResolvedGateInvocation,
     ResolvedGatePrompt,
     ReviewBasis,
+    failure_category,
 )
 from heddle.kernel.project_config import KernelError
 
@@ -1261,7 +1263,12 @@ def run_gate_for_runtime(
     for attempt in range(1, args.max_attempts + 1):
         runner = GateRunner(gate_type, args, context=context)
         summary, gate_exit = runner.run()
-        if summary.reason != "truncated-output" or attempt >= args.max_attempts:
+        # Only a lone truncation retries. Any accompanying fault stops it.
+        retry = failure_category(summary.reason) == (
+            FailureReason.TRUNCATED_OUTPUT,
+            False,
+        )
+        if not retry or attempt >= args.max_attempts:
             break
         _archive_attempt(summary, attempt)
 
@@ -1366,7 +1373,16 @@ def run_gate_for_runtime(
             physical_delivery=runner.physical,
         )
     reason = str(summary.reason or "execution-failure")
+    category, accompanied = failure_category(reason)
     reason += "".join(f" {warning}" for warning in leftover_warnings)
+    if category == FailureReason.ANTIGRAVITY_QUOTA and (
+        accompanied or leftover_warnings
+    ):
+        # Exact consumers, such as the round's quota fallback and the stored
+        # run, receive the quota category alone. The summary keeps the whole
+        # reason, and its accompanying causes stay a warning here.
+        structure_warnings.append(reason)
+        reason = category
     failure_artifacts = _emitted_gate_artifacts(context, summary, None)
     return GateEngineFailure(
         gate_exit=gate_exit,

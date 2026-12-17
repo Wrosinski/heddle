@@ -32,6 +32,7 @@ from heddle.gate.io import (
     redact_text,
     rotate_existing_artifacts,
     verify_optional_reports,
+    verify_staged_inputs,
     write_report_marker,
 )
 from heddle.gate.preparation import PHYSICAL_DELIVERY_KEYS, prepared_validation_error
@@ -53,8 +54,10 @@ from heddle.gate.runners.antigravity import (
 from heddle.gate.runners.claude import execute_claude
 from heddle.gate.runners.codex import execute_codex
 from heddle.gate.runners.codex import transport_sizes as codex_transport_sizes
+from heddle.gate.runners.structured import RunLog, with_lost_log
 from heddle.gate.summary import build_summary, write_summary
 from heddle.gate.types import (
+    CLEANUP_WARNING,
     AgyVersion,
     DiffResult,
     ExecutionResult,
@@ -67,6 +70,7 @@ from heddle.gate.types import (
     PreflightResult,
     PreparedGateRun,
     ValidationResult,
+    failure_category,
     note_monitor,
     tracking_launch,
 )
@@ -86,6 +90,7 @@ def _launch_input(
     checkout: Path,
     cleanup_failures: list[str],
     progress: LaunchProgress,
+    unlogged: list[str],
 ) -> Iterator[PreparedGateRun]:
     """Only the physical transport sees the private path. Keep the logical capture.
 
@@ -95,14 +100,25 @@ def _launch_input(
     failure that no integrity check raised gets the same check, its findings
     added as a note, unless the private directory is unsafe to read. A
     prompt write failure is refused like a private input, with a note for
-    each private file it found damaged or missing.
+    each private file it found damaged or missing. Without private reports,
+    the staged prompt and each reported launch file are still checked once
+    the launch returns.
     A final cleanup failure after a returned result is logged and added to
     ``cleanup_failures`` for the caller to report with any failed outcome.
+    When the log cannot take it, both failures are also added to
+    ``unlogged`` for the caller to report with a successful outcome.
     """
     offset = prepared.optional_root_offset
     if offset is None:
         paths.prompt.write_text(prepared.transport.stdin, encoding="utf-8")
         yield prepared
+        prompt = (
+            paths.prompt,
+            prepared.transport.stdin.encode(),
+            "staged review prompt",
+        )
+        with optional_report_operation():
+            verify_staged_inputs((prompt, *progress.staged))
         return
     with optional_report_operation():
         root = paths.temp_dir / REPORTS_DIR
@@ -168,7 +184,12 @@ def _launch_input(
             f"private input cleanup failed for {paths.temp_dir.name}: "
             f"{redact_text(str(cleanup))}"
         )
-        append_log(paths.log, f"CleanupWarning: {failure}")
+        try:
+            append_log(paths.log, f"{CLEANUP_WARNING}: {failure}")
+        except OSError as error:
+            # The returned outcome stands. Both failures travel with it.
+            failure += f". The gate log could not record it: {redact_text(str(error))}"
+            unlogged.append(f"{CLEANUP_WARNING}: {failure}")
         cleanup_failures.append(failure)
 
 
@@ -219,9 +240,13 @@ class GateRunner:
         # Private input cleanup failures after the launch returned a result.
         # A success keeps them as warnings. A failure reports them.
         self._cleanup_failures: list[str] = []
-        # Whether a line after established out-of-scope access never reached
-        # the gate log. The failure then reports an execution failure too.
-        self._unlogged = False
+        # Those the gate log could not record. A success keeps them as
+        # structure warnings.
+        self._unlogged_cleanup: list[str] = []
+        # The first gate-log write after established out-of-scope access that
+        # the log could not take. The failure then reports an execution
+        # failure too.
+        self._lost: OSError | None = None
 
     def run(self) -> tuple[GateSummary, int]:
         resolved_ctx = self._context
@@ -264,7 +289,7 @@ class GateRunner:
             paths.log.write_text("")
             log_started = True
             for warning in paths.recovery_warnings:
-                append_log(paths.log, f"CleanupWarning: {warning}")
+                append_log(paths.log, f"{CLEANUP_WARNING}: {warning}")
             self._log_start(resolved_ctx, paths, diff)
             prompt_text = prepared.transport.stdin
             append_log(paths.log, f"Prompt:    {paths.prompt}")
@@ -293,6 +318,7 @@ class GateRunner:
                     resolved_ctx.repo_root,
                     self._cleanup_failures,
                     self._progress,
+                    self._unlogged_cleanup,
                 ) as launch:
                     planned = physical_delivery(launch, paths.temp_dir)
                     try:
@@ -303,6 +329,9 @@ class GateRunner:
                     finally:
                         self._log_delivery(paths, planned, execution)
             except OptionalReportError as error:
+                if execution is not None and self._lost is not None:
+                    # A delivery line lost after access stays a concurrent cause.
+                    execution = with_lost_log(execution, self._lost)
                 details = "\n".join((str(error), *getattr(error, "__notes__", ())))
                 failure = execution.failure_reason if execution is not None else None
                 category = FailureReason.EXECUTION_FAILURE
@@ -321,6 +350,11 @@ class GateRunner:
                     # Preserve the adapter's finding alongside the integrity
                     # failure without triggering an automatic provider retry.
                     details = f"{failure.value}. {details}"
+                inputs = (
+                    "staged input"
+                    if prepared.optional_root_offset is None
+                    else "optional report"
+                )
                 return self._failure_exit(
                     ctx=resolved_ctx,
                     paths=paths,
@@ -328,7 +362,7 @@ class GateRunner:
                     overlap=overlap,
                     preflight_result=preflight_result,
                     reason=(
-                        f"{category.value}: optional report "
+                        f"{category.value}: {inputs} "
                         f"integrity failure for {paths.temp_dir.name}: "
                         f"{redact_text(details)}. {remedy}"
                     ),
@@ -336,11 +370,8 @@ class GateRunner:
                     rotate_output=False,
                 )
             if execution.failure_reason is not None:
-                lost = FailureReason.EXECUTION_FAILURE
-                if self._unlogged and lost not in execution.other_failures:
-                    execution = replace(
-                        execution, other_failures=(*execution.other_failures, lost)
-                    )
+                if self._lost is not None:
+                    execution = with_lost_log(execution, self._lost)
                 return self._failure_exit(
                     ctx=resolved_ctx,
                     paths=paths,
@@ -499,7 +530,9 @@ class GateRunner:
             preflight=preflight_result,
             execution=execution,
             validation=ValidationResult(
-                passed=True, structure_errors=[], structure_warnings=list(warnings)
+                passed=True,
+                structure_errors=[],
+                structure_warnings=[*warnings, *self._unlogged_cleanup],
             ),
             status="success",
             reason="success",
@@ -565,7 +598,7 @@ class GateRunner:
                 rotate_output=False,
                 preserve_artifacts=True,
             )
-        warnings = [*capture.warnings, *publication_warnings]
+        warnings = [*capture.warnings, *publication_warnings, *self._unlogged_cleanup]
         summary = build_summary(
             ctx=ctx,
             args=self.args,
@@ -663,16 +696,17 @@ class GateRunner:
     ) -> None:
         """Append one gate-log line. After the adapter established
         out-of-scope access, a log that cannot take it never costs that
-        verdict or its causes: it is noted for an execution failure. Any
-        other write failure is raised."""
-        try:
+        verdict or its causes: its error is kept for an execution failure.
+        Any other write failure is raised."""
+        log = RunLog(
+            paths,
+            access=execution is not None
+            and execution.failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS,
+        )
+        with log.kept():
             append_log(paths.log, text)
-        except OSError:
-            if execution is None or (
-                execution.failure_reason is not FailureReason.OUT_OF_SCOPE_ACCESS
-            ):
-                raise
-            self._unlogged = True
+        if self._lost is None:
+            self._lost = log.lost
 
     def _log_delivery(
         self,
@@ -732,12 +766,35 @@ class GateRunner:
 
         A private input cleanup failure follows the classified reason, so the
         failure category stays first and the attempt is never retried. A
-        failure before the launch reached its adapter logs its delivery here."""
+        failure before the launch reached its adapter logs its delivery here.
+        The status is logged before the summary, so a line the log cannot
+        take after established access is one more cause in it."""
+        lost = self._lost
         if not self._delivery_logged:
             self._log_delivery(paths, execution=execution)
-        if self._cleanup_failures:
-            separator = "." if ":" in reason else ":"
-            reason = f"{reason}{separator} " + ". ".join(self._cleanup_failures)
+        classified = (
+            execution is not None
+            and execution.failure_reason is not None
+            and reason == _failure_reason(execution)
+        )
+
+        def with_cleanup(text: str) -> str:
+            if not self._cleanup_failures:
+                return text
+            separator = "." if ":" in text else ":"
+            return f"{text}{separator} " + ". ".join(self._cleanup_failures)
+
+        reason = with_cleanup(reason)
+        if log_status:
+            self._append(paths, f"Status:    failure ({reason})", execution)
+        if execution is not None and lost is None and self._lost is not None:
+            execution = with_lost_log(execution, self._lost)
+            reason = (
+                with_cleanup(_failure_reason(execution))
+                if classified
+                else f"{reason} Also {FailureReason.EXECUTION_FAILURE.value}: "
+                "the gate log could not record this outcome."
+            )
         rotate_existing_artifacts(
             paths,
             include_output=rotate_output,
@@ -765,10 +822,11 @@ class GateRunner:
             prepared=prepared,
         )
         write_summary(paths.summary, summary)
-        if log_status:
-            self._append(paths, f"Status:    failure ({reason})", execution)
-        if execution is not None and (
-            reason == execution.failure_reason or reason == FailureReason.EMPTY_OUTPUT
+        category, accompanied = failure_category(reason)
+        if (
+            execution is not None
+            and not accompanied
+            and category in {execution.failure_reason, FailureReason.EMPTY_OUTPUT}
         ):
             # A classified provider failure is final for this physical call.
             # In particular, entry may retry truncated output immediately.

@@ -543,30 +543,47 @@ def verify_optional_reports(
     Each expected name is checked on its own against the frozen bytes, never
     through another file's contents, so one failure names every damaged or
     missing file: the staged prompt, a lane's ``pointers`` and each private
-    file. Only an unsafe private directory stops first. ``written`` limits
-    the private files to that many first ones, those a failed publication
-    had already written.
+    file. Only an attempt directory replaced by a link stops first. A private
+    directory that cannot be opened, such as a missing one or a replacement
+    link, is named beside the staged files and never traversed. ``written``
+    limits the private files to that many first ones, those a failed
+    publication had already written.
     """
     if prepared.optional_root_offset is None:
         return
-    with (
-        optional_report_operation(),
-        open_report_directory(paths.temp_dir) as directory,
-    ):
+    with optional_report_operation():
+        if paths.temp_dir.is_symlink():
+            raise OSError("the attempt directory was replaced by a link")
         prompt: tuple[StagedInput, ...] = (
             (paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"),
         )
         failures = staged_input_failures((*(prompt if staged else ()), *pointers))
-        files = _private_files(prepared)
-        for source, name, data in files if written is None else islice(files, written):
-            try:
-                with open_report_file(directory, name) as stream:
-                    if stream.read(len(data) + 1) != data:
-                        raise OSError("bytes differ from the frozen source")
-            except OSError as error:
-                failures.append(f"{source} ({name}): {error}")
+        failures += _private_failures(paths.temp_dir, prepared, written)
         if failures:
             raise OSError(". ".join(failures))
+
+
+def _private_failures(
+    temp_dir: Path, prepared: PreparedGateRun, written: int | None
+) -> list[str]:
+    """Each private file that differs from its frozen source, or the private
+    directory itself when it cannot be opened safely."""
+    failures: list[str] = []
+    try:
+        with open_report_directory(temp_dir) as directory:
+            files = _private_files(prepared)
+            for source, name, data in (
+                files if written is None else islice(files, written)
+            ):
+                try:
+                    with open_report_file(directory, name) as stream:
+                        if stream.read(len(data) + 1) != data:
+                            raise OSError("bytes differ from the frozen source")
+                except OSError as error:
+                    failures.append(f"{source} ({name}): {error}")
+    except OSError as error:
+        failures.append(f"private report directory ({REPORTS_DIR}): {error}")
+    return failures
 
 
 @contextmanager

@@ -1,5 +1,7 @@
 """m3 trial contracts. Explicit trial targets are separate from transport chunks."""
 
+from dataclasses import replace
+
 import pytest
 
 from tests import review_session_trial_cases as cases
@@ -206,7 +208,18 @@ def test_ac12_ac13_exact_trial_evidence(tmp_path, monkeypatch, route, change):
                 )
             yield event
 
-    inputs = cases.attempt(tmp_path, monkeypatch, CLI, events, "01-whole", route=route)
+    case = "overwritten-access" if change == "overwritten-access" else "01-whole"
+    inputs = cases.attempt(tmp_path, monkeypatch, CLI, events, case, route=route)
+    if change == "overwritten-access":
+        # The production lane must now withhold credit itself. Replay the
+        # same stream with a clean verdict to test the evaluator independently.
+        assert inputs["access_violation"]
+        inputs.update(
+            access_violation=False,
+            execution=replace(inputs["execution"], failure_reason=None),
+            response_valid=True,
+            receipts_match=True,
+        )
     assert inputs["downstream"] == inputs["targets"]
     actual = cases.evaluate(inputs)
     assert actual["outcome"] == "insufficient" and not actual["credited"]

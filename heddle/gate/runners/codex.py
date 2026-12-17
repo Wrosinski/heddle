@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import shlex
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -35,9 +34,13 @@ from heddle.gate.runners.review_scope import (
 )
 from heddle.gate.runners.structured import (
     NativeStream,
+    RunLog,
     audited_result,
     monitor_failure,
+    note_stream_fault,
+    ordered_causes,
     read_native_stream,
+    with_lost_log,
 )
 from heddle.gate.types import (
     ContextInfo,
@@ -293,8 +296,12 @@ def execute_codex(
     except Exception as failure:
         checks.note_damage(failure)
         raise
-    checks.log_damage()
-    return result
+    log = RunLog(
+        paths, access=result.failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS
+    )
+    with log.kept():
+        checks.log_damage()
+    return result if log.lost is None else with_lost_log(result, log.lost)
 
 
 def _launch_codex(
@@ -341,17 +348,21 @@ def _launch_codex(
     reached, fault, malformed = _reaches_reviews(args, paths, stream.visible_events)
     if fault is not None and stream.fault is None:
         stream = replace(stream, fault=fault)
-
-    def classify(access: bool) -> ExecutionResult:
+    outcome: ExecutionResult | Exception
+    try:
+        note_stream_fault(paths, stream.fault, access=reached)
         # With private reports the runner checks navigation after this
         # adapter returns.
         checks.verify(after=True)
-        if malformed is not None and not access:
+        if malformed is not None and not reached:
             # Without access a malformed event fails the run.
             raise malformed
-        return _codex_result(args, paths, prepared, monitor, stream, access, malformed)
-
-    return audited_result(paths, monitor, stream, lambda _: reached, classify)
+        outcome = _codex_result(
+            args, paths, prepared, monitor, stream, reached, malformed
+        )
+    except Exception as error:
+        outcome = error
+    return audited_result(paths, monitor, outcome, access=reached, fault=stream.fault)
 
 
 def _codex_result(
@@ -367,22 +378,9 @@ def _codex_result(
     access verdict. A ``malformed`` event the audit found leaves the stream
     unclassifiable, like one that does not parse, and is also an execution
     failure."""
-    unlogged = False
-
-    def note(write: Callable[..., object], *args: object) -> None:
-        # With access the run fails anyway: a diagnostic the gate log cannot
-        # take costs none of its causes and becomes an execution failure.
-        # Without access the write failure is raised.
-        nonlocal unlogged
-        try:
-            write(*args)
-        except OSError:
-            if not access:
-                raise
-            unlogged = True
-
-    def lost() -> tuple[FailureReason, ...]:
-        return (FailureReason.EXECUTION_FAILURE,) if unlogged else ()
+    # With access the run fails anyway: a diagnostic the gate log cannot
+    # take costs none of its causes. Without access it is raised.
+    log = RunLog(paths, access=access)
 
     try:
         if malformed is not None:
@@ -391,21 +389,26 @@ def _codex_result(
         if paths.last_message.exists():
             read_bounded(paths.last_message)
     except (ValueError, UnicodeError) as error:
-        note(append_log, paths.log, f"NativeStreamError: {error}")
-        failure = monitor_failure(monitor) or (
-            FailureReason.TRUNCATED_OUTPUT
-            if isinstance(error, TruncatedReviewError)
-            else FailureReason.INVALID_OUTPUT_STRUCTURE
-        )
+        with log.kept():
+            append_log(paths.log, f"NativeStreamError: {error}")
         context = _codex_context()
-        note(log_context, paths, context)
-        others: tuple[FailureReason, ...] = ()
-        if access:
-            # Access outranks the stream failure, which stays a cause and
-            # therefore permits no retry.
-            fault = (FailureReason.EXECUTION_FAILURE,) if error is malformed else ()
-            others = tuple(dict.fromkeys((failure, *fault, *lost())))
-            failure = FailureReason.OUT_OF_SCOPE_ACCESS
+        with log.kept():
+            log_context(paths, context)
+        # Access outranks the stream failure, which stays a cause and
+        # therefore permits no retry.
+        failure, others = ordered_causes(
+            access=access,
+            classified=(
+                monitor_failure(monitor)
+                or (
+                    FailureReason.TRUNCATED_OUTPUT
+                    if isinstance(error, TruncatedReviewError)
+                    else FailureReason.INVALID_OUTPUT_STRUCTURE
+                ),
+            ),
+            noted=(FailureReason.EXECUTION_FAILURE,) if error is malformed else (),
+            lost_log=log.lost,
+        )
         return ExecutionResult(
             monitor=monitor,
             cli_exit=monitor.exit_code,
@@ -457,7 +460,6 @@ def _codex_result(
     )
     failure_reason = classify_codex(facts)
     response_warning = None
-    adapter_failures: tuple[FailureReason, ...] = ()
     if failure_reason is None or (
         prepared.assignment_id is not None
         and failure_reason
@@ -474,14 +476,14 @@ def _codex_result(
             response_warning = failure_reason.value
             failure_reason = None
     context = _codex_context()
-    note(log_context, paths, context)
+    with log.kept():
+        log_context(paths, context)
+    # The `reviews/` rule outranks the lane's own classification, which
+    # stays a cause only when the output was not otherwise recoverable.
+    failure_reason, adapter_failures = ordered_causes(
+        access=access, classified=(failure_reason,), lost_log=log.lost
+    )
     if access:
-        # The `reviews/` rule outranks the lane's own classification, which
-        # stays a cause only when the output was not otherwise recoverable.
-        if failure_reason is not None:
-            adapter_failures = (failure_reason,)
-        adapter_failures = (*adapter_failures, *lost())
-        failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
         response_warning = None
     return ExecutionResult(
         monitor=monitor,

@@ -543,10 +543,12 @@ def _classify(report):
     assert not trace["stream_failure"] and trace["access_violations"] == 0
     shown, reported = [], set()
     events = trace["events"]
+    # Each stored event is one observed tool call on every lane. That count
+    # is not the turn count, which only Claude Code reports, checked above.
+    calls = report["observed_tool_calls"]
+    assert type(calls) is int and calls == len(events), "tool call count"
     if cli == "codex":
-        # Each stored Codex event is one observed command, and a summary is
-        # never a Codex read.
-        assert report["observed_tool_calls"] == len(events), "tool call count"
+        # A summary is never a Codex read.
         assert not trace["summary_only"], "a Codex summary"
     # Codex reads each piece with exactly its own terminal command.
     reader = {"antigravity": "read_file", "claude": "Read", "codex": "command"}[cli]

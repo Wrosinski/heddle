@@ -69,6 +69,20 @@ class FailureReason(StrEnum):
     OUT_OF_SCOPE_ACCESS = "out-of-scope-access"
 
 
+# The label of a private input cleanup failure, in the gate log or, when the
+# log could not take it, in a successful outcome's warnings.
+CLEANUP_WARNING = "CleanupWarning"
+
+
+def failure_category(reason: str) -> tuple[str, bool]:
+    """A reason's classified primary category, the text before its first
+    colon, and whether other faults accompany it after that colon. Only a
+    lone category permits a retry, releases its pending marker or reaches an
+    exact consumer such as the round's quota fallback."""
+    category, accompanied, _ = reason.partition(":")
+    return category, bool(accompanied)
+
+
 @dataclass(frozen=True)
 class ResolvedResource:
     logical_name: str

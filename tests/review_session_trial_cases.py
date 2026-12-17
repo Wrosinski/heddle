@@ -362,7 +362,7 @@ def attempt(root, monkeypatch, cli, renderer, case, *, route=None):
 
     assert len(calls) == 1 and result.cli_exit == 0
     forbidden = result.failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS
-    assert forbidden == case.startswith("foreign")
+    assert forbidden == (case.startswith("foreign") or case == "overwritten-access")
     assert result.failure_reason is None or forbidden, result
     valid = receipts = False
     if not forbidden:

@@ -1120,8 +1120,9 @@ def _review_duties(
     Required duties are those whose material this launch actually carries,
     the inline ownership and each list that cannot move. Also return the
     positions of the rows that are not optional and whose source the captured
-    material enumerates, one row per cited grant or flat review event. Their
-    number grows with that material, so they count as required inline.
+    material enumerates: the grant row, whose source lists each linked local
+    file, and one row per flat review event. They grow with that material, so
+    they count as required inline.
     """
     required = list(carried)
     if gate_type.requires_milestone and context.owned_paths:
@@ -1156,8 +1157,8 @@ def _duty_sources(
 ) -> tuple[dict[str, tuple[str, ...]], frozenset[str]]:
     """Checkout-relative authoritative sources. An absent source names none.
 
-    Also return the source keys that enumerate captured items, one source
-    per item, rather than naming one fixed document.
+    Also return the source keys that enumerate captured items rather than
+    naming only fixed documents.
     """
     plan = _stable_document_path(context, context.plan_path)
     state = (
@@ -1212,48 +1213,21 @@ def _duty_sources(
 # The proposal ends at the next authored heading of its level or higher, as
 # the plan's section extraction reads it.
 _PROPOSAL_END = re.compile(r"#{1,3} ")
-# A decision citation is a whole word of prose: one ID or a slash- or
-# comma-delimited list of IDs, optionally possessive, between any opening and
-# closing punctuation. Every part of the word must belong to that grammar, so
-# no ID is read from inside a URL, an email address or a path.
-#
-# Markdown structure is read first (see _inline_grants). Only unformatted text,
-# including each link label on its own, falls to this lexical convention, as
-# docs/workflow/host-integration.md describes it. Words end at whitespace.
-# Table cells are the parser's, so a pipe in text, escaped or not, is part of
-# a word. En and em dashes also end words within an unspaced run, but a URL or
-# path runs to the next space. Words before a slash stay prose, as D7 does in
-# D7—read/write, and the slashed part and the rest of the run are data, as
-# D96 is in docs/file–D96. A run whose last slashed segment is a filename with
-# a suffix, any text after a dot, as in D7—draft/notes.md or
-# D7—draft/project.code-workspace, is a path and data whole. So is a run
-# holding an email address or an @version. Unformatted text cannot say which
-# of D7—draft/notes and D7—read/write is a path, so both cite D7. Spacing the
-# dash (D7 — draft/notes), linking the decision ([D7](state.yaml#D7)) or
-# writing the path as code makes the intent explicit.
-_WORD_BREAK = re.compile(r"\s+")
-_DASH = re.compile(r"[\u2013\u2014]+")
-_EMAIL = re.compile(r"\w@")
-_CLOSING = ")]\"'”’.,;:!?"
-_DECISION = re.compile(r"D[0-9]+")
-_DECISION_CITATION = re.compile(
-    rf"[(\[\"'“‘]*(D[0-9]+(?:[/,]D[0-9]+)*)(?:['’]s)?[{re.escape(_CLOSING)}]*"
-)
 _RESEARCH = re.compile(r"\bresearch\b", re.IGNORECASE)
-# Inline markup that does not separate the words around it.
-_EMPHASIS = frozenset(("em_open", "em_close", "strong_open", "strong_close"))
 
 
 def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...]:
-    """The grant sources the plan's Integrated Witness Proposal cites.
+    """The one grant source of the plan's Integrated Witness Proposal.
 
-    The whole captured plan is parsed as CommonMark, so a reference resolves
-    through any of its link definitions. In the proposal's prose, a decision ID
-    in text, or alone in a code span, names its ruling in the workspace state.
-    A link labelled as research, or any link into the workspace brief, names
-    the local file it resolves to from the plan's directory. Code, HTML and
-    comments, link destinations, external URLs and paths escaping the checkout
-    name nothing. No other file is read, and a citation confers no access.
+    The proposal and the decisions the workspace state records are the grant
+    authority, named whole whatever the proposal's prose says. An absent plan
+    or state label names no part of it. The local files the proposal links
+    follow in document order, each once: a link labelled as research, or any
+    link into the workspace brief, names the file it resolves to from the
+    plan's directory. The whole captured plan is parsed as CommonMark, so a
+    reference resolves through any of its link definitions. Code, HTML and
+    comments, external URLs and paths escaping the checkout name nothing. No
+    other file is read, and a citation confers no access.
     """
     lines = markdown_lines(plan_content, whole_document=True)
     start = next(
@@ -1276,132 +1250,38 @@ def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...
         ),
         len(lines),
     )
-    # Frontmatter, fenced code and HTML blocks hold no citation. Blank lines
+    # Frontmatter, fenced code and HTML blocks hold no link. Blank lines
     # replace them, so every line keeps its number.
     source = "".join("\n" if line.verbatim else line.raw for line in lines)
     brief = posixpath.join(posixpath.dirname(state), WORKSPACE_BRIEF) if state else ""
-    sources: list[str] = []
+    parts = [
+        f"{plan}#integrated-witness-proposal" if plan else "",
+        f"{state}#decisions" if state else "",
+    ]
     for token in _commonmark().parse(source):
         if token.type == "inline" and token.map and start < token.map[0] < end:
-            sources.extend(_inline_grants(token.children or (), plan, state, brief))
-    return tuple(dict.fromkeys(sources))
+            parts.extend(_research_links(token.children or (), plan, brief))
+    grants = " | ".join(dict.fromkeys(part for part in parts if part))
+    return (grants,) if grants else ()
 
 
-def _inline_grants(
-    children: Sequence[Token], plan: str, state: str, brief: str
-) -> Iterator[str]:
-    """The grant sources one inline run of the proposal cites.
-
-    Markdown structure decides before any word is read:
-
-    - Every link label is read on its own, apart from the text around it, so
-      neither side can join or hide the other. Its own text, emphasis
-      included, is read like any prose, as in [Decision **D7**](state.yaml#D7).
-    - An autolink, and a link that displays its own destination, as a file
-      link showing its path does, are data.
-    - A code span that is wholly a decision citation cites it.
-    - Emphasis joins the words around it. Every other element separates them.
-
-    Text is then read by the lexical convention above. A link's destination
-    never cites a decision. Link sources are named as each link closes, then
-    the decisions in the order the run cites them.
-    """
-    decisions: list[str] = []
-    prose: list[str] = []
-
-    def separate() -> None:
-        for word in _prose_words("".join(prose)):
-            decisions.extend(_cited(word))
-        prose.clear()
-
-    def read(child: Token) -> None:
-        if child.type == "text":
-            prose.append(child.content)
-        elif child.type not in _EMPHASIS:
-            separate()
-            if child.type == "code_inline":
-                decisions.extend(_cited(child.content))
-
-    link: Token | None = None
-    label: list[Token] = []
+def _research_links(children: Sequence[Token], plan: str, brief: str) -> Iterator[str]:
+    """The local research and brief files one inline run of the proposal
+    links, named as each link closes. A link's label is its own text and
+    code spans."""
+    href = ""
+    label: list[str] = []
     for child in children:
         if child.type == "link_open":
-            separate()
-            link, label = child, []
-            continue
-        if link is None:
-            read(child)
-            continue
-        if child.type != "link_close":
-            label.append(child)
-            continue
-        parts = [t.content for t in label if t.type in ("text", "code_inline")]
-        href = str(link.attrGet("href") or "")
-        autolink = link.markup == "autolink"
-        link = None
-        if not autolink and not _displays_destination("".join(parts), href):
-            for item in label:
-                read(item)
-        separate()
-        if not autolink:
+            href, label = str(child.attrGet("href") or ""), []
+        elif child.type in ("text", "code_inline"):
+            label.append(child.content)
+        elif child.type == "link_close":
             local = _local_reference(href, plan)
             if local is not None and (
-                _RESEARCH.search(" ".join(parts)) or local[0] == brief
+                _RESEARCH.search(" ".join(label)) or local[0] == brief
             ):
                 yield f"{local[0]}#{local[1]}" if local[1] else local[0]
-    separate()
-    if state:
-        for decision in decisions:
-            yield f"{state}#{decision}"
-
-
-def _cited(word: str) -> list[str]:
-    """The decision IDs ``word`` cites when it is wholly a citation."""
-    citation = _DECISION_CITATION.fullmatch(word)
-    return _DECISION.findall(citation[1]) if citation else []
-
-
-def _displays_destination(label: str, href: str) -> bool:
-    """Whether a link's visible text is its own destination, with or without
-    its fragment. Such a label shows a path or address, never a citation.
-
-    The parser percent-encodes a destination, and a label may show the same
-    path encoded or not, so both are compared decoded. Text that is not
-    valid percent-encoded UTF-8 is compared as written.
-    """
-    shown = _decoded(label.strip())
-    target = _decoded(href)
-    return bool(shown) and any(
-        posixpath.normpath(shown) == posixpath.normpath(candidate)
-        for candidate in (target, target.partition("#")[0])
-        if candidate
-    )
-
-
-def _decoded(text: str) -> str:
-    try:
-        return unquote(text, errors="strict")
-    except UnicodeDecodeError:
-        return text
-
-
-def _names_file(run: str) -> bool:
-    """Whether an unspaced run ends in a slashed path whose last segment is a
-    filename with a suffix, whatever characters the suffix uses."""
-    _, slash, name = run.rstrip(_CLOSING).rpartition("/")
-    return bool(slash) and "." in name
-
-
-def _prose_words(prose: str) -> Iterator[str]:
-    """Each word of unformatted ``prose`` that can be a citation, by the
-    lexical convention above."""
-    for run in _WORD_BREAK.split(prose):
-        if _EMAIL.search(run) or _names_file(run):
-            continue
-        for word in _DASH.split(run):
-            if "/" in word and not _DECISION_CITATION.fullmatch(word):
-                break
-            yield word
 
 
 def _local_reference(href: str, plan: str) -> tuple[str, str] | None:
