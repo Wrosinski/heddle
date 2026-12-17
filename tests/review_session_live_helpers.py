@@ -235,11 +235,11 @@ def read_case(directory, cli, case):
             return saved
         # A cleanly finished but unproven result still stops escalation.
         # Only an interrupted or unclean one needs inspection first.
-        clean = bool(bound) and (
+        keys = _cleanup_keys(saved) if bound else ()
+        clean = bool(bound) and [
             saved.get("inspection_required"),
-            saved.get("process_cleanup"),
-            saved.get("filesystem_cleanup"),
-        ) == (False, True, True)
+            *(saved.get(key) for key in keys),
+        ] == [False, *[True] * len(keys)]
     return dict(
         slot,
         status="pending",
@@ -274,6 +274,14 @@ def _proof_id(proof):
 _ADMITTED = ("checks", "control_sources", "proof_reference", "profile")
 
 
+def _cleanup_keys(saved):
+    """The cleanup a saved attempt must confirm. D11 adds its request capture."""
+    keys = ("process_cleanup", "filesystem_cleanup")
+    if _captures(saved["profile"]["cli"], saved["stage"]):
+        keys += ("diagnostic_cleanup",)
+    return keys
+
+
 def _measured(saved, proof):
     """A stored trial result that still proves what it claims: a genuine
     pending one, or one whose observation classify_trial re-derives and
@@ -282,17 +290,18 @@ def _measured(saved, proof):
         trial_profile = _trial_profile(saved["profile"])
         assert saved["trial_profile"] == trial_profile
         observation = saved["measurement"]["observation"]
-        cleanup = [saved[key] for key in ("process_cleanup", "filesystem_cleanup")]
+        cleanup = [saved[key] for key in _cleanup_keys(saved)]
+        cleaned = [True] * len(cleanup)
         if saved["status"] == "pending":
             assert observation in _PENDING and saved["eligible"] is False
             # Unconfirmed cleanup always needs inspection, whatever the flag.
             assert type(saved["inspection_required"]) is bool
-            assert saved["inspection_required"] or cleanup == [True, True]
+            assert saved["inspection_required"] or cleanup == cleaned
             credited, outcome = False, "insufficient"
         else:
             assert classify_trial(saved) == saved["status"] == observation
             assert saved["eligible"] is (observation in {"whole", "omitted"})
-            assert [saved["inspection_required"], *cleanup] == [False, True, True]
+            assert [saved["inspection_required"], *cleanup] == [False, *cleaned]
             assert 0 < saved["elapsed"] <= CASE_SECONDS
             assert saved["cost_extra_usd"] == 0
             assert _proof_id(proof) == saved["proof_id"], "changed admission"
@@ -351,9 +360,10 @@ def classify_trial(report):
     Re-derive it piece by piece from the stored structural evidence, never
     from verdict labels alone. An unrelated failure is never an absent
     channel, a directed skip or a clipping. A short return needs an
-    independent channel or a stored history of that strict prefix. Anything
-    missing, malformed, contradictory or unresolved raises AssertionError,
-    which leaves the case pending.
+    independent channel or a stored history of that strict prefix. A Claude
+    Code structured final answer is neither a read nor a receipt source.
+    Anything missing, malformed, contradictory or unresolved raises
+    AssertionError, which leaves the case pending.
     """
     try:
         return _classify(report)
@@ -413,14 +423,22 @@ def _classify(report):
     trace = report["trace"]
     assert not trace["stream_failure"] and trace["access_violations"] == 0
     shown, reported = [], set()
-    for event in trace["events"]:
+    events = trace["events"]
+    reader = {"antigravity": "read_file", "claude": "Read"}.get(cli)
+    for position, event in enumerate(events, 1):
         named = [*event["named"], *event["matched_by_content"]]
         assert event["succeeded"] is True and event["out_of_scope"] is False
+        if cli == "claude" and event["tool"] == "StructuredOutput":
+            # Claude Code's structured reply ends the trial. It is no read
+            # and no receipt source.
+            assert position == len(events), "a structured answer before the end"
+            assert not named and not event["report_ids"], "a structured answer read"
+            continue
         assert len(named) == 1, "an unattributed or ambiguous tool call"
         # Each piece needs its lane's reader. A listing is no read.
-        if cli == "antigravity":
-            assert event["tool"] == "read_file" and not event["matched_by_content"], (
-                "not a read_file of the piece"
+        if reader:
+            assert event["tool"] == reader and not event["matched_by_content"], (
+                f"not a {reader} of the piece"
             )
         assert set(event["report_ids"]) <= set(named), "inconsistent attribution"
         reported |= set(event["report_ids"])
@@ -677,8 +695,50 @@ def remaining(start, now):
     return available
 
 
-def one_launch(monkeypatch, cli, selected, report, start, token, inspect, observe):
-    """Check the final command and environment, including replacement attempts."""
+# D11. Inherited settings that could enable, redirect or export diagnostics.
+_DIAGNOSTIC_SETTINGS = (
+    "OTEL_",
+    "BETA_TRACING_",
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+)
+
+
+def _captures(cli, stage):
+    """D11: only the m4 Claude Code trial process logs its requests."""
+    return (cli, stage) == ("claude", QUALIFY["claude"])
+
+
+def _uninherited(env):
+    """Nothing may precede the harness's own diagnostic prescription."""
+    inherited = sorted(key for key in env if key.startswith(_DIAGNOSTIC_SETTINGS))
+    assert not inherited, f"inherited diagnostic settings: {', '.join(inherited)}"
+
+
+def _private_capture(capture, *outside):
+    """D11 readiness: a fresh, empty, owner-only local directory that no
+    path in `outside` contains."""
+    import stat
+
+    info = capture.lstat()
+    assert stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(), "capture owner"
+    assert info.st_mode & 0o777 == 0o700 and capture.is_absolute(), "capture mode"
+    assert not any(capture.iterdir()), "a used capture directory"
+    place = capture.resolve()
+    assert not any(place.is_relative_to(p.resolve()) for p in outside), (
+        "capture inside the workspace or evidence"
+    )
+
+
+def one_launch(
+    monkeypatch, cli, selected, report, start, token, inspect, observe, *, capture=None
+):
+    """Check the final command and environment, including replacement attempts.
+
+    Under D11 `capture` is required exactly for an m4 Claude Code trial, and
+    only that final CLI process logs its request bodies there, locally with
+    every exporter off."""
+    assert (capture is not None) is _captures(cli, report["stage"]), "D11 scope"
     original = process.run_monitored
 
     def once(cmd, raw_out, cfg, *, stdin_source, **kwargs):
@@ -687,6 +747,8 @@ def one_launch(monkeypatch, cli, selected, report, start, token, inspect, observ
         cmd = list(cmd)
         env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
         effective = check_command(cli, cmd, shutil.which(BIN[cli]), env)
+        if capture is not None:
+            _uninherited(effective)
         assert profile(cli, effective) == selected, "provider changed after admission"
         if cli in {"claude", "codex"}:
             flag = "--no-session-persistence" if cli == "claude" else "--ephemeral"
@@ -695,6 +757,16 @@ def one_launch(monkeypatch, cli, selected, report, start, token, inspect, observ
             assert cmd.count("--max-turns") == 1
             cmd[cmd.index("--max-turns") + 1] = "64"
         assert not kwargs.get("cwd") or Path(kwargs["cwd"]).resolve() == Path.cwd()
+        if capture is not None:
+            _private_capture(capture, EVIDENCE, Path.cwd())
+            env.update(
+                CLAUDE_CODE_ENABLE_TELEMETRY="1",
+                CLAUDE_CODE_ENHANCED_TELEMETRY_BETA="0",
+                OTEL_LOG_RAW_API_BODIES=f"file:{capture}",
+                OTEL_METRICS_EXPORTER="none",
+                OTEL_LOGS_EXPORTER="none",
+                OTEL_TRACES_EXPORTER="none",
+            )
         env[LAUNCH_VAR] = token
         kwargs["env"] = env
         raw = stdin_source.read_bytes()
@@ -796,9 +868,18 @@ def finish_series(directory, cli, report, proof):
         assert series["untested"] == list(CASES[len(records) :])
 
 
-def _finish(directory, report, temporary, start, token):
+def _finish(directory, report, temporary, start, token, capture):
     stopped = stop_launch(None, token, min(start + 899, time.monotonic() + 20))
     processes = not stopped["survivors"]
+    if capture is not None:
+        # D11: raw request bodies never outlive the case, whatever happened.
+        try:
+            shutil.rmtree(capture)
+            report["diagnostic_cleanup"] = not os.path.lexists(capture)
+        except OSError as exc:
+            report.update(diagnostic_cleanup=False, cleanup_error=type(exc).__name__)
+        if not report["diagnostic_cleanup"]:
+            _pending(report, "ambiguous", "unremoved request capture")
     removed = False
     if processes and report["status"] != "pending":
         try:
@@ -829,6 +910,9 @@ def attempt(cli, case, temporary):
     stage = os.environ["HEDDLE_REVIEW_INPUTS_STAGE"]
     money_and_stage(stage)
     assert stage in (*RETRIEVAL, *QUALIFY.values())
+    captures = _captures(cli, stage)
+    if captures:
+        _uninherited(os.environ)
     directory = EVIDENCE / stage
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     assert directory.resolve() == directory
@@ -863,11 +947,19 @@ def attempt(cli, case, temporary):
 
     report["proof_id"] = _proof_id(proof) if proof is not None else None
     claim(directory, stage, cli, case, selected, proof_id=report["proof_id"])
+    capture = None
     previous = signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, max(0.01, start + 870 - time.monotonic()))
     progress.start()
     try:
-        yield report, proof, start, token, directory
+        if captures:
+            # D11: beside the caller's trial directory, never in it.
+            from tempfile import mkdtemp
+
+            root = Path(temporary).absolute()
+            capture = Path(mkdtemp(prefix="d11-requests-", dir=root))
+            _private_capture(capture, EVIDENCE)
+        yield report, proof, start, token, capture
         assert report["launches"] == 1
     except BaseException as exc:
         timeout = isinstance(exc, TimeoutError) or report.get("termination") in {
@@ -882,7 +974,7 @@ def attempt(cli, case, temporary):
         finished.set()
         progress.join(timeout=2)
         os.chdir(cwd)
-        _finish(directory, report, temporary, start, token)
+        _finish(directory, report, temporary, start, token, capture)
         if proof and case != "full":
             finish_series(directory, cli, report, proof)
     assert report["status"] != "pending", report.get("diagnostic", "missing result")
@@ -1534,6 +1626,12 @@ def _usable(tool, parameters, body, data, *, navigation=()):
             )
             return
         assert set(parameters) == {"file_path"}, "ranged or unknown read"
+        # Claude Code can number each LF-separated field after a tab,
+        # including the empty last field of data that ends with LF. Accept
+        # only the exact numbered rendering of the whole known piece.
+        fields = enumerate(data.split(b"\n"), 1)
+        if body.encode() == b"\n".join(b"%d\t%s" % field for field in fields):
+            return
         if body.encode() != data:
             # Claude can prefix each line with a right-aligned number.
             lines = []

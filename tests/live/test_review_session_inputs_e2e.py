@@ -199,7 +199,7 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
     from heddle.gate.validation import validate_review
     from tests import review_session_trial_helpers as trial
 
-    with live.attempt(cli, case, tmp_path) as (report, proof, start, token, _):
+    with live.attempt(cli, case, tmp_path) as (report, proof, start, token, capture):
         host = tmp_path / "trial"
         host.mkdir()
         monkeypatch.chdir(host)
@@ -262,7 +262,15 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
                 live.directed_tools(cli, raw, [p for p, _ in targets[:1] + targets[2:]])
 
         live.one_launch(
-            monkeypatch, cli, profile, report, start, token, inspect, observe
+            monkeypatch,
+            cli,
+            profile,
+            report,
+            start,
+            token,
+            inspect,
+            observe,
+            capture=capture,
         )
         execution = live.run_trial(ctx, args, paths, prepared)
         trace = report["trace"]
@@ -285,13 +293,21 @@ def test_ac11_ac12_ac13_required_delivery(tmp_path, monkeypatch, cli, case):
         expected = codes[:1] + codes[2:] if case == "skip" else codes
         receipts = live.receipt_tokens(content.summary, expected, control)
         report.update(output_sha256=live.digest(raw), receipts=receipts)
-        downstream = (
-            trial.observe_downstream(
-                execution=execution, targets=targets, checks=proof["checks"]
-            )
-            if independent
-            else None
-        )
+        downstream = None
+        if independent:
+            try:
+                downstream = trial.observe_downstream(
+                    execution=execution,
+                    targets=targets,
+                    checks=proof["checks"],
+                    capture=capture,
+                    prompt=prepared.transport.stdin,
+                    cli=cli,
+                )
+            except trial.CaptureCheck as exc:
+                # A fixed check name only, never the request, result or path.
+                report["failed_request_check"] = str(exc)
+                raise
         if case == "skip":
             live.check_omission(targets, downstream, independent=independent)
         verdict = trial.evaluate_trial(

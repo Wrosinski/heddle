@@ -1917,3 +1917,372 @@ def test_ac11_store_actual_observations_before_classification(
     ):
         with pytest.raises(AssertionError):
             live.classify_trial(dict(record, downstream=damaged))
+
+
+def _claude_observation(profile, proof_id):
+    sample = _measured_probe(
+        "full",
+        "whole",
+        dict(live.REVIEWERS["antigravity"], version="1.5.32"),
+        proof_id,
+        independent=True,
+    )
+    sample.update(profile=profile, stage="m4")
+    sample.pop("history")
+    sample["trial_profile"].update(
+        cli="claude",
+        model=profile["model"],
+        effort=profile["reasoning_effort"],
+        version=profile["version"],
+        route="stdin",
+    )
+    sample["measurement"].update(sample["trial_profile"])
+    sample["checks"][1]["disabled_by"] = "--no-session-persistence"
+    trace = sample["trace"]
+    trace["accessed"] = trace["summary_only"]
+    trace["summary_only"] = []
+    for event in trace["events"]:
+        event.update(tool="Read", report_ids=event["named"])
+    last = dict(
+        tool="StructuredOutput",
+        succeeded=True,
+        named=[],
+        matched_by_content=[],
+        report_ids=[],
+        out_of_scope=False,
+    )
+    trace["events"].append(last)
+    sample.update(turns=5, turns_observed=True, observed_tool_calls=4)
+    sample["downstream"] = [
+        dict(path=p["path"], bytes=p["bytes"], sha256=p["sha256"])
+        for p in sample["fixture"]
+    ]
+    return sample
+
+
+def test_ac11_private_claude_read_trace_accepts_final_answer_only():
+    """A StructuredOutput reply is never a separate Read or receipt source."""
+    profile = dict(live.REVIEWERS["claude"], version="2.1.351")
+    sample = _claude_observation(profile, "bound")
+    trace = sample["trace"]
+    last = trace["events"][-1]
+    assert live.classify_trial(sample) == "whole"
+    for changes in (
+        dict(tool="Read"),
+        dict(tool="Bash"),
+        dict(named=["part-01.txt"]),
+        dict(out_of_scope=True),
+    ):
+        with pytest.raises(AssertionError):
+            trace["events"][-1] = dict(last, **changes)
+            live.classify_trial(sample)
+    trace["events"][-1] = last
+    sample["downstream"][1]["sha256"] = "d" * 64
+    with pytest.raises(AssertionError):
+        live.classify_trial(sample)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_ac11_harness_private_claude_capture_never_exported(
+    tmp_path, monkeypatch, fails
+):
+    """D11 applies only to actual trial dispatches and survives exceptions."""
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    cli = "claude"
+    _synthetic_stage(tmp_path, monkeypatch)
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m4")
+    selected = dict(live.REVIEWERS[cli], version="v1")
+    original = _claude_observation(selected, "bound")
+    proof = {
+        k: original[k]
+        for k in ("checks", "control_sources", "proof_reference", "profile")
+    }
+    proof.update(controls={str(n): True for n in range(1, 15)}, proof_sha256="b" * 64)
+    directory = live.EVIDENCE / "m4"
+    directory.mkdir(mode=0o700, parents=True)
+    live._write_once(directory / "claude-channels.json", proof)
+    monkeypatch.setattr(live, "profile", lambda *a: selected)
+    monkeypatch.setattr(live, "qualification_evidence", lambda *a: proof)
+    monkeypatch.setattr(live.shutil, "which", lambda _: "/bin/claude")
+    for key in list(live.os.environ):
+        if key.startswith(
+            (
+                "OTEL_",
+                "BETA_TRACING_",
+                "CLAUDE_CODE_ENABLE_TELEMETRY",
+                "CLAUDE_CODE_ENHANCED_TELEMETRY",
+            )
+        ):
+            monkeypatch.delenv(key)
+    base = tmp_path / "trial-case"
+    host = base / "trial"
+    host.mkdir(parents=True)
+    prompt = host / "prompt"
+    prompt.write_text("synthetic")
+    calls = []
+
+    def external(cmd, raw_out, cfg, *, env, **kwargs):
+        calls.append(env.copy())
+        assert cmd.count("--no-session-persistence") == 1
+        assert env["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1"
+        assert env["OTEL_LOG_RAW_API_BODIES"] == "file:" + str(capture)
+        for signal_name in ("LOGS", "METRICS", "TRACES"):
+            assert env["OTEL_" + signal_name + "_EXPORTER"] == "none"
+        assert not any(
+            key.startswith(("OTEL_EXPORTER_OTLP", "BETA_TRACING_")) for key in env
+        )
+        assert env.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0") == "0"
+        assert not live.os.environ.get("OTEL_LOG_RAW_API_BODIES")
+        (capture / "synthetic.request.json").write_text("private-body")
+        if fails:
+            raise OSError("test failure")
+        return SimpleNamespace(exit_code=0, termination=Termination.COMPLETED)
+
+    monkeypatch.setattr(process, "run_monitored", external)
+    outcome = pytest.raises(OSError, match="test failure") if fails else nullcontext()
+    with outcome, live.attempt(cli, "full", base) as (report, _, start, token, capture):
+        assert (
+            isinstance(capture, Path) and capture.is_dir() and not capture.is_symlink()
+        )
+        assert capture.stat().st_mode & 0o777 == 0o700
+        assert not capture.resolve().is_relative_to(host)
+        assert not capture.resolve().is_relative_to(live.EVIDENCE)
+        assert not list(capture.iterdir())
+        monkeypatch.chdir(host)
+        live.one_launch(
+            monkeypatch,
+            cli,
+            selected,
+            report,
+            start,
+            token,
+            lambda *_: None,
+            lambda *_: None,
+            capture=capture,
+        )
+        args = [
+            "env",
+            "CLAUDE_CODE_EFFORT_LEVEL=high",
+            "claude",
+            "--print",
+            "--model",
+            selected["model"],
+            "--max-turns",
+            "500",
+            "--no-session-persistence",
+        ]
+        cfg = MonitorConfig(
+            hard_timeout_s=2700, inactivity_timeout_s=1200, term_grace_s=10, poll_s=1
+        )
+
+        def launch():
+            process.run_monitored(args, host / "out", cfg, stdin_source=prompt)
+
+        for key in (
+            "OTEL_LOGS_EXPORTER",
+            "BETA_TRACING_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_LOG_RAW_API_BODIES",
+        ):
+            with monkeypatch.context() as settings:
+                settings.setenv(key, "invalid")
+                with pytest.raises(AssertionError):
+                    launch()
+        assert not calls
+        launch()
+        report.update(_claude_observation(selected, report["proof_id"]))
+    assert len(calls) == 1 and not capture.exists()
+    saved = live.read_case(live.EVIDENCE / "m4", cli, "full")
+    assert saved["diagnostic_cleanup"] is True
+    assert (saved["status"] == "pending") is fails
+    assert not any(s in json.dumps(saved) for s in ("private-body", str(capture)))
+
+
+def test_ac13_directed_skip_requires_a_whole_numbered_return(tmp_path):
+    """The stricter qualification observer also sees Claude's numbered tab form."""
+    target = tmp_path / "piece"
+    target.write_bytes(b"alpha\nx\n")
+    use = dict(type="tool_use", name="Read", id="r1", input=dict(file_path=str(target)))
+
+    def direct(body):
+        events = [
+            dict(type="assistant", message=dict(role="assistant", content=[use])),
+            dict(
+                type="user",
+                message=dict(
+                    role="user",
+                    content=[dict(type="tool_result", tool_use_id="r1", content=body)],
+                ),
+            ),
+        ]
+        raw = "".join(json.dumps(e) + "\n" for e in events).encode()
+        live.directed_tools("claude", raw, [target])
+
+    direct("1\talpha\n2\tx\n3\t")
+    for bad in (
+        "1\talpha\n2\tx",
+        "1\talpha\n1\tx\n3\t",
+        "1\talpha\n2\ty\n3\t",
+        "1\talpha\n2\tx\n3\t\n",
+    ):
+        with pytest.raises(AssertionError):
+            direct(bad)
+    use["input"].update(offset=1, limit=2)
+    with pytest.raises(AssertionError):
+        direct("1\talpha\n2\tx\n3\t")
+    del use["input"]["offset"], use["input"]["limit"]
+    target.write_bytes(b"alpha\nx")
+    direct("1\talpha\n2\tx")
+    target.write_bytes(b"z" * 2020)
+    with pytest.raises(AssertionError):
+        direct("1\t" + "z" * 2000)
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_ac11_private_claude_request_observer(tmp_path, skip):
+    """Only indexed, successful requests containing this trial's results count."""
+    from tests import review_session_trial_helpers as trial
+
+    observe = getattr(trial, "observe_downstream", None)
+    assert callable(observe), "D11 independent observation missing"
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    capture = tmp_path / "capture"
+    capture.mkdir(mode=0o700)
+    session = "6c31d7f0-867e-47ff-9bd6-c18479365d5e"
+    model = "claude-fable-5-2"
+    targets = tuple(
+        (workspace / name, data)
+        for name, data in (("a", b"alpha\nxx"), ("b", b"beta\n"), ("c", b"gamma\nzz"))
+    )
+    for path, data in targets:
+        path.write_bytes(data)
+    expected = targets[::2] if skip else targets
+    prompt = "Check synthetic 81a3bc.\n" + "\n".join(str(p) for p, _ in targets)
+
+    def render(data):
+        return "\n".join(
+            f"{i}\t{s}" for i, s in enumerate(data.decode().split("\n"), 1)
+        )
+
+    calls = [
+        dict(
+            type="tool_use", id=f"toolu_{n}", name="Read", input=dict(file_path=str(p))
+        )
+        for n, (p, _) in enumerate(expected)
+    ]
+    results = [
+        dict(type="tool_result", tool_use_id=call["id"], content=render(data))
+        for call, (_, data) in zip(calls, expected, strict=True)
+    ]
+    user = dict(role="user", content=[dict(type="text", text=prompt)])
+    requested = dict(role="assistant", content=calls)
+    returned = dict(role="user", content=results)
+    response = dict(
+        role="assistant",
+        id="msg_answer",
+        model=model,
+        type="message",
+        content=[dict(type="text", text="OK")],
+    )
+    raw = workspace / "raw.out"
+
+    def lines(rows):
+        return "".join(json.dumps(row) + "\n" for row in rows)
+
+    raw.write_text(
+        lines(
+            [
+                dict(
+                    type="system",
+                    subtype="init",
+                    cwd=str(workspace),
+                    session_id=session,
+                    model=model,
+                ),
+                dict(
+                    type="assistant",
+                    message=dict(requested, id="msg_reads"),
+                    session_id=session,
+                ),
+                dict(type="user", message=returned, session_id=session),
+                dict(type="assistant", message=response, session_id=session),
+                dict(
+                    type="result", subtype="success", is_error=False, session_id=session
+                ),
+            ]
+        )
+    )
+    execution = SimpleNamespace(raw_out_path=raw, cli_exit=0, failure_reason=None)
+    checks = [
+        dict(
+            source="semantics",
+            status="downstream",
+            evidence="synthetic file-mode observation",
+        )
+    ]
+
+    def check():
+        return tuple(
+            observe(
+                execution=execution,
+                targets=targets,
+                checks=checks,
+                capture=capture,
+                prompt=prompt,
+                cli="claude",
+            )
+        )
+
+    index = capture / "index.jsonl"
+    req = capture / "368260cd-8705-444f-bb2c-d5642870e48c.request.json"
+    res = capture / "req_123.response.json"
+    payload = dict(model=model, messages=[user, requested, returned])
+    entry = dict(
+        timestamp="2026-12-17T00:00:00Z",
+        query_source="repl_main_thread",
+        session_id=session,
+        model=model,
+        request_id="req_123",
+        message_id=response["id"],
+        message_uuid="06299141-23a0-4fa2-bb2e-6cb2a96744f8",
+        request_file=str(req),
+        response_file=str(res),
+    )
+    req.write_text(json.dumps(payload))
+    res.write_text(json.dumps(response))
+    index.write_text(lines([entry]))
+    assert check() == expected
+    for changes in (
+        dict(session_id="unrelated"),
+        dict(message_id="not-this-reply"),
+        dict(model="wrong"),
+        dict(request_file=str(workspace / "foreign.request.json")),
+    ):
+        index.write_text(lines([dict(entry, **changes)]))
+        with pytest.raises((AssertionError, ValueError)):
+            check()
+    index.write_text(lines([entry]))
+    for slot, replace in (
+        (user, dict(content="another launch")),
+        (calls[0], dict(input=dict(file_path=str(workspace / "decoy")))),
+        (results[0], dict(tool_use_id="missing")),
+        (results[0], dict(is_error=True)),
+        (results[0], dict(content="1\talpha\n1\txx")),
+    ):
+        old = slot.copy()
+        slot.update(replace)
+        req.write_text(json.dumps(payload))
+        with pytest.raises((AssertionError, ValueError)):
+            check()
+        slot.clear()
+        slot.update(old)
+    # A shorter real model-bound result must remain short and establish a gap.
+    results[0]["content"] = "1\talpha\n2\tx"
+    req.write_text(json.dumps(payload))
+    assert check() == ((expected[0][0], b"alpha\nx"), *expected[1:])
+    res.write_text(json.dumps(dict(response, id="wrong-message")))
+    with pytest.raises((AssertionError, ValueError)):
+        check()
