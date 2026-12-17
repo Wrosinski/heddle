@@ -381,15 +381,18 @@ def complete_events(raw: bytes) -> list[dict[str, Any]]:
 
     A stream cut inside an event, or merging a partial line before a later
     complete one, still shows what its complete events did, so access is
-    checked before any retry of its truncated output. Past the stream limit
-    only the complete lines before it are read, so a record the limit cuts
-    is never parsed.
+    checked before any retry of its truncated output. Lines end where the
+    strict read ends them, at LF, CR or CRLF. Past the stream limit only the
+    lines ended before it are read, so a record the limit cuts is never
+    parsed.
     """
-    if len(raw) > MAX_STREAM_BYTES:
-        raw = raw[:MAX_STREAM_BYTES]
-        raw = raw[: raw.rfind(b"\n") + 1]
+    oversize = len(raw) > MAX_STREAM_BYTES
+    lines = (raw[:MAX_STREAM_BYTES] if oversize else raw).splitlines(keepends=True)
+    if oversize and lines and not lines[-1].endswith((b"\n", b"\r")):
+        lines.pop()
     events = []
-    for line in raw.splitlines():
+    for line in lines:
+        line = line.rstrip(b"\r\n")
         if not line.strip().startswith(b"{"):
             continue
         try:

@@ -31,6 +31,7 @@ from heddle.gate.runners.environment import (
 from heddle.gate.runners.review_scope import (
     ambiguous_warning,
     reviews_access,
+    simple_commands,
     unrecognized_warning,
 )
 from heddle.gate.runners.structured import (
@@ -368,14 +369,21 @@ def claude_context(events: list[dict[str, Any]]) -> ContextInfo:
     )
 
 
+# How a call's shown output is read: its semantic key, any command, and the
+# directory it starts in. None for a call whose results are never paths.
+type _Source = tuple[tuple[object, ...], str | None, Path | None] | None
+
+
 class _Claim:
     """The results under one tool-use ID since a call took it, and the names
     of the calls awaiting them. A call that reuses the ID before each earlier
-    one has a result joins it, and then no result can be attributed."""
+    one has a result joins it, and then no result can be attributed. Such
+    calls record how their results would be read, in ``sources``."""
 
     def __init__(self, name: str, received: list[str | None]) -> None:
         self.names = [name]
         self.received = received
+        self.sources: list[_Source] = []
 
 
 def _reaches_reviews(
@@ -396,8 +404,10 @@ def _reaches_reviews(
     A call keeps every result it receives, so each shown entry is inspected.
     A result that no call with its ID claims is logged, never attributed.
     When a call reuses an ID while an earlier call with it still awaits a
-    result, their results are ambiguous: none is inspected, while each
-    call's named paths still are.
+    result, their results are ambiguous and attributed to none of them,
+    while each call's named paths still are checked. Only when every such
+    call would read its output the same way, the same search from the same
+    directory, are their results inspected together, once.
     """
     calls: list[tuple[str, dict[str, Any], _Claim]] = []
     # Each ID's latest claim, and the results that arrived before any call
@@ -430,19 +440,12 @@ def _reaches_reviews(
                     latest[call_id].received.append(text)
                 else:
                     unclaimed.setdefault(call_id, []).append(text)
-    for claim in overlaps:
-        append_log(
-            paths.log,
-            "ReviewScope: ambiguous results on the claude lane: "
-            f"{len(claim.names)} calls ({', '.join(claim.names)}) shared one "
-            "tool_use ID while an earlier one still awaited a result, so none "
-            "of their results was inspected or attributed",
-        )
     process_dir = Path.cwd()
     shell_dir: Path | None = process_dir
     reached = False
     for name, inputs, claim in calls:
-        received = claim.received if len(claim.names) == 1 else []
+        grouped = len(claim.names) > 1
+        received = [] if grouped else claim.received
         shown = [text for text in received if text is not None]
         output = "\n".join(shown) if shown else None
         if (
@@ -453,15 +456,29 @@ def _reaches_reviews(
             append_log(paths.log, unrecognized_warning("claude", name))
         if name == "Bash":
             command = inputs.get("command")
+            text = command if isinstance(command, str) else None
+            if grouped:
+                claim.sources.append(
+                    None
+                    if text is None
+                    else (("Bash", *simple_commands(text, shell_dir)), text, shell_dir)
+                )
             verdict = reviews_access(
                 reviews_dir=paths.output.parent,
                 temp_dir=paths.temp_dir,
                 cwd=shell_dir,
-                command=command if isinstance(command, str) else None,
+                command=text,
                 output=output,
             )
             shell_dir = verdict.directory
         else:
+            if grouped:
+                # File tools list entries from the process directory alone.
+                claim.sources.append(
+                    (("entries",), None, process_dir)
+                    if name in CLAUDE_INSPECTED_RESULTS
+                    else None
+                )
             named = [
                 inputs[key]
                 for key in CLAUDE_PATH_PARAMETERS
@@ -486,6 +503,48 @@ def _reaches_reviews(
                 paths.log,
                 f"ReviewScope: out-of-scope access on the claude lane: a {name} "
                 f"call {how} a path under reviews/ outside the run temp directory",
+            )
+            reached = True
+    for claim in overlaps:
+        names = ", ".join(claim.names)
+        first = claim.sources[0]
+        if first is None or any(
+            source is None or source[0] != first[0] for source in claim.sources
+        ):
+            append_log(
+                paths.log,
+                "ReviewScope: ambiguous results on the claude lane: "
+                f"{len(claim.names)} calls ({names}) shared one tool_use ID "
+                "while an earlier one still awaited a result, so none of their "
+                "results was inspected or attributed",
+            )
+            continue
+        append_log(
+            paths.log,
+            "ReviewScope: ambiguous results on the claude lane: "
+            f"{len(claim.names)} equivalent calls ({names}) shared one tool_use "
+            "ID while an earlier one still awaited a result, so their results "
+            "were inspected together and attributed to none of them",
+        )
+        shown = [text for text in claim.received if text is not None]
+        if not shown:
+            continue
+        _, command, cwd = first
+        output = "\n".join(shown)
+        verdict = reviews_access(
+            reviews_dir=paths.output.parent,
+            temp_dir=paths.temp_dir,
+            cwd=cwd,
+            command=command,
+            output=output if command is not None else None,
+            entries=output.splitlines() if command is None else (),
+        )
+        if verdict.observed:
+            append_log(
+                paths.log,
+                "ReviewScope: out-of-scope access on the claude lane: equivalent "
+                f"calls ({names}) showed a path under reviews/ outside the run "
+                "temp directory",
             )
             reached = True
     for received in unclaimed.values():

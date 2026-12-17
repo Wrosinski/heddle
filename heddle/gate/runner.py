@@ -93,7 +93,9 @@ def _launch_input(
     one check after the launch covers the staged prompt, each private file
     and each launch file the adapter reported staging in ``progress``. A
     failure that no integrity check raised gets the same check, its findings
-    added as a note, unless the private directory is unsafe to read.
+    added as a note, unless the private directory is unsafe to read. A
+    prompt write failure is refused like a private input, with a note for
+    each private file it found damaged or missing.
     A final cleanup failure after a returned result is logged and added to
     ``cleanup_failures`` for the caller to report with any failed outcome.
     """
@@ -122,7 +124,18 @@ def _launch_input(
             publish_optional_reports(paths, prepared)
         verify_optional_reports(paths, prepared, staged=False)
         launch = replace(prepared, transport=transport, antigravity_route=route)
-        paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
+        try:
+            paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
+        except OSError as error:
+            # Every private file is already staged. The prompt never was.
+            refusal = OptionalReportError(
+                f"staged review prompt ({paths.prompt.name}): {error}"
+            )
+            try:
+                verify_optional_reports(paths, launch, staged=False)
+            except OptionalReportError as damage:
+                refusal.add_note(str(damage))
+            raise refusal from error
         try:
             yield launch
         except Exception as stopped:

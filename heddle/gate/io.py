@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal
 
@@ -462,13 +463,27 @@ def _private_files(prepared: PreparedGateRun) -> Iterator[tuple[str, str, bytes]
 
 
 def publish_optional_reports(paths: GatePaths, prepared: PreparedGateRun) -> None:
-    """Write only generated filenames in this attempt's newly created directory."""
+    """Write only generated filenames in this attempt's newly created directory.
+
+    A failed write names its file and error, then each file written before it
+    that is now damaged or missing. Files never written are not checked.
+    """
+    written = 0
     for source, name, data in _private_files(prepared):
         try:
             with (paths.temp_dir / REPORTS_DIR / name).open("xb") as stream:
                 stream.write(data)
         except OSError as error:
-            raise OSError(f"{source} ({name}): {error}") from error
+            failure = f"{source} ({name}): {error}"
+            if written:
+                try:
+                    verify_optional_reports(
+                        paths, prepared, staged=False, written=written
+                    )
+                except OptionalReportError as damage:
+                    failure = f"{failure}. {damage}"
+            raise OSError(failure) from error
+        written += 1
 
 
 def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
@@ -521,13 +536,16 @@ def verify_optional_reports(
     *,
     staged: bool = True,
     pointers: Iterable[StagedInput] = (),
+    written: int | None = None,
 ) -> None:
     """Compare every piece and pointer with its frozen source, including unread ones.
 
     Each expected name is checked on its own against the frozen bytes, never
     through another file's contents, so one failure names every damaged or
     missing file: the staged prompt, a lane's ``pointers`` and each private
-    file. Only an unsafe private directory stops first.
+    file. Only an unsafe private directory stops first. ``written`` limits
+    the private files to that many first ones, those a failed publication
+    had already written.
     """
     if prepared.optional_root_offset is None:
         return
@@ -539,7 +557,8 @@ def verify_optional_reports(
             (paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"),
         )
         failures = staged_input_failures((*(prompt if staged else ()), *pointers))
-        for source, name, data in _private_files(prepared):
+        files = _private_files(prepared)
+        for source, name, data in files if written is None else islice(files, written):
             try:
                 with open_report_file(directory, name) as stream:
                     if stream.read(len(data) + 1) != data:

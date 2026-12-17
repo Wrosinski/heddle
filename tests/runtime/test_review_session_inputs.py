@@ -2377,8 +2377,23 @@ def test_ac3_ac6_claude_staged_window_before_live_retrieval(tmp_path, monkeypatc
     assert checked, "FAIL AC-3: no private navigation window for the selected branch"
 
 
-@pytest.mark.parametrize("lane", ["codex", "claude"])
-@pytest.mark.parametrize("fault", ["later-io", "oversize", "bad-metadata", "close"])
+@pytest.mark.parametrize(
+    "fault,lane",
+    [
+        (fault, lane)
+        for fault in (
+            "later-io",
+            "oversize",
+            "bad-metadata",
+            "close",
+            "cr",
+            "oversize-cr",
+            "oversize-crlf",
+        )
+        for lane in ("codex", "claude")
+    ]
+    + [("close-terminal", "claude")],
+)
 def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
     tmp_path, monkeypatch, lane, fault
 ):
@@ -2407,7 +2422,14 @@ def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
             )
         prefix = b"".join(json.dumps(e).encode() + b"\n" for e in events)
         data = prefix + raw.read_bytes()
-        if fault == "oversize":
+        if fault in {"cr", "oversize-cr", "oversize-crlf"}:
+            end = b"\r\n" if fault.endswith("crlf") else b"\r"
+            data = prefix.replace(b"\n", end)
+            data += raw.read_bytes() if fault == "cr" else b'{"type":"'
+        if fault == "close-terminal":
+            terminal = dict(type="result", subtype="error_max_turns", is_error=True)
+            data = prefix + json.dumps(terminal).encode() + b"\n"
+        if fault.startswith("oversize"):
             limit = 32_768
             assert len(data) < limit
             for module in (results, structured, adapter):
@@ -2427,7 +2449,7 @@ def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
         def refuse(path, mode="r", *args, **kwargs):
             if path == raw and mode == "rb":
                 opened.append(path)
-                if fault == "close":
+                if fault.startswith("close"):
                     return close_error(original_open(path, mode, *args, **kwargs))
                 if fault == "later-io" and len(opened) > 1:
                     raise OSError("injected later diagnostic read failure")
@@ -2444,13 +2466,15 @@ def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
     reason = failed["outcome"]["reason"]
     assert reason.startswith("out-of-scope-access") and reason in result.error.message
     diagnostic = json.dumps(result.to_envelope()) + _log(state, failed)
-    if fault == "oversize":
+    if fault.startswith("oversize"):
         assert "size" in reason.lower() or "size limit" in diagnostic.lower()
-    elif fault == "close":
+    elif fault.startswith("close"):
         assert "injected final stream close failure" in diagnostic
+        if fault == "close-terminal":
+            assert "max-turns" in reason and "execution-failure" in reason
     elif fault == "bad-metadata":
         assert "execution-failure" in reason or "invalid-output-structure" in reason
-    elif len(opened) > 1:
+    elif fault == "later-io" and len(opened) > 1:
         assert "injected later diagnostic read failure" in diagnostic
 
 
@@ -2462,7 +2486,10 @@ def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
         for repeat in (False, True)
     ]
     + [("split-result", False), ("split-result", True)]
-    + [(kind, True) for kind in ("overlap", "overlap-truncated", "overlap-named")],
+    + [
+        (kind, True)
+        for kind in ("overlap", "overlap-truncated", "overlap-named", "overlap-search")
+    ],
 )
 def test_ac5_ac7_claude_later_read_never_cancels_peer_access(
     tmp_path, monkeypatch, ending, repeat
@@ -2487,7 +2514,13 @@ def test_ac5_ac7_claude_later_read_never_cancels_peer_access(
         second = read_event(
             "claude", None, root / index, output=(root / index).read_text()
         )
-        if ending in {"shown", "split-result", "overlap", "overlap-truncated"}:
+        if ending in {
+            "shown",
+            "split-result",
+            "overlap",
+            "overlap-truncated",
+            "overlap-search",
+        }:
             events = read_event(
                 "claude",
                 None,
@@ -2510,9 +2543,18 @@ def test_ac5_ac7_claude_later_read_never_cancels_peer_access(
             )[1]
             events.insert(1 if repeat else 2, benign)
             second = []
+        if ending == "overlap-search":
+            # Both candidates are searches with the same base directory.
+            # Whichever one produced the hit, the peer was shown.
+            second = read_event(
+                "claude",
+                None,
+                target,
+                command="rg -n TODO plans",
+                output="plans/guide.md:1:TODO",
+            )
         if ending.startswith("overlap"):
-            # Two outstanding calls with a single ID cannot establish which
-            # call produced the listed entry. A named path still stands.
+            # No result can be paired to one particular outstanding call.
             events = [events[0], second[0], events[1], second[1]]
             second = []
         prefix = b"".join(json.dumps(e).encode() + b"\n" for e in events + second)
@@ -2672,3 +2714,55 @@ def test_ac7_ac10_interrupted_batch_lists_both_unrecorded_inventories(
     recovered = execute_batch()
     assert recovered.ok and recovered.exit_code == 0 and len(_attempts(state)) == 2
     assert [p.read_text() for p in tmp_path.glob("started-*")] == ["1", "1"]
+
+
+@pytest.mark.parametrize("route", ["direct", "indexed"])
+@pytest.mark.parametrize("stop", ["prompt", "piece"])
+def test_ac7_staging_refusal_reports_only_previously_written_files(
+    tmp_path, monkeypatch, route, stop
+):
+    """No later write can hide damage or make an unstaged file go missing."""
+    host, state = _scaffold(tmp_path, monkeypatch)
+    if route == "indexed":
+        with (state.parent / "plan.md").open("a") as out:
+            out.write("\n## Technical Architecture\n\n" + "x" * 1048577 + "\n")
+    preview = _preview()
+    assert (preview["delivery"]["route"] == "indexed") is (route == "indexed")
+    calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    write_text, original_open = Path.write_text, Path.open
+    removed = []
+    fault = f"deliberate {stop} creation failure"
+
+    def refuse_prompt(path, text, *args, **kwargs):
+        if stop == "prompt" and path.name == "prompt.md":
+            root, index = _index(text, host, state)
+            [leaf] = ranges(root, index, "untracked_files", name=AUX)
+            for name in (index, leaf["path"]):
+                (root / name).unlink()
+                removed.append(name)
+            raise OSError(fault)
+        return write_text(path, text, *args, **kwargs)
+
+    def refuse_piece(path, mode="r", *args, **kwargs):
+        if stop == "piece" and path.parent.name == "reports" and "x" in mode:
+            index = path.parent / "index.json"
+            if index.exists() and index != path:
+                index.unlink()
+                removed.append(index.name)
+                raise OSError(fault)
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", refuse_prompt)
+    monkeypatch.setattr(Path, "open", refuse_piece)
+    refused = run_slot(SCAFFOLD, PRIMARY)
+    assert removed and not calls and not refused.ok and refused.exit_code == 3
+    (failed,) = _attempts(state)
+    assert failed["source"] is None and failed["interpretation"] is None
+    _assert_no_delivery(refused, preview)
+    detail = json.dumps(refused.to_envelope())
+    assert fault in detail and failed["attempt_id"] in detail
+    assert "retry" in detail.lower()
+    assert "input-index.json" not in detail and "launch.md" not in detail
+    for name in removed:
+        assert name in detail
+    assert detail.count("No such file or directory") >= len(removed)

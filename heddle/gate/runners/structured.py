@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -148,16 +148,42 @@ def audited_result(
     or the stream fails after access, access stays the primary cause, the
     provider's own ending and this failure follow it, and the gate log keeps
     the failure's message. Without access the failure is raised unchanged.
+
+    A stream that failed after its bytes were read, with access, is still
+    classified from those bytes, which access keeps from counting, so the
+    provider's own findings stay causes beside the fault.
     """
     access = reaches(stream.visible_events)
+    fault = stream.fault
     try:
-        if stream.fault is not None:
-            raise stream.fault
-        return classify(access)
+        if fault is not None:
+            if not access:
+                raise fault
+            append_log(paths.log, f"PostRunError: {type(fault).__name__}: {fault}")
+        result = classify(access)
     except Exception as error:
         if not access:
             raise
         append_log(paths.log, f"PostRunError: {type(error).__name__}: {error}")
+    else:
+        if fault is None:
+            return result
+        causes = dict.fromkeys(
+            cause
+            for cause in (
+                FailureReason.OUT_OF_SCOPE_ACCESS,
+                result.failure_reason,
+                *result.other_failures,
+                FailureReason.EXECUTION_FAILURE,
+            )
+            if cause is not None
+        )
+        return replace(
+            result,
+            failure_reason=FailureReason.OUT_OF_SCOPE_ACCESS,
+            other_failures=tuple(causes)[1:],
+            response_warning=None,
+        )
     ended = monitor_failure(monitor)
     return ExecutionResult(
         monitor=monitor,
