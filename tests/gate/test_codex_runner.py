@@ -130,7 +130,9 @@ def test_codex_large_input_preserves_exact_capture_at_character_boundary(
     raw = text.encode("utf-8")
     paths.prompt.write_bytes(raw)
     prepared = SimpleNamespace(
-        transport=PromptTransport(system=None, stdin=text), diff_text=""
+        transport=PromptTransport(system=None, stdin=text),
+        diff_text="",
+        optional_root_offset=None,
     )
     source = _codex_stdin(paths, prepared)
     assert paths.prompt.read_bytes() == raw
@@ -168,7 +170,9 @@ def test_codex_large_input_refuses_bad_capture_or_launch_collision(
     text = "x" * 1_048_577
     paths.prompt.write_text(text)
     prepared = SimpleNamespace(
-        transport=PromptTransport(system=None, stdin=text), diff_text=""
+        transport=PromptTransport(system=None, stdin=text),
+        diff_text="",
+        optional_root_offset=None,
     )
     launch = paths.temp_dir / "launch.md"
     index = paths.temp_dir / "input-index.json"

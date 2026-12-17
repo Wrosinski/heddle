@@ -1215,23 +1215,32 @@ _PROPOSAL_END = re.compile(r"#{1,3} ")
 # A decision citation is a whole word of prose: one ID or a slash- or
 # comma-delimited list of IDs, optionally possessive, between any opening and
 # closing punctuation. Every part of the word must belong to that grammar, so
-# no ID is read from inside a URL, an email address or a path. Words end at
-# whitespace. Table cells are the parser's, so a pipe in text, escaped or not,
-# is part of a word. En and em dashes also end words within an unspaced run,
-# but a URL or path runs to the next space and an email address's local part
-# can span dashes, so neither yields a word.
+# no ID is read from inside a URL, an email address or a path.
+#
+# Markdown structure is read first (see _inline_grants). Only unformatted text
+# falls to this lexical convention. Words end at whitespace. Table cells are
+# the parser's, so a pipe in text, escaped or not, is part of a word. En and
+# em dashes also end words within an unspaced run, but a URL or path runs to
+# the next space. Words before a slash stay prose, as D7 does in
+# D7—read/write, and the slashed part and the rest of the run are data, as
+# D96 is in docs/file–D96. A run whose last slashed segment has a file suffix,
+# such as D7—draft/notes.md, is a path and data whole. So is a run holding an
+# email address or an @version. Unformatted text cannot say which of
+# D7—draft/notes and D7—read/write is a path, so both cite D7. Spacing the dash
+# (D7 — draft/notes), linking the decision ([D7](state.yaml#D7)) or writing the
+# path as code makes the intent explicit.
 _WORD_BREAK = re.compile(r"\s+")
 _DASH = re.compile(r"[\u2013\u2014]+")
 _EMAIL = re.compile(r"\w@")
+_CLOSING = ")]\"'”’.,;:!?"
+_SUFFIXED_PATH = re.compile(r".*/[^/]*\.[^\W_]+")
 _DECISION = re.compile(r"D[0-9]+")
 _DECISION_CITATION = re.compile(
-    r"[(\[\"'“‘]*(D[0-9]+(?:[/,]D[0-9]+)*)(?:['’]s)?[)\]\"'”’.,;:!?]*"
+    rf"[(\[\"'“‘]*(D[0-9]+(?:[/,]D[0-9]+)*)(?:['’]s)?[{re.escape(_CLOSING)}]*"
 )
 _RESEARCH = re.compile(r"\bresearch\b", re.IGNORECASE)
 # Inline markup that does not separate the words around it.
-_WORD_MARKUP = frozenset(
-    ("em_open", "em_close", "strong_open", "strong_close", "link_open", "link_close")
-)
+_EMPHASIS = frozenset(("em_open", "em_close", "strong_open", "strong_close"))
 
 
 def _proposal_grants(plan_content: str, plan: str, state: str) -> tuple[str, ...]:
@@ -1282,56 +1291,96 @@ def _inline_grants(
 ) -> Iterator[str]:
     """The grant sources one inline run of the proposal cites.
 
-    Decision IDs are read from the run's prose: its text, including emphasis
-    and explicit link labels, and each code span that is itself a citation. An
-    autolink's text is its destination, so it is not prose.
+    Markdown structure decides before any word is read:
+
+    - A code span or an explicit link label that is wholly a decision
+      citation, emphasis included, stands alone. Whatever text touches it
+      neither joins it nor hides it.
+    - An autolink, and a link that displays its own destination, as a file
+      link showing its path does, are data.
+    - Emphasis and the markup of any other link join the words around them.
+      Every other element separates them.
+
+    The remaining text, other link labels included, is read by the lexical
+    convention above. Link sources are named as each link closes, then the
+    decisions in the order the run cites them.
     """
+    decisions: list[str] = []
     prose: list[str] = []
-    href: str | None = None
-    label: list[str] = []
-    autolink = False
+
+    def separate() -> None:
+        for word in _prose_words("".join(prose)):
+            decisions.extend(_cited(word))
+        prose.clear()
+
+    def read(child: Token) -> None:
+        if child.type == "text":
+            prose.append(child.content)
+        elif child.type not in _EMPHASIS:
+            separate()
+            if child.type == "code_inline":
+                decisions.extend(_cited(child.content))
+
+    link: Token | None = None
+    label: list[Token] = []
     for child in children:
         if child.type == "link_open":
-            autolink = child.markup == "autolink"
-            if not autolink:
-                href, label = str(child.attrGet("href") or ""), []
-        elif child.type == "link_close":
-            autolink = False
-            if href is not None:
-                local = _local_reference(href, plan)
-                if local is not None and (
-                    _RESEARCH.search(" ".join(label)) or local[0] == brief
-                ):
-                    yield f"{local[0]}#{local[1]}" if local[1] else local[0]
-                href = None
-        if child.type in ("text", "code_inline") and not autolink:
-            if href is not None:
-                label.append(child.content)
-            if child.type == "text":
-                prose.append(child.content)
-                continue
-            if _DECISION_CITATION.fullmatch(child.content):
-                prose.append(f" {child.content} ")
-                continue
-        # Any other inline element separates the words around it.
-        if child.type not in _WORD_MARKUP:
-            prose.append(" ")
+            link, label = child, []
+            continue
+        if link is None:
+            read(child)
+            continue
+        if child.type != "link_close":
+            label.append(child)
+            continue
+        parts = [t.content for t in label if t.type in ("text", "code_inline")]
+        href = str(link.attrGet("href") or "")
+        autolink = link.markup == "autolink"
+        link = None
+        if autolink or _displays_destination("".join(parts), href):
+            separate()
+        elif cited := _cited("".join(parts)):
+            separate()
+            decisions.extend(cited)
+        else:
+            for item in label:
+                read(item)
+        if not autolink:
+            local = _local_reference(href, plan)
+            if local is not None and (
+                _RESEARCH.search(" ".join(parts)) or local[0] == brief
+            ):
+                yield f"{local[0]}#{local[1]}" if local[1] else local[0]
+    separate()
     if state:
-        for word in _prose_words("".join(prose)):
-            if citation := _DECISION_CITATION.fullmatch(word):
-                for decision in _DECISION.findall(citation[1]):
-                    yield f"{state}#{decision}"
+        for decision in decisions:
+            yield f"{state}#{decision}"
+
+
+def _cited(word: str) -> list[str]:
+    """The decision IDs ``word`` cites when it is wholly a citation."""
+    citation = _DECISION_CITATION.fullmatch(word)
+    return _DECISION.findall(citation[1]) if citation else []
+
+
+def _displays_destination(label: str, href: str) -> bool:
+    """Whether a link's visible text is its own destination, with or without
+    its fragment. The parser percent-encodes a destination, so it is decoded
+    first. Such a label shows a path or address, never a citation."""
+    shown = label.strip()
+    target = unquote(href)
+    return bool(shown) and any(
+        posixpath.normpath(shown) == posixpath.normpath(candidate)
+        for candidate in (target, target.partition("#")[0])
+        if candidate
+    )
 
 
 def _prose_words(prose: str) -> Iterator[str]:
-    """Each word of ``prose`` that can be a citation.
-
-    In an unspaced run split at dashes, prose before a URL or path stays a
-    word, as in D7—read/write, but the URL or path and what follows it are
-    data, as in docs/file–D96. A run holding an email address is data whole.
-    """
+    """Each word of unformatted ``prose`` that can be a citation, by the
+    lexical convention above."""
     for run in _WORD_BREAK.split(prose):
-        if _EMAIL.search(run):
+        if _EMAIL.search(run) or _SUFFIXED_PATH.fullmatch(run.rstrip(_CLOSING)):
             continue
         for word in _DASH.split(run):
             if "/" in word and not _DECISION_CITATION.fullmatch(word):

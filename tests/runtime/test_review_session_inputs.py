@@ -1130,11 +1130,26 @@ def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
 
 
 @pytest.mark.parametrize("retained", [False, True])
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize(
+    "replacement_kind", ["unchanged", "fresh", "interrupted", "oversized-peer"]
+)
 def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
-    tmp_path, monkeypatch, retained, changed
+    tmp_path, monkeypatch, retained, replacement_kind
 ):
-    host, state = _scaffold(tmp_path, monkeypatch)
+    if replacement_kind == "oversized-peer":
+        host, state = current_host(
+            tmp_path,
+            monkeypatch,
+            stage="scaffold",
+            overrides={SCAFFOLD: entry(SCAFFOLD, primary=SOL, secondary=NEON)},
+        )
+        _enable_anti(host)
+        (host / AUX).parent.mkdir()
+        (host / AUX).touch()
+        with (state.parent / "plan.md").open("a") as out:
+            out.write("\n## Technical Architecture\n\n" + "x" * 260000 + "\n")
+    else:
+        host, state = _scaffold(tmp_path, monkeypatch)
     response = review_content(SCAFFOLD)
     if retained:
         response["extra"] = "Needs interpretation"
@@ -1165,23 +1180,54 @@ def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
         for path in root.iterdir()
     }
     assert (root / index).exists() and len(remnants) > 1
-    if changed:
+    if replacement_kind != "unchanged":
         (host / AUX).rename(host / "fixtures/auxiliary-b")
         replacement = _preview()["run_identity"]
         assert replacement != identity
-        rerun = run_slot(SCAFFOLD, PRIMARY)
-        assert rerun.ok and len(calls) == 2 and rerun.data["accepted"] is not retained
-        assert rerun.exit_code == (4 if retained else 0)
-        (fresh,) = _attempts(state)
-        assert fresh["invocation"]["input_hash"] == replacement
-        assert remnants.keys().isdisjoint(a["path"] for a in fresh["artifacts"])
         marker = root.parent / REPORTS_PENDING
         assert marker.is_file()
         assert json.loads(marker.read_bytes())["invocation"]["input_hash"] == identity
-        diagnostic = json.dumps(rerun.to_envelope())
-        assert root.parent.name in diagnostic and "cleanup" in diagnostic.lower()
-        for path in [marker, *root.iterdir()]:
-            assert path.name in diagnostic
+
+        def check_stale_inventory(result):
+            diagnostic = json.dumps(result.to_envelope())
+            assert root.parent.name in diagnostic and "cleanup" in diagnostic.lower()
+            for path in [marker, *root.iterdir()]:
+                assert path.name in diagnostic
+
+        if replacement_kind == "oversized-peer":
+
+            def unexpected(*args):
+                (tmp_path / "unexpected").touch()
+                return response
+
+            providers(monkeypatch, host, unexpected)
+            refused = execute_batch()
+            assert not refused.ok and refused.exit_code == 3
+            assert refused.error.code == "antigravity-input-too-large"
+            assert not _attempts(state) and not (tmp_path / "unexpected").exists()
+            check_stale_inventory(refused)
+            return
+        if replacement_kind == "interrupted":
+            response["extra"] = "Needs interpretation"
+            with monkeypatch.context() as faults:
+                faults.setattr(os, "replace", interrupt)
+                stopped = run_slot(SCAFFOLD, PRIMARY)
+            assert not stopped.ok and not _attempts(state) and len(calls) == 2
+        expected_retained = retained or replacement_kind == "interrupted"
+        rerun = run_slot(SCAFFOLD, PRIMARY)
+        assert (
+            rerun.ok
+            and len(calls) == 2
+            and rerun.data["accepted"] is not expected_retained
+        )
+        assert rerun.exit_code == (4 if expected_retained else 0)
+        (fresh,) = _attempts(state)
+        assert fresh["invocation"]["input_hash"] == replacement
+        assert remnants.keys().isdisjoint(a["path"] for a in fresh["artifacts"])
+        assert marker.is_file()
+        check_stale_inventory(rerun)
+        if replacement_kind == "interrupted":
+            check_stale_inventory(stopped)
         return
     # Even a second interruption during recovery must leave the original
     # association intact until state has been written.
@@ -1272,6 +1318,127 @@ def test_ac7_access_keeps_concurrent_adapter_reason(
     reason = attempt["outcome"]["reason"]
     assert reason.startswith("out-of-scope-access") and secondary in reason
     assert reason in result.error.message
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "last-message",
+        "last-message-and-exit",
+        "last-message-and-index",
+        "navigation",
+    ],
+)
+def test_ac5_ac7_codex_access_survives_ancillary_error(tmp_path, monkeypatch, fault):
+    if fault == "navigation":
+        role = PLAN
+        host, state = same_gate_host(tmp_path, monkeypatch, role=role, window="all")
+        override = host / ".heddle/overrides/plan-review.prompt.md"
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.write_text("Review the plan. " + "x" * 1_048_577)
+        assert _preview(role)["delivery"]["route"] == "indexed"
+    else:
+        role = SCAFFOLD
+        host, state = _scaffold(tmp_path, monkeypatch)
+    calls = provider_transport(monkeypatch, review_content(role))
+    peer = run_slot(role, SECONDARY)
+    assert peer.ok and peer.data["accepted"] and len(calls) == 1
+    original = _attempts(state)[0]
+    [target] = (state.parent / "reviews").glob("*.review.json")
+    contents = target.read_bytes()
+    opened = []
+    original_open = Path.open
+
+    def refuse(path, mode="r", *args, **kwargs):
+        if (
+            fault.startswith("last-message")
+            and mode == "rb"
+            and path.name == "last-message.txt"
+            and not opened
+        ):
+            opened.append(path)
+            raise OSError("injected final message read failure")
+        return original_open(path, mode, *args, **kwargs)
+
+    def combine(prompt, raw):
+        events = read_event("codex", None, target)
+        raw.write_bytes(
+            b"".join(json.dumps(e).encode() + b"\n" for e in events) + raw.read_bytes()
+        )
+        if fault == "navigation":
+            assert (
+                prompt.name == "launch.md" and not (prompt.parent / "reports").exists()
+            )
+            (prompt.parent / "input-index.json").write_bytes(b"changed")
+        elif fault == "last-message-and-index":
+            root, index = _index(prompt.read_text(), host, state)
+            (root / index).unlink()
+        monkeypatch.setattr(Path, "open", refuse)
+
+    if fault == "last-message-and-exit":
+        from dataclasses import replace
+
+        monitor = codex.run_monitored
+
+        def nonzero(*args, **kwargs):
+            return replace(monitor(*args, **kwargs), exit_code=1)
+
+        monkeypatch.setattr(codex, "run_monitored", nonzero)
+    _watch_monitor(monkeypatch, codex, after=combine)
+    result = run_slot(role, PRIMARY)
+    assert not result.ok and result.exit_code == 3 and len(calls) == 2
+    assert bool(opened) == fault.startswith("last-message")
+    earlier, failed = _attempts(state)
+    assert earlier == original and target.read_bytes() == contents
+    assert failed["source"] is None and failed["outcome"]["kind"] == "engine-failure"
+    reason = failed["outcome"]["reason"]
+    assert reason.startswith("out-of-scope-access") and reason in result.error.message
+    diagnostic = json.dumps(result.to_envelope()) + _log(state, failed)
+    if fault == "last-message-and-exit":
+        assert {"exit", "execution-failure"} <= set(
+            reason.partition("also ")[2].split(", ")
+        )
+    if opened:
+        assert "injected final message read failure" in diagnostic
+    if fault == "last-message-and-index":
+        assert "index.json" in reason
+    if fault == "navigation":
+        assert "input-index.json" in diagnostic
+
+
+def test_ac7_ac8_early_indexed_capture_checks_prompt_and_unopened_leaf(
+    tmp_path, monkeypatch
+):
+    host, state = _scaffold(tmp_path, monkeypatch)
+    with (state.parent / "plan.md").open("a") as out:
+        out.write("\n## Technical Architecture\n\n" + "x" * 1048577 + "\n")
+    preview = _preview()
+    assert preview["delivery"]["route"] == "indexed"
+    calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    write_text = Path.write_text
+    removed = []
+
+    def damage(path, text, *args, **kwargs):
+        ret = write_text(path, text, *args, **kwargs)
+        if path.name == "prompt.md" and not removed:
+            root, index = _index(text, host, state)
+            [leaf] = ranges(root, index, "untracked_files", name=AUX)
+            removed.append(leaf["path"])
+            (root / leaf["path"]).unlink()
+            write_text(path, "changed")
+        return ret
+
+    monkeypatch.setattr(Path, "write_text", damage)
+    refused = run_slot(SCAFFOLD, PRIMARY)
+    assert removed and not calls and not refused.ok and refused.exit_code == 3
+    (attempt,) = _attempts(state)
+    assert attempt["source"] is None
+    _assert_no_delivery(refused, preview)
+    detail = json.dumps(refused.to_envelope())
+    assert "prompt.md" in detail and removed[0] in detail
+    assert "input-index.json" not in detail and "launch.md" not in detail
+    assert attempt["attempt_id"] in detail and "retry" in detail.lower()
 
 
 @pytest.mark.parametrize("foreign", [False, True])

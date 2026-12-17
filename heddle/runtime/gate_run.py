@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
@@ -121,8 +122,13 @@ _WORKER_EXIT_GRACE_S = 5.0
 _LAUNCH_ADVICE_CODE = "review-input-git-status"
 # An unrecorded publication that a fresh provider call will not reuse.
 _UPGRADE_ADVICE_CODE = "unrecorded-review-incompatible"
-# Private files a recovered publication's attempt left behind.
+# Private files a published attempt left behind, whether or not its review is
+# used. Admission and recovery only collect these notes, so they never decide
+# eligibility. RunGate and RunGates report each once, whatever they return.
 _CLEANUP_ADVICE_CODE = "private-input-cleanup"
+_CLEANUP_NOTES: ContextVar[dict[str, None] | None] = ContextVar(
+    "gate_cleanup_notes", default=None
+)
 # The one refusal a batch reaches only after recording recovered attempts.
 _SIZE_REFUSAL_CODE = "antigravity-input-too-large"
 _LOG_SUFFIX = ".log"
@@ -253,6 +259,37 @@ def _resolve_invocation(
 
 def execute_gate(parsed: RunGate) -> HeddleResult:
     """Resolve a lock identity, then perform the authoritative read under it."""
+    return _reporting_cleanup(lambda: _execute_gate(parsed))
+
+
+def _reporting_cleanup(run: Callable[[], HeddleResult]) -> HeddleResult:
+    """Run one RunGate or RunGates command, then add each private input cleanup
+    note its admission and recovery collected to whatever it returns, once:
+    a refusal, a recording failure or a recovered response alike."""
+    notes: dict[str, None] = {}
+    token = _CLEANUP_NOTES.set(notes)
+    try:
+        result = run()
+    finally:
+        _CLEANUP_NOTES.reset(token)
+    added = tuple(
+        diagnostic
+        for diagnostic in _cleanup_diagnostics(notes)
+        if diagnostic not in result.diagnostics
+    )
+    if not added:
+        return result
+    return replace(result, diagnostics=(*result.diagnostics, *added))
+
+
+def _report_cleanup(notes: Iterable[str]) -> None:
+    """Collect cleanup notes for the command's result, without deciding anything."""
+    collected = _CLEANUP_NOTES.get()
+    if collected is not None:
+        collected.update(dict.fromkeys(notes))
+
+
+def _execute_gate(parsed: RunGate) -> HeddleResult:
     gate_type = GATES.get(parsed.gate)
     if gate_type is None:
         return _usage(
@@ -436,6 +473,10 @@ _EXIT_SEVERITY = (ExitCode.OK, ExitCode.ADVISORY, ExitCode.FATAL)
 
 def execute_gates(parsed: RunGates) -> HeddleResult:
     """Run the current launch set: review slots that read no member's findings."""
+    return _reporting_cleanup(lambda: _execute_gates(parsed))
+
+
+def _execute_gates(parsed: RunGates) -> HeddleResult:
     resolved = resolve_snapshot_from_cwd(parsed.feature, writable=True)
     if isinstance(resolved, ResolveFeatureFailure):
         return kernel_error_result(
@@ -773,12 +814,7 @@ def _prepare_member(
         for run in fact.runs
     )
     stale: list[str] = []
-    notes: list[str] = []
-    recovered = _unrecorded_completion(
-        resolved, parsed, prepared, stale=stale, notes=notes
-    )
-    # Recovered, reused or fresh, the member reports every unfinished cleanup.
-    preparation_diagnostics += _cleanup_diagnostics(notes)
+    recovered = _unrecorded_completion(resolved, parsed, prepared, stale=stale)
     if size_refusal is not None and recovered is None:
         raise size_refusal
     if recovered is not None:
@@ -983,16 +1019,14 @@ def _unrecorded_completion(
     prepared: PreparedGateRun,
     *,
     stale: list[str] | None = None,
-    notes: list[str] | None = None,
 ) -> GateOutcome | None:
     """Resolve a published or interrupted attempt under the gate lock.
 
     ``stale`` collects the artifact of each unrecorded publication of this
-    very launch whose identity alone is incompatible with ``prepared``.
-    ``notes`` collects the explanation of private files a recovered
-    publication's attempt left behind, which its outcome then lists, and the
-    inventory of those a stale publication's attempt left, which nothing
-    lists or records.
+    very launch whose identity alone is incompatible with ``prepared``. The
+    command reports the private files that any published attempt of the
+    launch left behind: those of a recovered publication are listed with its
+    outcome, and the others only described.
     """
     snapshot = resolved.snapshot
     workspace = resolved.config.root / snapshot.workspace
@@ -1012,29 +1046,29 @@ def _unrecorded_completion(
         prepared.reviewer_slot,
     )
     current = []
+    unused = []
     for item in publications:
         if not _stale_publication(item, recorded, lambda: prepared):
             current.append(item)
-        elif stale is not None and _launch(_publication_invocation(item)) == launch:
-            stale.append(item.artifact_relpath)
-            if notes is not None:
-                # Its attempt stays bound to it, but nothing is adopted here.
-                notes.extend(
-                    entry.published_attempt_leftovers(
-                        workspace, item, recorded_paths=recorded_paths, adopted=False
-                    )[1]
-                )
+        elif _launch(_publication_invocation(item)) == launch:
+            unused.append(item)
+    if stale is not None:
+        stale.extend(item.artifact_relpath for item in unused)
     if len(current) > 1:
         raise ValueError(
             f"multiple unrecorded {parsed.gate} outputs need reconciliation"
         )
-    # Inventory the publication's own attempt before its marker is retired.
+    # Inventory every published attempt of the launch before its marker is
+    # retired, whether or not its review can be used.
     leftovers: tuple[ArtifactRef, ...] = ()
-    explained: tuple[str, ...] = ()
-    if current:
-        leftovers, explained = entry.published_attempt_leftovers(
-            workspace, current[0], recorded_paths=recorded_paths
+    if current or unused:
+        leftovers, notes = entry.attempt_cleanup_inventory(
+            workspace,
+            _publication_invocation((current or unused)[0]),
+            recorded_paths=recorded_paths,
+            adopted=current[0] if current else None,
         )
+        _report_cleanup(notes)
     # Reconcile a marker left by a crash after publication as well. A marker
     # alone can produce only a failed attempt, never credit or interpretation.
     interrupted = entry.unverified_review_failure(
@@ -1049,8 +1083,6 @@ def _unrecorded_completion(
         capture = outcome.retained_review
         assert capture is not None
         _check_capture_replay(capture, prepared)
-    if notes is not None:
-        notes.extend(explained)
     return _with_leftovers(outcome, leftovers)
 
 
@@ -2312,20 +2344,6 @@ def _run_locked(
                     captured_response,
                     cached=member.reuse == "recovered",
                 )
-                # As for a canonical review, every unfinished private input
-                # cleanup this member found stays visible.
-                response_result = replace(
-                    response_result,
-                    diagnostics=(
-                        *response_result.diagnostics,
-                        *(
-                            diagnostic
-                            for diagnostic in member.preparation_diagnostics
-                            if diagnostic.code == _CLEANUP_ADVICE_CODE
-                            and diagnostic not in response_result.diagnostics
-                        ),
-                    ),
-                )
                 # As for a canonical review, only this call's own dispatch
                 # has physical counts. A recovered response reports none.
                 physical = getattr(outcome, "physical_delivery", None)
@@ -2759,16 +2777,21 @@ def _retained_reuse(
         if checked.gate_exit != 0:
             raise ValueError(checked.structure_warnings[0])
         workspace = resolved.config.root / snapshot.workspace
-        leftovers, notes = entry.published_attempt_leftovers(
+        # The same inventory as recovery under the lock: this response's own
+        # attempt is adopted, and any other published attempt of its slot,
+        # such as a stale one this response replaced, is only described.
+        leftovers, notes = entry.attempt_cleanup_inventory(
             workspace,
-            orphan,
+            capture.invocation,
             recorded_paths={
                 item.path
                 for item in attempt_artifacts(
                     snapshot.state.review_assignments.attempts
                 )
             },
+            adopted=orphan,
         )
+        _report_cleanup(notes)
         recovered = recording.record_retained_review(
             workspace / WORKSPACE_STATE,
             outcome=_with_basis_manifest(
@@ -2788,12 +2811,8 @@ def _retained_reuse(
             for r in pending_retained(refreshed.snapshot.state)
             if r.run_id == recovered.run_id
         )
-        response = retained_response_result(
+        return retained_response_result(
             refreshed.config, refreshed.snapshot, row, cached=True
-        )
-        return replace(
-            response,
-            diagnostics=(*response.diagnostics, *_cleanup_diagnostics(notes)),
         )
     except (OSError, ValueError) as error:
         raise KernelError(

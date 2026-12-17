@@ -346,48 +346,63 @@ def unverified_review_failure(
     return None
 
 
-def published_attempt_leftovers(
+def _attempt_slot(invocation: ReviewInvocation) -> tuple[object, ...]:
+    """The slot-round and lane an attempt was launched for."""
+    return (
+        invocation.feature,
+        invocation.gate,
+        invocation.scope,
+        invocation.assignment_id,
+        invocation.round_number,
+        invocation.reviewer_slot,
+        invocation.execution.cli,
+    )
+
+
+def attempt_cleanup_inventory(
     workspace: Path,
-    publication: GateOutcome,
+    launch: ReviewInvocation,
     *,
     recorded_paths: set[str],
-    adopted: bool = True,
+    adopted: GateOutcome | None = None,
 ) -> tuple[tuple[ArtifactRef, ...], tuple[str, ...]]:
-    """The private files left in the attempt that durably made ``publication``,
-    with notes naming that attempt directory.
+    """The private files that published attempts of ``launch``'s slot-round
+    left behind, with notes naming each attempt directory.
 
-    The directory is derived from the publication's own name and bound only
-    when its marker binds this create-only publication: the same kind, digest,
-    device, inode and launch invocation. An unreadable or unrelated marker, a
-    replaced publication or a second claimant binds nothing. The files are
-    inventoried as found and never compared with current sources. The marker
-    itself is listed with them, hashed from the bytes that bound it, so once
-    recorded it is skipped as recorded evidence.
+    An attempt counts only when its unrecorded marker binds a create-only
+    publication of that slot-round: the same kind, digest, device, inode and
+    launch invocation, read back from the publication itself. An unreadable
+    marker, a replaced publication or an attempt that published nothing binds
+    nothing here. This binding never depends on whether any caller can use the
+    publication, and the files are inventoried as found, never compared with
+    current sources.
 
-    Binding is independent of reuse. When the caller cannot use the
-    publication, ``adopted=False`` returns no artifacts, only a note naming
-    the publication, its attempt and each remaining file with its digest,
-    which all stay unrecorded and untouched.
+    Only the attempt that published ``adopted`` gives artifacts, to be
+    recorded with that review, its marker hashed from the bytes that bound it.
+    A second claimant adopts nothing. Every other bound attempt is described
+    with each remaining file and its digest. Those stay unrecorded, unchanged
+    and uncredited.
     """
-    from heddle.gate.io import REPORTS_DIR, REPORTS_PENDING
+    from heddle.gate.io import REPORTS_DIR, REPORTS_PENDING, gate_output_basename
 
-    output = publication.review_result or publication.retained_review
-    if output is None:
-        return (), ()
-    kind = "review" if publication.review_result is not None else "capture"
-    artifact = workspace / publication.artifact_relpath
-    suffix = f".{publication.artifact_sha256}.{kind}.json"
-    if not artifact.name.endswith(suffix):
-        return (), ()
-    stem = artifact.name.removesuffix(suffix)
+    output = (
+        None if adopted is None else adopted.review_result or adopted.retained_review
+    )
+    kind = "capture" if adopted is None or adopted.review_result is None else "review"
+    publication = "" if adopted is None else Path(adopted.artifact_relpath).name
+    stem = gate_output_basename(
+        launch.gate,
+        None if launch.scope == "feature" else launch.scope,
+        launch.execution.cli,
+    )
     claimants: list[tuple[Path, ArtifactRef]] = []
+    others: list[tuple[Path, ArtifactRef, str]] = []
     try:
         entries = _recovery_entries(workspace)
     except KernelError as error:
         return (), (error.message,)
     for directory in entries:
-        prefix, separator, _ = directory.name.partition(".tmp.")
-        if directory.parent != artifact.parent or not separator or prefix != stem:
+        if not directory.name.startswith(f"{stem}.tmp."):
             continue
         marker = directory / REPORTS_PENDING
         relative = marker.relative_to(workspace).as_posix()
@@ -405,49 +420,67 @@ def published_attempt_leftovers(
             continue  # Such a marker binds nothing.
         recorded = binding.get("publication")
         if (
-            invocation == output.invocation
-            and isinstance(recorded, dict)
-            and recorded.get("kind") == kind
-            and recorded.get("sha256") == publication.artifact_sha256
-            and _published_attempt(workspace, directory, invocation, recorded)
+            _attempt_slot(invocation) != _attempt_slot(launch)
+            or not isinstance(recorded, dict)
+            or not _published_attempt(workspace, directory, invocation, recorded)
         ):
-            kept = ArtifactRef(
-                relative,
-                artifact_identity(text),
-                "temporary",
-                mode=_artifact_mode_for_workspace(workspace, relative),
-            )
+            continue
+        kept = ArtifactRef(
+            relative,
+            artifact_identity(text),
+            "temporary",
+            mode=_artifact_mode_for_workspace(workspace, relative),
+        )
+        if (
+            output is not None
+            and adopted is not None
+            and invocation == output.invocation
+            and recorded.get("kind") == kind
+            and recorded.get("sha256") == adopted.artifact_sha256
+        ):
             claimants.append((directory, kept))
+        elif os.path.lexists(directory / REPORTS_DIR):
+            name = f"{stem}.{recorded['sha256']}.{recorded['kind']}.json"
+            others.append((directory, kept, name))
+    artifacts: tuple[ArtifactRef, ...] = ()
+    notes: list[str] = []
     if len(claimants) > 1:
         names = ", ".join(directory.name for directory, _ in claimants)
-        return (), (
-            f"Attempts {names} each claim publication {artifact.name}, so none of "
-            "their private files are adopted. Inspect them before removing them.",
+        notes.append(
+            f"Attempts {names} each claim publication {publication}, so none of "
+            "their private files are adopted. Inspect them before removing them."
         )
-    if not claimants:
-        return (), ()
-    ((directory, kept),) = claimants
-    if not os.path.lexists(directory / REPORTS_DIR):
-        return (), ()  # Cleanup finished, so the marker is retired as usual.
-    warnings: list[str] = []
-    reports = _remaining_report_artifacts(workspace, directory, warnings)
-    if not adopted:
+    elif claimants and os.path.lexists(claimants[0][0] / REPORTS_DIR):
+        # Otherwise cleanup finished, so the marker is retired as usual.
+        ((directory, kept),) = claimants
+        warnings: list[str] = []
+        artifacts = (*_remaining_report_artifacts(workspace, directory, warnings), kept)
+        notes.extend(
+            (
+                f"Private input cleanup did not finish for attempt "
+                f"{directory.name}, which published {publication}. Its remaining "
+                "private files and launch marker are listed with the attempt that "
+                "records that review.",
+                *warnings,
+            )
+        )
+    for directory, kept, name in others:
+        warnings = []
+        reports = _remaining_report_artifacts(workspace, directory, warnings)
         files = "; ".join(
             f"{ref.path} (sha256 {ref.sha256})" for ref in (*reports, kept)
         )
-        return (), (
-            f"Private input cleanup did not finish for attempt {directory.name}, "
-            f"which published {artifact.name}. This launch cannot use that review, "
-            "so the attempt's remaining private files and launch marker stay "
-            f"unrecorded and unchanged: {files}. Inspect them before removing them.",
-            *warnings,
+        notes.extend(
+            (
+                f"Private input cleanup did not finish for attempt "
+                f"{directory.name}, which published {name}. This launch does not "
+                "use that review, so the attempt's remaining private files and "
+                f"launch marker stay unrecorded and unchanged: {files}. Inspect "
+                "them before removing them.",
+                *warnings,
+            )
         )
-    return (*reports, kept), (
-        f"Private input cleanup did not finish for attempt {directory.name} "
-        "before its review was recorded. Its remaining private files and launch "
-        "marker are listed with the recorded attempt.",
-        *warnings,
-    )
+    return artifacts, tuple(notes)
 
 
 def unrecorded_review_results(

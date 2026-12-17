@@ -47,7 +47,7 @@ from heddle.gate.types import (
     note_monitor,
     note_spawn,
 )
-from heddle.io.process import MonitorConfig, Termination, run_monitored
+from heddle.io.process import MonitorConfig, MonitorResult, Termination, run_monitored
 
 
 def _validate_prompt_capture(paths: GatePaths, prepared: PreparedGateRun) -> None:
@@ -132,7 +132,12 @@ def _codex_stdin(paths: GatePaths, prepared: PreparedGateRun) -> Path:
     text = prepared.transport.stdin
     if len(text) <= CODEX_INLINE_LIMIT:
         return paths.prompt
-    _validate_prompt_capture(paths, prepared)
+    if prepared.optional_root_offset is None:
+        _validate_prompt_capture(paths, prepared)
+    else:
+        # Before any pointer exists, one check names the staged prompt and
+        # every damaged private file.
+        verify_optional_reports(paths, prepared)
     captured = text.encode("utf-8")
     identity = hashlib.sha256(captured).hexdigest()
     launch = paths.temp_dir / "launch.md"
@@ -263,24 +268,77 @@ def execute_codex(
             before_spawn=verify_before_spawn,
         )
     )
-    # With private reports the runner checks navigation after this adapter
-    # returns, so a changed pointer cannot preempt the review-scope audit.
-    if prepared.optional_root_offset is None:
-        verify_codex_navigation(paths, prepared)
+    try:
+        # With private reports the runner checks navigation after this
+        # adapter returns.
+        if prepared.optional_root_offset is None:
+            verify_codex_navigation(paths, prepared)
+        return _codex_result(args, paths, prepared, monitor)
+    except (OSError, ValueError) as error:
+        audited = _audited_failure(args, paths, monitor, error)
+        if audited is None:
+            raise
+        return audited
+
+
+def _monitor_failure(monitor: MonitorResult) -> FailureReason | None:
+    """The failure the provider's own ending shows, without its stream."""
+    if monitor.termination is Termination.TIMEOUT:
+        return FailureReason.TIMEOUT
+    if monitor.termination is Termination.INACTIVITY:
+        return FailureReason.INACTIVITY_TIMEOUT
+    if monitor.exit_code != 0:
+        return FailureReason.NONZERO_EXIT
+    return None
+
+
+def _audited_failure(
+    args: GateArgs, paths: GatePaths, monitor: MonitorResult, error: Exception
+) -> ExecutionResult | None:
+    """Audit the available stream when a check, read or derived artifact
+    failed after the provider returned.
+
+    Access to ``reviews/`` stays the primary cause. The provider's own
+    ending and this failure follow it, and the gate log keeps the failure's
+    message. Without access, or without a stream to audit, the caller raises
+    the failure as before.
+    """
+    try:
+        events = complete_stream_events(paths.raw_out)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not _reaches_reviews(args, paths, events):
+        return None
+    append_log(paths.log, f"CodexPostRunError: {type(error).__name__}: {error}")
+    ended = _monitor_failure(monitor)
+    return ExecutionResult(
+        monitor=monitor,
+        cli_exit=monitor.exit_code,
+        failure_reason=FailureReason.OUT_OF_SCOPE_ACCESS,
+        raw_out_path=paths.raw_out,
+        msg_out_path=paths.last_message,
+        filtered_jsonl_path=None,
+        codex_diagnostics=None,
+        json_message_path=None,
+        other_failures=(
+            *(() if ended is None else (ended,)),
+            FailureReason.EXECUTION_FAILURE,
+        ),
+    )
+
+
+def _codex_result(
+    args: GateArgs, paths: GatePaths, prepared: PreparedGateRun, monitor: MonitorResult
+) -> ExecutionResult:
+    """Classify a returned provider run from its stream and final message."""
     try:
         parsed = read_native_stream(paths.raw_out)
         if paths.last_message.exists():
             read_bounded(paths.last_message)
     except (ValueError, UnicodeError) as error:
         append_log(paths.log, f"NativeStreamError: {error}")
-        failure = (
-            FailureReason.TIMEOUT
-            if monitor.termination is Termination.TIMEOUT
-            else FailureReason.INACTIVITY_TIMEOUT
-            if monitor.termination is Termination.INACTIVITY
-            else FailureReason.NONZERO_EXIT
-            if monitor.exit_code != 0
-            else FailureReason.TRUNCATED_OUTPUT
+        failure = _monitor_failure(monitor) or (
+            FailureReason.TRUNCATED_OUTPUT
             if isinstance(error, TruncatedReviewError)
             else FailureReason.INVALID_OUTPUT_STRUCTURE
         )

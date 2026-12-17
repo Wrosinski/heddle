@@ -648,6 +648,11 @@ class TestPreparation:
     @pytest.mark.parametrize(
         "proposal",
         [
+            "Decision [D7](state.yaml#D7)—actions/checkout@v4 may run locally.",
+            "Decision [D7](state.yaml#D7) — actions/checkout@v4 may run locally.",
+            "CI/CD—[D7](state.yaml#D7)—read/write access approved.",
+            "CI/CD—[**D7**](state.yaml#D7)—read/write access approved.",
+            "See [D7](state.yaml#D7)—the/file.md for local approval.",
             "D7—local execution approved.",
             "**D7**—local execution approved.",
             "Decision [D7](state.yaml#D7)—read/write access "
@@ -741,6 +746,22 @@ class TestPreparation:
         ],
     )
     def test_ac4_literal_pipes_in_paths_are_not_grants(
+        self, tmp_path, monkeypatch, proposal
+    ):
+        run, _ = _native_plan(tmp_path, monkeypatch, proposal)
+        assert not _duty_sources(run, "grants", "workspace")
+
+    @pytest.mark.parametrize(
+        "proposal",
+        [
+            "The only input file is [D7—draft/notes.md](D7—draft/notes.md). "
+            "No journey requested.",
+            "|File|Scope|\n|---|---|\n|D7—draft/notes.md|None|",
+            "The only input file is D7—draft/notes.md.",
+            "The local file is [D7—draft/notes](D7—draft/notes).",
+        ],
+    )
+    def test_ac4_dashed_path_does_not_invent_grant(
         self, tmp_path, monkeypatch, proposal
     ):
         run, _ = _native_plan(tmp_path, monkeypatch, proposal)

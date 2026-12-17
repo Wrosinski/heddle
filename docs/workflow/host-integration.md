@@ -336,6 +336,14 @@ without a feature workspace counts toward `sizes.required_inline`. Their
 serialized rows grow with the number of sources. The fixed pointers and
 collection counts belong to `sizes.navigation`.
 
+For plan review, use an explicit decision link such as
+`[D7](state.yaml#D7)` in the Integrated Witness Proposal, or put spaces
+around a dash that separates a decision from technical text. Plain
+`D7—read/write` and `D7—draft/notes` both cite D7. Enclose a literal path
+in backticks or use a file link that displays its own path. Check the
+grant sources in `duties`. A citation directs the reviewer to the decision
+and grants no execution authority.
+
 A refused launch has no physical byte counts. Consult `duties` for required
 sources and workspace reads. Listing a workspace duty does not verify it.
 Use the actual attempt log to check delivery after binding. The provisional
