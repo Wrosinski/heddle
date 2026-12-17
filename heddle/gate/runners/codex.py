@@ -43,6 +43,8 @@ from heddle.gate.types import (
     ExecutionResult,
     FailureReason,
     PreparedGateRun,
+    note_monitor,
+    note_spawn,
 )
 from heddle.io.process import MonitorConfig, Termination, run_monitored
 
@@ -232,14 +234,17 @@ def execute_codex(
     def verify_before_spawn() -> None:
         verify_codex_navigation(paths, prepared)
         verify_optional_reports(paths, prepared)
+        note_spawn()
 
-    monitor = run_monitored(
-        command,
-        paths.raw_out,
-        config,
-        stdin_source=stdin_source,
-        env=gate_agent_env(),
-        before_spawn=verify_before_spawn,
+    monitor = note_monitor(
+        run_monitored(
+            command,
+            paths.raw_out,
+            config,
+            stdin_source=stdin_source,
+            env=gate_agent_env(),
+            before_spawn=verify_before_spawn,
+        )
     )
     # With private reports the runner checks navigation after this adapter
     # returns, so a changed pointer cannot preempt the review-scope audit.
@@ -318,10 +323,8 @@ def execute_codex(
     )
     failure_reason = classify_codex(facts)
     response_warning = None
-    if _reaches_reviews(args, paths, bundle.parse_result.events):
-        # The `reviews/` rule outranks the lane's own classification.
-        failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
-    elif failure_reason is None or (
+    adapter_failures: tuple[FailureReason, ...] = ()
+    if failure_reason is None or (
         prepared.assignment_id is not None
         and failure_reason
         in {FailureReason.OUTPUT_LAST_MSG_EMPTY, FailureReason.MISSING_FINAL_MESSAGE}
@@ -336,6 +339,13 @@ def execute_codex(
         elif failure_reason is not None:
             response_warning = failure_reason.value
             failure_reason = None
+    if _reaches_reviews(args, paths, bundle.parse_result.events):
+        # The `reviews/` rule outranks the lane's own classification, which
+        # stays a cause only when the output was not otherwise recoverable.
+        if failure_reason is not None:
+            adapter_failures = (failure_reason,)
+        failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
+        response_warning = None
     return ExecutionResult(
         monitor=monitor,
         cli_exit=monitor.exit_code,
@@ -348,6 +358,7 @@ def execute_codex(
         response_warning=response_warning,
         response_channel="codex.output-last-message",
         context=_codex_context(paths),
+        other_failures=adapter_failures,
     )
 
 

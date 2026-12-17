@@ -42,6 +42,8 @@ from heddle.gate.types import (
     FailureReason,
     GateType,
     PreparedGateRun,
+    note_monitor,
+    note_spawn,
 )
 from heddle.io.claude_events import (
     DISABLE_REFUSAL_FALLBACK_ENV,
@@ -186,13 +188,20 @@ def execute_claude(
         poll_s=args.poll_seconds,
         term_grace_s=args.term_grace_seconds,
     )
-    monitor = run_monitored(
-        command,
-        paths.raw_out,
-        config,
-        stdin_source=paths.prompt,
-        activity_filter=_claude_meaningful_activity,
-        before_spawn=lambda: verify_optional_reports(paths, prepared),
+
+    def verify_before_spawn() -> None:
+        verify_optional_reports(paths, prepared)
+        note_spawn()
+
+    monitor = note_monitor(
+        run_monitored(
+            command,
+            paths.raw_out,
+            config,
+            stdin_source=paths.prompt,
+            activity_filter=_claude_meaningful_activity,
+            before_spawn=verify_before_spawn,
+        )
     )
     failure_reason: FailureReason | None
     other_failures: tuple[FailureReason, ...] = ()
@@ -217,16 +226,16 @@ def execute_claude(
         failure_reason = classify_claude(monitor, paths.raw_out, events)
         _log_model_change(paths, events)
         terminals = [event for event in events if event.get("type") == "result"]
-        if _reaches_reviews(paths, events):
-            # The `reviews/` rule outranks the lane's own classification.
-            failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
-        elif failure_reason is None:
+        access = _reaches_reviews(paths, events)
+        if failure_reason is None:
             if (
                 len(terminals) != 1
                 or terminals[0].get("subtype") != "success"
                 or terminals[0].get("is_error") is not False
             ):
                 failure_reason = FailureReason.EXECUTION_FAILURE
+            elif access:
+                pass  # A response after unauthorized access is never kept.
             elif not isinstance(terminals[0].get("structured_output"), dict):
                 if prepared.assignment_id is not None:
                     response_warning = (
@@ -254,6 +263,12 @@ def execute_claude(
                         )
                     else:
                         paths.last_message.write_bytes(raw)
+        if access:
+            # The `reviews/` rule outranks the lane's own classification,
+            # which stays a cause.
+            if failure_reason is not None:
+                other_failures = (failure_reason,)
+            failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
     context = claude_context(events)
     log_context(paths, context)
     return ExecutionResult(

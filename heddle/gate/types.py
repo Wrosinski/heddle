@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -736,6 +738,46 @@ class ExecutionResult:
     # Other failures detected for the same launch, kept after failure_reason
     # when an out-of-scope access outranks them.
     other_failures: tuple[FailureReason, ...] = ()
+
+
+@dataclass
+class LaunchProgress:
+    """How far one provider launch got, as its adapter reports it.
+
+    ``spawning`` is set once the pre-spawn checks pass, immediately before the
+    spawn, and ``monitor`` once the provider monitor returns, before any output
+    is read. A launch that never set ``spawning`` started no provider.
+    """
+
+    spawning: bool = False
+    monitor: MonitorResult | None = None
+
+
+# The running gate's launch, kept apart from any other gate's.
+_LAUNCH: ContextVar[LaunchProgress | None] = ContextVar("gate_launch", default=None)
+
+
+@contextmanager
+def tracking_launch(progress: LaunchProgress) -> Iterator[LaunchProgress]:
+    """Let the adapters of the launch run inside report to ``progress``."""
+    token = _LAUNCH.set(progress)
+    try:
+        yield progress
+    finally:
+        _LAUNCH.reset(token)
+
+
+def note_spawn() -> None:
+    """Report that the pre-spawn checks passed, immediately before the spawn."""
+    if (progress := _LAUNCH.get()) is not None:
+        progress.spawning = True
+
+
+def note_monitor(monitor: MonitorResult) -> MonitorResult:
+    """Report the returned provider monitor before its output is read."""
+    if (progress := _LAUNCH.get()) is not None:
+        progress.monitor = monitor
+    return monitor
 
 
 @dataclass(frozen=True)

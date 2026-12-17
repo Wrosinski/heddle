@@ -481,7 +481,12 @@ def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
 def verify_optional_reports(
     paths: GatePaths, prepared: PreparedGateRun, *, staged: bool = True
 ) -> None:
-    """Compare every piece and pointer with its frozen source, including unread ones."""
+    """Compare every piece and pointer with its frozen source, including unread ones.
+
+    Each expected name is checked on its own against the frozen bytes, never
+    through another file's contents, so one failure names every damaged or
+    missing file. An unsafe directory or a changed staged prompt stops first.
+    """
     if prepared.optional_root_offset is None:
         return
     with (
@@ -492,13 +497,16 @@ def verify_optional_reports(
             verify_staged_input(
                 paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"
             )
+        failures: list[str] = []
         for source, name, data in _private_files(prepared):
             try:
                 with open_report_file(directory, name) as stream:
                     if stream.read(len(data) + 1) != data:
                         raise OSError("bytes differ from the frozen source")
             except OSError as error:
-                raise OSError(f"{source} ({name}): {error}") from error
+                failures.append(f"{source} ({name}): {error}")
+        if failures:
+            raise OSError(". ".join(failures))
 
 
 @contextmanager
@@ -576,8 +584,11 @@ def publish_review_result(
     )
     # Publication is the first durable evidence of the original integrity
     # check. An interruption before this point must leave the marker intact.
+    # Private files that cleanup left behind keep it too, so a recovery can
+    # bind them to this publication. Recovery performs every binding check.
     try:
-        (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
+        if not os.path.lexists(paths.temp_dir / REPORTS_DIR):
+            (paths.temp_dir / REPORTS_PENDING).unlink(missing_ok=True)
     except OSError as error:
         # The result is durable. Inventory the marker with its other scratch.
         warnings += (f"could not clear the report attempt marker: {error}",)

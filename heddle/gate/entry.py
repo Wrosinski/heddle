@@ -268,6 +268,7 @@ def unverified_review_failure(
     Never check regenerated copies on behalf of an earlier launch.
     """
     from heddle.gate.io import (
+        REPORTS_DIR,
         discard_optional_reports,
         redact_text,
         temporary_artifacts,
@@ -287,8 +288,11 @@ def unverified_review_failure(
         if _published_attempt(
             workspace, directory, invocation, binding.get("publication")
         ):
-            with suppress(OSError):
-                marker.unlink()
+            # Private files that cleanup left behind keep the marker until a
+            # recovery records both with the publication.
+            if not os.path.lexists(directory / REPORTS_DIR):
+                with suppress(OSError):
+                    marker.unlink()
             continue
         if (
             invocation.assignment_id != prepared.assignment_id
@@ -340,6 +344,90 @@ def unverified_review_failure(
             interrupted_explicit_axes=frozenset(axes),
         )
     return None
+
+
+def published_attempt_leftovers(
+    workspace: Path, publication: GateOutcome, *, recorded_paths: set[str]
+) -> tuple[tuple[ArtifactRef, ...], tuple[str, ...]]:
+    """The private files left in the attempt that durably made ``publication``,
+    with notes naming that attempt directory.
+
+    The directory is derived from the publication's own name and adopted only
+    when its marker binds this create-only publication: the same kind, digest,
+    device, inode and launch invocation. An unreadable or unrelated marker, a
+    replaced publication or a second claimant adopts nothing. The files are
+    inventoried as found and never compared with current sources. The marker
+    itself is listed with them, hashed from the bytes that bound it, so once
+    recorded it is skipped as recorded evidence.
+    """
+    from heddle.gate.io import REPORTS_DIR, REPORTS_PENDING
+
+    output = publication.review_result or publication.retained_review
+    if output is None:
+        return (), ()
+    kind = "review" if publication.review_result is not None else "capture"
+    artifact = workspace / publication.artifact_relpath
+    suffix = f".{publication.artifact_sha256}.{kind}.json"
+    if not artifact.name.endswith(suffix):
+        return (), ()
+    stem = artifact.name.removesuffix(suffix)
+    claimants: list[tuple[Path, ArtifactRef]] = []
+    try:
+        entries = _recovery_entries(workspace)
+    except KernelError as error:
+        return (), (error.message,)
+    for directory in entries:
+        prefix, separator, _ = directory.name.partition(".tmp.")
+        if directory.parent != artifact.parent or not separator or prefix != stem:
+            continue
+        marker = directory / REPORTS_PENDING
+        relative = marker.relative_to(workspace).as_posix()
+        if relative in recorded_paths:
+            continue
+        try:
+            if marker not in _recovery_entries(workspace, attempt=directory):
+                continue
+            relative, text = read_contained_utf8_artifact(
+                workspace, relative_path=relative
+            )
+            binding = strict_json(text.encode())
+            invocation = decode_review_invocation(binding["invocation"])
+        except (KernelError, OSError, ValueError, KeyError, TypeError):
+            continue  # Such a marker binds nothing.
+        recorded = binding.get("publication")
+        if (
+            invocation == output.invocation
+            and isinstance(recorded, dict)
+            and recorded.get("kind") == kind
+            and recorded.get("sha256") == publication.artifact_sha256
+            and _published_attempt(workspace, directory, invocation, recorded)
+        ):
+            kept = ArtifactRef(
+                relative,
+                artifact_identity(text),
+                "temporary",
+                mode=_artifact_mode_for_workspace(workspace, relative),
+            )
+            claimants.append((directory, kept))
+    if len(claimants) > 1:
+        names = ", ".join(directory.name for directory, _ in claimants)
+        return (), (
+            f"Attempts {names} each claim publication {artifact.name}, so none of "
+            "their private files are adopted. Inspect them before removing them.",
+        )
+    if not claimants:
+        return (), ()
+    ((directory, kept),) = claimants
+    if not os.path.lexists(directory / REPORTS_DIR):
+        return (), ()  # Cleanup finished, so the marker is retired as usual.
+    warnings: list[str] = []
+    reports = _remaining_report_artifacts(workspace, directory, warnings)
+    return (*reports, kept), (
+        f"Private input cleanup did not finish for attempt {directory.name} "
+        "before its review was recorded. Its remaining private files and launch "
+        "marker are listed with the recorded attempt.",
+        *warnings,
+    )
 
 
 def unrecorded_review_results(

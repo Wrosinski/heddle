@@ -408,35 +408,35 @@ def _current(pin: Pin, effective: str, exact: str, stdin: str, manifest: str) ->
     )
 
 
-# Recorded 2026-12-16 on the same hosts after moving to private_inputs.
+# Recorded 2026-12-17 on the same hosts with conditional name-bound guidance.
 CURRENT_PINS = {
     "claude-milestone-review": _current(
         PINS["claude-milestone-review"],
-        "9ad1add7c6c2fd322599f4c830277418d7e97a8b951ea056438d528d7f4644e2",
-        "c167db948cd1eebe562a671d145ad2f89052e784f8f51e146235c993ca9009fb",
-        "9c328c1803f9dc48e087d0a5622e39a9e8a2b8641ba750efd3a809522754afd5",
-        "1f0296aba43fbd2bf367acd965521941dfcae5b48e581183e5b22288891b6a30",
+        "150eba794142b74a4a4c513f95a061b02f36e0272e0851d8e83779527463b3ba",
+        "96c29201053a34a30a18d5c449890c599064344cd104d3e8bbff7ddc49fd5542",
+        "6c1f13296c8c186e85d24510300010c7faff6fa110367ec264dab7958896be13",
+        "d17b67f36bb58c36b1becc4144727567eec3ce2c4db43d654a157e8a27171480",
     ),
     "claude-review-test-scaffolding": _current(
         PINS["claude-review-test-scaffolding"],
-        "2c258af92b70ce73b463d01b639adbab908fa962255a3ae4452f23ca6d8d5696",
-        "6536ab859107afebfc21917d6bbab1140a37926e7b19145c12e7e320fde404c9",
-        "61aff1486cf8eb694db9712fc379408f0ec0f7fd4a1836eead538fac48470476",
-        "d2924a8a9ab2a32687659fd60aa6d20044ec173f32b5abd410600027bc10c97f",
+        "1254737be140b7db3c875fad495ee0293a2b6d42c30c51a5f80401b133c9d211",
+        "078d44715a7efc549ac1cc311045cfee6a54940b247f1dea7c54b428ecab7b30",
+        "affe81cf21c9f01d192703627cfe1c5d2a25f400b7eb1e05591acad286e6281f",
+        "a3dea25114f3396a3b459c8363391acaad6cef7f537b57614083314a83f5e78f",
     ),
     "codex-milestone-review": _current(
         PINS["codex-milestone-review"],
-        "e413f36fc601a8f01401526ec13b826b425e385587a5603b55070e3771fea993",
-        "8460953f4b17f249a10fe40f2fd9333ff026073494cc80fa0a7255a3811a684f",
-        "de9557cddbfea8e20717feabd2d4916667ceb81aa611bd8e81f08c818662692d",
-        "72743699854e0ca09e10b771edd9276beda709b17ec16dc102832988199f4ed5",
+        "1888841d7db210e7f21e1cae57a1dad4c3c39b72940280d163483da952ea6825",
+        "31594f77ec2a47e63d8c964c0134f1f41caa6ce87d9afcb33411fbedf8f543c1",
+        "983558be7f16e25e5d0f203dd6acbe9fa28e590680417b50972b6e62c9ae1202",
+        "ff12bd0e4cfcef990405c613032f6c9040947e2b0f6ebd193c7f4b0ca3fca9bb",
     ),
     "codex-navigation": _current(
         PINS["codex-navigation"],
-        "1ffa236fc446dcc9e71bf00cfd489d5be1a68d164606d27758230611202459d3",
-        "9240d46ee92322ab0dd2bf11bfde6ade372d2fc72701a2ddf00cea19bb16f664",
-        "28188c4822c21b91616a35dce255b27584fc86ac692cf115deffb3f466ec0011",
-        "72743699854e0ca09e10b771edd9276beda709b17ec16dc102832988199f4ed5",
+        "4ad81b4379739aa862e7e28f05f48c226ec967cc8816c8588ac6f49a2266896e",
+        "5167228fd6a9025b4cf12dd3cc4e3c4c592092e82605e8b1b12e46be3e4a9b09",
+        "54e37019d6e79afd164d1c60cf499103a0843c8e278a9ba9a301717c80de4806",
+        "ff12bd0e4cfcef990405c613032f6c9040947e2b0f6ebd193c7f4b0ca3fca9bb",
     ),
     "codex-plan-review": _current(
         PINS["codex-plan-review"],
@@ -447,10 +447,10 @@ CURRENT_PINS = {
     ),
     "codex-review-test-scaffolding": _current(
         PINS["codex-review-test-scaffolding"],
-        "ec32ef20a341e11c06ebc4fe8db3a4a224b46cd2725bac2813de17036f401fc9",
-        "8304cb3b664e3e56585eb0e6eda8dc50ddda61ad720d9becbb22430ac390c517",
-        "05d0312b6a2c1c886bded1ac69e68e37efaef370d769d20fc452e12b93cccedc",
-        "d2924a8a9ab2a32687659fd60aa6d20044ec173f32b5abd410600027bc10c97f",
+        "b09e081dfed20804e56f7dbb41677e7cf062dcdf2cde8fd171790d0557b5b011",
+        "b2e3b7e235c5a469e07111102c9aa20fb54156af957da58dba17802c24f58db2",
+        "cb58f53179e410fe088101e6ba06dc5fc045d6a56b3042e2ab3147d521e61734",
+        "a3dea25114f3396a3b459c8363391acaad6cef7f537b57614083314a83f5e78f",
     ),
     "codex-spec-review": _current(
         PINS["codex-spec-review"],

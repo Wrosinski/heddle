@@ -519,8 +519,8 @@ PRIVATE_INPUT_NAVIGATION = (
     "directory. A page lists ranges of one-based ordinals, each leading to a "
     "narrower page or a piece. A piece holds one JSON value per line. A value "
     "too long for one piece continues in the next pieces with the same "
-    "ordinal. Ranges of sorted names carry lower and upper bounds for lookup "
-    "by name. A list shown only as a count is the collection of the same "
+    "ordinal. Use lower and upper name bounds when present. Otherwise use "
+    "ordinal ranges. A list shown only as a count is the collection of the same "
     "name. Each line of the reports collection describes one earlier report "
     "and names its locator. A locator's pieces list that report's pieces in "
     "order. A locator's ranges page them as the report_pieces collection. "
@@ -695,19 +695,36 @@ def _manifest_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, indent=0, separators=(",", ":"))
 
 
-def measure_runtime_manifest(section: str) -> RenderedText:
+def measure_runtime_manifest(
+    section: str, itemized_duties: Collection[int] = ()
+) -> RenderedText:
     """Account one rendered runtime manifest section by category.
 
     Each inline list is required material and each fixed instruction a rule.
-    Both are measured as the bytes their serialized values add to the manifest
-    JSON, including line breaks and escaping. Every other byte is navigation.
+    So is each duty row at a position in ``itemized_duties``: a required
+    source the captured material enumerates, one row per item. All are
+    measured as the bytes their serialized values add to the manifest JSON,
+    including separators, line breaks and escaping. Every other byte is
+    navigation.
     """
     _, _, rest = section.partition(_MANIFEST_BEGIN)
     payload, _ = json.JSONDecoder().raw_decode(rest)
     return RenderedText(
         section,
         fixed=_value_bytes(payload, _MANIFEST_RULES),
-        required=_value_bytes(payload, _MANIFEST_LISTS),
+        required=_value_bytes(payload, _MANIFEST_LISTS)
+        + _row_bytes(payload, "duties", itemized_duties),
+    )
+
+
+def _row_bytes(payload: dict[str, Any], key: str, rows: Collection[int]) -> int:
+    """The UTF-8 bytes the list items at ``rows`` add to the JSON, with
+    their separators."""
+    if not rows:
+        return 0
+    kept = {**payload, key: [v for i, v in enumerate(payload[key]) if i not in rows]}
+    return len(_manifest_json(payload).encode("utf-8")) - len(
+        _manifest_json(kept).encode("utf-8")
     )
 
 

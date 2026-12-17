@@ -126,10 +126,13 @@ def _delivery_projection(
 
     A count is estimated when it depends on the path still to be assigned:
     the chunk and indexed pointers name it, and inline framing escapes the
-    bound private root.
+    bound private root. A fatal preflight refuses the launch, so only the
+    logical counts remain.
     """
     from heddle.gate.runner import physical_delivery
 
+    if prepared.preflight.fatal_reason:
+        return {**delivery_projection(prepared), "route": "refused"}
     route = delivery_route(prepared)
     estimated = route in {"chunked", "indexed"} or (
         route == "inline" and prepared.optional_root_offset is not None

@@ -62,10 +62,13 @@ from heddle.gate.types import (
     GateContext,
     GateSummary,
     GateType,
+    LaunchProgress,
     OverlapResult,
     PreflightResult,
     PreparedGateRun,
     ValidationResult,
+    note_monitor,
+    tracking_launch,
 )
 from heddle.gate.validation import validate_review
 from heddle.io.process import MonitorResult, Termination
@@ -251,13 +254,15 @@ class GateRunner:
                     paths, prepared, resolved_ctx.repo_root, self._cleanup_failures
                 ) as launch:
                     paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
-                    self.physical = physical_delivery(launch, paths.temp_dir)
-                    append_log(
-                        paths.log,
-                        "Delivery:  "
-                        + " ".join(f"{k}={v}" for k, v in self.physical.items()),
-                    )
-                    execution = self._execute(paths, launch.transport.stdin, launch)
+                    planned = physical_delivery(launch, paths.temp_dir)
+                    progress = LaunchProgress()
+                    try:
+                        with tracking_launch(progress):
+                            execution = self._execute(
+                                paths, launch.transport.stdin, launch
+                            )
+                    finally:
+                        self._log_delivery(paths, planned, progress)
             except OptionalReportError as error:
                 details = "\n".join((str(error), *getattr(error, "__notes__", ())))
                 failure = execution.failure_reason if execution is not None else None
@@ -559,9 +564,10 @@ class GateRunner:
         cli_bin = self.args.cli_bin or GATE_CLI_BINARIES.get(cli, cli)
         if not _binary_available(cli_bin):
             return self._launch_failure(paths, f"CLI binary not found: {cli_bin}")
+        execution: ExecutionResult
         if cli == "claude":
             try:
-                return execute_claude(
+                execution = execute_claude(
                     self.gate_type,
                     self.args,
                     paths,
@@ -570,14 +576,14 @@ class GateRunner:
                 )
             except OSError as exc:
                 return self._launch_failure(paths, str(exc), stream_kept=True)
-        if cli == "codex":
+        elif cli == "codex":
             try:
-                return execute_codex(self.args, paths, prepared)
+                execution = execute_codex(self.args, paths, prepared)
             except OSError as exc:
                 return self._launch_failure(paths, str(exc), stream_kept=True)
-        if cli == "antigravity":
+        elif cli == "antigravity":
             try:
-                return execute_antigravity(
+                execution = execute_antigravity(
                     self.args,
                     paths,
                     prepared,
@@ -593,7 +599,38 @@ class GateRunner:
                 )
             except OSError as exc:
                 return self._launch_failure(paths, str(exc))
-        raise ValueError(f"unsupported cli: {cli}")
+        else:
+            raise ValueError(f"unsupported cli: {cli}")
+        # A returned adapter result follows its monitor, even where a double
+        # replaced the monitor or the whole adapter.
+        note_monitor(execution.monitor)
+        return execution
+
+    def _log_delivery(
+        self, paths: GatePaths, planned: dict[str, int], progress: LaunchProgress
+    ) -> None:
+        """Log physical counts only for a launch whose provider monitor
+        returned. A launch stopped before its spawn sent nothing. One that
+        failed between the spawn and the monitor's return is unconfirmed."""
+        if progress.monitor is not None:
+            self.physical = planned
+            append_log(
+                paths.log,
+                "Delivery:  " + " ".join(f"{k}={v}" for k, v in planned.items()),
+            )
+        elif progress.spawning:
+            append_log(
+                paths.log,
+                "Delivery:  unconfirmed. The launch failed after its pre-spawn "
+                "checks and before its provider monitor returned, so whether "
+                "any input was sent is unknown.",
+            )
+        else:
+            append_log(
+                paths.log,
+                "Delivery:  not dispatched. The provider was not started, so no "
+                "physical input was sent.",
+            )
 
     def _failure_exit(
         self,

@@ -10,7 +10,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -58,6 +58,7 @@ from heddle.gate.preparation import (
 from heddle.gate.registry import GATES, VERDICT_PRODUCING_GATES
 from heddle.gate.types import (
     FailureReason,
+    GateCanonicalReview,
     GateEngineFailure,
     GateExecutionConfig,
     GateInvocationOverrides,
@@ -120,6 +121,8 @@ _WORKER_EXIT_GRACE_S = 5.0
 _LAUNCH_ADVICE_CODE = "review-input-git-status"
 # An unrecorded publication that a fresh provider call will not reuse.
 _UPGRADE_ADVICE_CODE = "unrecorded-review-incompatible"
+# Private files a recovered publication's attempt left behind.
+_CLEANUP_ADVICE_CODE = "private-input-cleanup"
 # The one refusal a batch reaches only after recording recovered attempts.
 _SIZE_REFUSAL_CODE = "antigravity-input-too-large"
 _LOG_SUFFIX = ".log"
@@ -770,10 +773,14 @@ def _prepare_member(
         for run in fact.runs
     )
     stale: list[str] = []
-    recovered = _unrecorded_completion(resolved, parsed, prepared, stale=stale)
+    notes: list[str] = []
+    recovered = _unrecorded_completion(
+        resolved, parsed, prepared, stale=stale, notes=notes
+    )
     if size_refusal is not None and recovered is None:
         raise size_refusal
     if recovered is not None:
+        preparation_diagnostics += _cleanup_diagnostics(notes)
         attempt = _review_attempt(
             policy, snapshot.state, invocation.exec_config.cli, cached=False
         )
@@ -975,11 +982,14 @@ def _unrecorded_completion(
     prepared: PreparedGateRun,
     *,
     stale: list[str] | None = None,
+    notes: list[str] | None = None,
 ) -> GateOutcome | None:
     """Resolve a published or interrupted attempt under the gate lock.
 
     ``stale`` collects the artifact of each unrecorded publication of this
     very launch whose identity alone is incompatible with ``prepared``.
+    ``notes`` collects the explanation of private files a recovered
+    publication's attempt left behind, which its outcome then lists.
     """
     snapshot = resolved.snapshot
     workspace = resolved.config.root / snapshot.workspace
@@ -1008,6 +1018,13 @@ def _unrecorded_completion(
         raise ValueError(
             f"multiple unrecorded {parsed.gate} outputs need reconciliation"
         )
+    # Inventory the publication's own attempt before its marker is retired.
+    leftovers: tuple[ArtifactRef, ...] = ()
+    explained: tuple[str, ...] = ()
+    if current:
+        leftovers, explained = entry.published_attempt_leftovers(
+            workspace, current[0], recorded_paths=recorded_paths
+        )
     # Reconcile a marker left by a crash after publication as well. A marker
     # alone can produce only a failed attempt, never credit or interpretation.
     interrupted = entry.unverified_review_failure(
@@ -1022,7 +1039,26 @@ def _unrecorded_completion(
         capture = outcome.retained_review
         assert capture is not None
         _check_capture_replay(capture, prepared)
-    return outcome
+    if notes is not None:
+        notes.extend(explained)
+    return _with_leftovers(outcome, leftovers)
+
+
+def _with_leftovers(
+    outcome: GateOutcome, leftovers: tuple[ArtifactRef, ...]
+) -> GateOutcome:
+    """List the private files a recovered publication's attempt left behind."""
+    added = tuple(item for item in leftovers if item not in outcome.artifacts)
+    if not added:
+        return outcome
+    return replace(outcome, artifacts=(*outcome.artifacts, *added))
+
+
+def _cleanup_diagnostics(notes: Iterable[str]) -> tuple[Diagnostic, ...]:
+    return tuple(
+        Diagnostic(severity=Severity.ADVISORY, code=_CLEANUP_ADVICE_CODE, message=note)
+        for note in notes
+    )
 
 
 def _check_capture_replay(
@@ -1798,14 +1834,22 @@ def _batch_member_summary(
         projection = entry.machine_projection_from_result(outcome.result)
         status, findings = projection["status"], projection["findings"]
         artifact = str(outcome.run.artifact)
+        # The validated original names the identity it is credited under.
+        input_hash = outcome.result.invocation.input_hash
     elif outcome is not None:
         status, findings = outcome.status, outcome.findings
         artifact = outcome.artifact_relpath
-        if (
-            isinstance(outcome, GateEngineFailure)
-            and outcome.interrupted_invocation is not None
-        ):
-            input_hash = outcome.interrupted_invocation.input_hash
+        # A completed or interrupted call names the identity it ran under,
+        # which differs from today's preparation when it is recovered.
+        bound: entry.ReviewInvocation | None
+        if isinstance(outcome, GateEngineFailure):
+            bound = outcome.interrupted_invocation
+        elif isinstance(outcome, GateCanonicalReview):
+            bound = outcome.result.invocation
+        else:
+            bound = outcome.capture.invocation
+        if bound is not None:
+            input_hash = bound.input_hash
     return {
         "gate": member.parsed.gate,
         "scope": member.scope,
@@ -2247,11 +2291,27 @@ def _run_locked(
                     for row in pending_retained(current.snapshot.state)
                     if row.run_id == member.run_id
                 )
-                return retained_response_result(
+                response_result = retained_response_result(
                     current.config,
                     current.snapshot,
                     captured_response,
                     cached=member.reuse == "recovered",
+                )
+                # As for a canonical review, only this call's own dispatch
+                # has physical counts. A recovered response reports none.
+                physical = getattr(outcome, "physical_delivery", None)
+                if (
+                    member.reuse != "none"
+                    or physical is None
+                    or response_result.data is None
+                ):
+                    return response_result
+                return replace(
+                    response_result,
+                    data={
+                        **response_result.data,
+                        "delivery": delivery_projection(member.prepared, physical),
+                    },
                 )
         except (KernelError, OSError, UnicodeDecodeError, MemoryError) as error:
             typed_error = (
@@ -2585,6 +2645,7 @@ def _retained_reuse(
 ) -> HeddleResult | None:
     """A completed slot awaiting interpretation cannot purchase another response."""
     from heddle.kernel.review_assignments import (
+        attempt_artifacts,
         pending_retained,
         retained_responses,
         serving_slots,
@@ -2668,12 +2729,23 @@ def _retained_reuse(
         )
         if checked.gate_exit != 0:
             raise ValueError(checked.structure_warnings[0])
+        workspace = resolved.config.root / snapshot.workspace
+        leftovers, notes = entry.published_attempt_leftovers(
+            workspace,
+            orphan,
+            recorded_paths={
+                item.path
+                for item in attempt_artifacts(
+                    snapshot.state.review_assignments.attempts
+                )
+            },
+        )
         recovered = recording.record_retained_review(
-            resolved.config.root / snapshot.workspace / WORKSPACE_STATE,
+            workspace / WORKSPACE_STATE,
             outcome=_with_basis_manifest(
                 resolved.config.root,
-                resolved.config.root / snapshot.workspace,
-                orphan,
+                workspace,
+                _with_leftovers(orphan, leftovers),
                 manifest,
                 None,
             ),
@@ -2687,8 +2759,12 @@ def _retained_reuse(
             for r in pending_retained(refreshed.snapshot.state)
             if r.run_id == recovered.run_id
         )
-        return retained_response_result(
+        response = retained_response_result(
             refreshed.config, refreshed.snapshot, row, cached=True
+        )
+        return replace(
+            response,
+            diagnostics=(*response.diagnostics, *_cleanup_diagnostics(notes)),
         )
     except (OSError, ValueError) as error:
         raise KernelError(
@@ -2925,12 +3001,16 @@ def _gate_result(
 ) -> HeddleResult:
     """Render recorded or reused evidence; all state observations are supplied."""
     physical = None
+    # The identity a call is credited under. A reused or recovered review
+    # keeps its validated original's, which can predate today's preparation.
+    credited: PreparedGateRun | entry.ReviewInvocation = prepared
     if isinstance(completion, ReuseResult):
         projection = entry.machine_projection_from_result(completion.result)
         status, findings = projection["status"], projection["findings"]
         structure_warnings = projection["structure_warnings"]
         artifact_relpath = str(completion.run.artifact)
         gate_exit, failure_reason, is_cached = 0, "", True
+        credited = completion.result.invocation
     else:
         status, findings = completion.status, completion.findings
         structure_warnings = completion.structure_warnings
@@ -3021,13 +3101,13 @@ def _gate_result(
                 "findings": findings,
                 "execution": entry.execution_projection(prepared.invocation),
                 "prompt_identity": entry.prompt_identity_projection(
-                    prompt_version=prepared.prompt_version,
-                    effective_prompt_sha256=prepared.effective_prompt_sha256,
-                    review_basis_hash=prepared.review_basis_hash,
-                    input_hash=prepared.input_hash,
+                    prompt_version=credited.prompt_version,
+                    effective_prompt_sha256=credited.effective_prompt_sha256,
+                    review_basis_hash=credited.review_basis_hash,
+                    input_hash=credited.input_hash,
                     review_policy_id=None,
-                    output_contract_version=prepared.output_contract_version,
-                    output_contract_sha256=prepared.output_contract_sha256,
+                    output_contract_version=credited.output_contract_version,
+                    output_contract_sha256=credited.output_contract_sha256,
                 ),
                 # Repo-relative artifact path for human/driver consumption
                 # (the run fact itself records the workspace-relative form).

@@ -331,6 +331,11 @@ UTF-8 after serialization.
 | `physical_stdin_bytes` | Actual adapter input including framing. A preview with `physical_estimated` uses a placeholder for the future attempt path. |
 | `transport_payload_bytes`, `transport_index_bytes` | Payload and index for mandatory transport. Private pages use separate counts. |
 
+Each cited grant and each required source listed separately for a review
+without a feature workspace counts toward `sizes.required_inline`. Their
+serialized rows grow with the number of sources. The fixed pointers and
+collection counts belong to `sizes.navigation`.
+
 A refused launch has no physical byte counts. Consult `duties` for required
 sources and workspace reads. Listing a workspace duty does not verify it.
 Use the actual attempt log to check delivery after binding. The provisional

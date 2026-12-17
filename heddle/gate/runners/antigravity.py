@@ -63,6 +63,8 @@ from heddle.gate.types import (
     ExecutionResult,
     FailureReason,
     PreparedGateRun,
+    note_monitor,
+    note_spawn,
 )
 from heddle.io.process import (
     LAUNCH_TOKEN_ENV,
@@ -495,15 +497,38 @@ def classify_outcome(
     them against the process, provider and terminal facts. Canonical
     validation of a successful object follows downstream.
     """
-    results = stream.results
     denied = [
-        result["denied_actions"] for result in results if result.get("denied_actions")
+        result["denied_actions"]
+        for result in stream.results
+        if result.get("denied_actions")
     ]
     # Row 1. The only deny rule is on agy's data directory, so a denial is a
     # forbidden read.
     if FailureReason.OUT_OF_SCOPE_ACCESS in violations or denied:
         detail = f"denied actions {denied}" if denied else "audited access"
         return Outcome(FailureReason.OUT_OF_SCOPE_ACCESS, detail)
+    return lane_outcome(
+        monitor,
+        stream,
+        model=model,
+        violations=violations,
+        uncovered=uncovered,
+        transport_intact=transport_intact,
+    )
+
+
+def lane_outcome(
+    monitor: MonitorResult,
+    stream: AgyStream,
+    *,
+    model: str,
+    violations: Collection[FailureReason] = (),
+    uncovered: bool = False,
+    transport_intact: bool = True,
+) -> Outcome | None:
+    """Rows 2 to 7 of the outcome table. After unauthorized access they name
+    the lane's own concurrent failure, which stays a cause."""
+    results = stream.results
     # Row 2.
     if FailureReason.ANTIGRAVITY_UNAPPROVED_TOOL in violations:
         return Outcome(FailureReason.ANTIGRAVITY_UNAPPROVED_TOOL, "audited tool")
@@ -644,16 +669,19 @@ def _launch(
                 f"launched: {'; '.join(changed)}"
             )
         verify_optional_reports(paths, prepared)
+        note_spawn()
 
     try:
-        monitor = run_monitored(
-            command,
-            paths.raw_out,
-            monitor_config,
-            stdin_source=transport.launch_message,
-            env={**environment, LAUNCH_TOKEN_ENV: token},
-            cwd=checkout_root,
-            before_spawn=verify_before_spawn,
+        monitor = note_monitor(
+            run_monitored(
+                command,
+                paths.raw_out,
+                monitor_config,
+                stdin_source=transport.launch_message,
+                env={**environment, LAUNCH_TOKEN_ENV: token},
+                cwd=checkout_root,
+                before_spawn=verify_before_spawn,
+            )
         )
         stream = read_stream(paths.raw_out)
         context = agy_context(
@@ -674,20 +702,40 @@ def _launch(
             transport_intact=not changes,
         )
         _log_audit(paths, audit)
+        violations = {item.reason for item in audit.violations}
         outcome = classify_outcome(
             monitor,
             stream,
             model=config.model,
-            violations={item.reason for item in audit.violations},
+            violations=violations,
             uncovered=bool(audit.uncovered),
             transport_intact=audit.transport_intact,
         )
         failure: FailureReason | None
+        others: tuple[FailureReason, ...] = ()
         if outcome is None:
             failure = _write_response(paths, stream.results[0]["structured_output"])
         else:
             failure = outcome.reason
             append_log(paths.log, f"AgyOutcome: {outcome.reason} ({outcome.detail})")
+            concurrent = (
+                lane_outcome(
+                    monitor,
+                    stream,
+                    model=config.model,
+                    violations=violations,
+                    uncovered=bool(audit.uncovered),
+                    transport_intact=audit.transport_intact,
+                )
+                if failure is FailureReason.OUT_OF_SCOPE_ACCESS
+                else None
+            )
+            if concurrent is not None:
+                others = (concurrent.reason,)
+                append_log(
+                    paths.log,
+                    f"AgyOutcome: also {concurrent.reason} ({concurrent.detail})",
+                )
     except (OSError, TransportChanged) as error:
         raise AgyRunFailed(str(error), version, stream_kept=True) from error
     finally:
@@ -718,6 +766,7 @@ def _launch(
         agy_version=version,
         audit=audit.record,
         context=context,
+        other_failures=others,
     )
 
 

@@ -645,6 +645,64 @@ class TestPreparation:
         else:
             _assert_required_delta(first, last)
 
+    @pytest.mark.parametrize(
+        "proposal",
+        [
+            "D7—local execution approved.",
+            "**D7**—local execution approved.",
+            "|Grant|Scope|\n|---|---|\n|D7|tests/lane.py|",
+        ],
+    )
+    def test_ac4_grant_at_markdown_boundary(self, tmp_path, monkeypatch, proposal):
+        run, workspace = _native_plan(tmp_path, monkeypatch, proposal)
+        assert [
+            r["source"] for r in _records(_layout(run)) if r["name"] == "grants"
+        ] == [f"{workspace}/state.yaml#D7"]
+
+    @pytest.mark.parametrize("source", ["flat", "grants"])
+    def test_ac2_repeated_duty_sources_are_required_material(self, tmp_path, source):
+        def prepare(count):
+            if source == "flat":
+                role = "spec-review"
+                reports = tuple(
+                    replace(
+                        _report(role, i),
+                        path=f"receipts.{i}.spec-review.codex.review.json",
+                    )
+                    for i in range(1, count + 1)
+                )
+                ctx = _host(
+                    tmp_path, role, purpose="verification", reports=reports, log=""
+                )
+                for row in reports:
+                    (tmp_path / "plans" / row.path).write_text(row.content)
+                ctx = replace(
+                    _legacy_context(ctx),
+                    workspace_dir=None,
+                    required_prior_references=TARGETS,
+                    prior_decisions=[],
+                )
+                expected = ["review-event/" + r.run_id for r in reports]
+                name = "reports"
+            else:
+                ctx = _host(tmp_path, PLAN)
+                ids = [f"D{i}" for i in range(1, count + 1)]
+                ctx.plan_content = ctx.plan_content.replace(
+                    "D7 permits fixtures.", "/".join(ids) + " permits fixtures."
+                )
+                ctx.plan_path.write_text(ctx.plan_content)
+                expected = [
+                    f"{ctx.workspace_dir.relative_to(ctx.repo_root)}/state.yaml#{key}"
+                    for key in ids
+                ]
+                name = "grants"
+            run = _prepare(ctx)
+            records = [r["source"] for r in _records(_layout(run)) if r["name"] == name]
+            assert records == expected
+            return run
+
+        _assert_required_delta(prepare(1), prepare(8 if source == "flat" else 20))
+
     def test_ac1_proposal_names_native_grant_sources(self, tmp_path, monkeypatch):
         proposal = (
             "Decision **D7** grants local execution. The research grant is in "
@@ -681,6 +739,8 @@ class TestPreparation:
             "See <https://example.invalid/D91/guide> or "
             "https://example.invalid/D92/notes, "
             "<D93@example.invalid> and person.D94@example.invalid."
+            "\n\nKeep https://example.invalid/name—D95 and docs/file–D96 "
+            "and D97—name@example.invalid as data."
         )
         run, _ = _native_plan(tmp_path, monkeypatch, examples)
         assert not _duty_sources(run, "grants", "workspace")
@@ -1356,6 +1416,29 @@ class TestDelivery:
         # Compare actual launch and page guidance with the generated instructions.
         print(cli, bound.removeprefix(run.prompt.transport.stdin), sep="\n")
         print(layout.files[index].decode())
+
+    def test_ac17_sorted_names_without_bounds_still_have_ordinal_guidance(
+        self, tmp_path
+    ):
+        ctx = _host(tmp_path, SCAFFOLD)
+        names = tuple(f"fixtures/{i:04d}" for i in range(8000)) + (
+            "fixtures/雪" + "長" * 55,
+        )
+        run = _prepare(ctx, untracked=names)
+        inputs = _private(run)
+        meta = manifest(run.transport.stdin)["private_inputs"]
+        ranges = json.loads(inputs.files[meta["index"]])["ranges"]
+        assert any(
+            row["collection"] == "untracked_files" and "lower" not in row
+            for row in ranges
+        )
+        assert items(inputs.files, meta["index"], "untracked_files", ordinal=4002) == [
+            names[4001]
+        ]
+        guidance = meta["navigation"].lower()
+        assert "ordinal" in guidance and "bounds" in guidance
+        assert "ranges of sorted names carry lower and upper bounds" not in guidance
+        assert any(term in guidance for term in ("if ", "when ", "where ", "may "))
 
     @pytest.mark.parametrize("collection", ["untracked_files", "changed_files"])
     def test_ac2_ac3_8000_paths_do_not_grow_navigation(self, tmp_path, collection):

@@ -801,7 +801,7 @@ def _runtime_sections(
     carried = tuple(
         dict.fromkeys(duty for section in (*before, *after) for duty in section.duties)
     )
-    duties = _review_duties(
+    duties, itemized = _review_duties(
         context, captured, gate_type, ledger, carried, private.movable
     )
     manifest = measure_runtime_manifest(
@@ -813,7 +813,8 @@ def _runtime_sections(
             duties=duties,
             paged=private.paged,
             private_index=private.index,
-        )
+        ),
+        itemized,
     )
     return (*before, manifest, *after), len(before), duties
 
@@ -1113,11 +1114,14 @@ def _review_duties(
     ledger: RerunLedger,
     carried: Sequence[str],
     movable: Mapping[str, bool],
-) -> tuple[ReviewDuty, ...]:
+) -> tuple[tuple[ReviewDuty, ...], frozenset[int]]:
     """Name every obligation of this role, round and lane with its source.
 
     Required duties are those whose material this launch actually carries,
-    the inline ownership and each list that cannot move.
+    the inline ownership and each list that cannot move. Also return the
+    positions of the rows that are not optional and whose source the captured
+    material enumerates, one row per cited grant or flat review event. Their
+    number grows with that material, so they count as required inline.
     """
     required = list(carried)
     if gate_type.requires_milestone and context.owned_paths:
@@ -1133,19 +1137,28 @@ def _review_duties(
         ("required", tuple(dict.fromkeys(required))),
         ("optional", optional),
     )
-    sources = _duty_sources(context, captured, gate_type)
-    return tuple(
-        ReviewDuty(name, source, kind)
+    sources, itemized = _duty_sources(context, captured, gate_type)
+    rows = [
+        (ReviewDuty(name, source, kind), _DUTY_SOURCES[name] in itemized)
         for kind, names in groups
         for name in names
         for source in sources[_DUTY_SOURCES[name]]
+    ]
+    return tuple(duty for duty, _ in rows), frozenset(
+        index
+        for index, (duty, enumerated) in enumerate(rows)
+        if enumerated and duty.kind != "optional"
     )
 
 
 def _duty_sources(
     context: GateContext, captured: _CapturedReviewInputs, gate_type: GateType
-) -> dict[str, tuple[str, ...]]:
-    """Checkout-relative authoritative sources. An absent source names none."""
+) -> tuple[dict[str, tuple[str, ...]], frozenset[str]]:
+    """Checkout-relative authoritative sources. An absent source names none.
+
+    Also return the source keys that enumerate captured items, one source
+    per item, rather than naming one fixed document.
+    """
     plan = _stable_document_path(context, context.plan_path)
     state = (
         _stable_document_path(context, context.workspace_dir / "state.yaml")
@@ -1165,6 +1178,7 @@ def _duty_sources(
     sources: dict[str, tuple[str, ...]] = {
         key: (label,) if label else () for key, label in labels.items()
     }
+    itemized = {"grants"}
     if context.review_assignment is not None:
         sources["verification"] = sources["reports"] = (context.review_assignment.id,)
     elif state:
@@ -1186,12 +1200,13 @@ def _duty_sources(
                 for run_id, _ in context.required_prior_references or ()
             )
         )
+        itemized |= {"reports", "verification"}
     sources["grants"] = (
         _proposal_grants(context.plan_content, plan, state)
         if "grants" in _WORKSPACE_DUTIES.get(gate_type.name, ())
         else ()
     )
-    return sources
+    return sources, frozenset(itemized)
 
 
 # The proposal ends at the next authored heading of its level or higher, as
@@ -1200,7 +1215,12 @@ _PROPOSAL_END = re.compile(r"#{1,3} ")
 # A decision citation is a whole word of prose: one ID or a slash- or
 # comma-delimited list of IDs, optionally possessive, between any opening and
 # closing punctuation. Every part of the word must belong to that grammar, so
-# no ID is read from inside a URL, an email address or a path.
+# no ID is read from inside a URL, an email address or a path. Words end at
+# whitespace and at the pipes of a compact table row, which plain CommonMark
+# keeps as paragraph text. En and em dashes also end words, except within a
+# word that holds a URL, a path or an email address, which stays whole.
+_WORD_BREAK = re.compile(r"[\s|]+")
+_DASH = re.compile(r"[\u2013\u2014]+")
 _DECISION = re.compile(r"D[0-9]+")
 _DECISION_CITATION = re.compile(
     r"[(\[\"'“‘]*(D[0-9]+(?:[/,]D[0-9]+)*)(?:['’]s)?[)\]\"'”’.,;:!?]*"
@@ -1295,10 +1315,22 @@ def _inline_grants(
         if child.type not in _WORD_MARKUP:
             prose.append(" ")
     if state:
-        for word in "".join(prose).split():
+        for word in _prose_words("".join(prose)):
             if citation := _DECISION_CITATION.fullmatch(word):
                 for decision in _DECISION.findall(citation[1]):
                     yield f"{state}#{decision}"
+
+
+def _prose_words(prose: str) -> Iterator[str]:
+    """Each word of ``prose``. A dash joins the parts of a word that holds a
+    URL, a path or an email address, so none of its parts is a word."""
+    for word in _WORD_BREAK.split(prose):
+        parts = _DASH.split(word)
+        if not any(
+            ("/" in part or "@" in part) and not _DECISION_CITATION.fullmatch(part)
+            for part in parts
+        ):
+            yield from parts
 
 
 def _local_reference(href: str, plan: str) -> tuple[str, str] | None:

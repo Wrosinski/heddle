@@ -970,7 +970,21 @@ def _crash_case(case, binaries, cut, body, report):
     markers = list((work / "reviews").glob("*.tmp.*/reports.pending"))
     if cut == "cleanup":
         assert proc.returncode in (0, 4) and parse_envelope(proc)["data"]["accepted"]
-        assert not markers and boundary.is_dir()
+        # Cleanup failure leaves the binding with the private files until
+        # recording succeeds, so an interrupted caller can still inventory them.
+        [marker] = markers
+        assert boundary.is_dir() and marker.parent == boundary.parent
+        binding = json.loads(marker.read_bytes())
+        assert binding["invocation"]["input_hash"] == identity
+        intent = report["publication"] = binding["publication"]
+        assert intent["kind"] == "review"
+        basename = marker.parent.name.split(".tmp.")[0]
+        canonical = marker.parent.parent / (
+            basename + "." + intent["sha256"] + ".review.json"
+        )
+        info = canonical.stat()
+        assert (info.st_dev, info.st_ino) == (intent["device"], intent["inode"])
+        assert hashlib.sha256(canonical.read_bytes()).hexdigest() == intent["sha256"]
     else:
         assert proc.returncode == 81 and _attempts(fork) == before
         if cut == "before":
@@ -1026,13 +1040,26 @@ def _crash_case(case, binaries, cut, body, report):
         [attempt] = _attempts(fork)[len(before) :]
         remnants = {str(p.relative_to(work)) for p in boundary.iterdir()}
         report["remnants"] = sorted(remnants)
-        assert remnants and remnants <= {row["path"] for row in attempt["artifacts"]}
+        inventory = {row["path"]: row["sha256"] for row in attempt["artifacts"]}
+        assert remnants
+        for path in (marker, *boundary.iterdir()):
+            assert (
+                inventory[str(path.relative_to(work))]
+                == hashlib.sha256(path.read_bytes()).hexdigest()
+            )
     label = "resume_" + cut
     _respond(binaries, "codex", label, body)
     if cut == "cleanup":
-        # Already recorded. Re-enter through the batch to fill only the peer.
+        # The accepted slot stays filled. One remaining reviewer takes
+        # the standalone command, as a batch needs two eligible reviewers.
+        original = _attempts(fork)
+        accepted = _accepted(fork)
         _respond(binaries, "antigravity", label, body)
-        result = fork.run("run-gates", expected=(0, 4))
+        result = fork.run("run-gate", ROLE, *_axes("antigravity"), expected=(0, 4))
+        assert result["ok"] and result["data"]["accepted"]
+        assert _attempts(fork)[:-1] == original
+        assert _accepted(fork) == [*accepted, result["data"]["run_id"]]
+        assert remnants == {str(p.relative_to(work)) for p in boundary.iterdir()}
     else:
         result = fork.run(*command, expected=(0, 1, 2, 3, 4, 5))
     report.update(
