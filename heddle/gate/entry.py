@@ -347,18 +347,27 @@ def unverified_review_failure(
 
 
 def published_attempt_leftovers(
-    workspace: Path, publication: GateOutcome, *, recorded_paths: set[str]
+    workspace: Path,
+    publication: GateOutcome,
+    *,
+    recorded_paths: set[str],
+    adopted: bool = True,
 ) -> tuple[tuple[ArtifactRef, ...], tuple[str, ...]]:
     """The private files left in the attempt that durably made ``publication``,
     with notes naming that attempt directory.
 
-    The directory is derived from the publication's own name and adopted only
+    The directory is derived from the publication's own name and bound only
     when its marker binds this create-only publication: the same kind, digest,
     device, inode and launch invocation. An unreadable or unrelated marker, a
-    replaced publication or a second claimant adopts nothing. The files are
+    replaced publication or a second claimant binds nothing. The files are
     inventoried as found and never compared with current sources. The marker
     itself is listed with them, hashed from the bytes that bound it, so once
     recorded it is skipped as recorded evidence.
+
+    Binding is independent of reuse. When the caller cannot use the
+    publication, ``adopted=False`` returns no artifacts, only a note naming
+    the publication, its attempt and each remaining file with its digest,
+    which all stay unrecorded and untouched.
     """
     from heddle.gate.io import REPORTS_DIR, REPORTS_PENDING
 
@@ -422,6 +431,17 @@ def published_attempt_leftovers(
         return (), ()  # Cleanup finished, so the marker is retired as usual.
     warnings: list[str] = []
     reports = _remaining_report_artifacts(workspace, directory, warnings)
+    if not adopted:
+        files = "; ".join(
+            f"{ref.path} (sha256 {ref.sha256})" for ref in (*reports, kept)
+        )
+        return (), (
+            f"Private input cleanup did not finish for attempt {directory.name}, "
+            f"which published {artifact.name}. This launch cannot use that review, "
+            "so the attempt's remaining private files and launch marker stay "
+            f"unrecorded and unchanged: {files}. Inspect them before removing them.",
+            *warnings,
+        )
     return (*reports, kept), (
         f"Private input cleanup did not finish for attempt {directory.name} "
         "before its review was recorded. Its remaining private files and launch "
@@ -1292,6 +1312,7 @@ def run_gate_for_runtime(
         rerun_recommended=rerun,
         structure_warnings=tuple(structure_warnings),
         artifacts=(*failure_artifacts, *leftovers),
+        undispatched=runner.undispatched,
     )
 
 

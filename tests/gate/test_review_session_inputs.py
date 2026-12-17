@@ -650,6 +650,12 @@ class TestPreparation:
         [
             "D7—local execution approved.",
             "**D7**—local execution approved.",
+            "Decision [D7](state.yaml#D7)—read/write access "
+            "to the disposable test host approved.",
+            "Decision [D7](state.yaml#D7) — read/write access approved.",
+            "**D7**—**CI/CD** approved.",
+            "D7—read/write access approved.",
+            "|Grant|Scope|\n|---|---|\n|D7|fixtures/one\\|D19\\|two.txt|",
             "|Grant|Scope|\n|---|---|\n|D7|tests/lane.py|",
         ],
     )
@@ -726,6 +732,19 @@ class TestPreparation:
             "docs/proposals/test\u00a0grant.md#scope",
             "docs/proposals/family\u200dgrant.md#scope",
         }
+
+    @pytest.mark.parametrize(
+        "proposal",
+        [
+            r"The local path is fixtures/one\|D7\|two.txt. No journey requested.",
+            "|File|Scope|\n|---|---|\n" + r"|fixtures/one\|D7\|two.txt|None|",
+        ],
+    )
+    def test_ac4_literal_pipes_in_paths_are_not_grants(
+        self, tmp_path, monkeypatch, proposal
+    ):
+        run, _ = _native_plan(tmp_path, monkeypatch, proposal)
+        assert not _duty_sources(run, "grants", "workspace")
 
     def test_ac1_proposal_examples_are_not_grants(self, tmp_path, monkeypatch):
         examples = (

@@ -16,6 +16,7 @@ from heddle.gate.input_navigation import (
 )
 from heddle.gate.io import (
     GatePaths,
+    StagedInput,
     append_log,
     optional_report_operation,
     temporary_artifacts,
@@ -56,16 +57,27 @@ def _validate_prompt_capture(paths: GatePaths, prepared: PreparedGateRun) -> Non
 
 
 def _validate_input_index(paths: GatePaths, prepared: PreparedGateRun) -> None:
+    for path, expected, label in navigation_pointers(paths, prepared):
+        verify_staged_input(path, expected, label)
+
+
+def navigation_pointers(
+    paths: GatePaths, prepared: PreparedGateRun
+) -> tuple[StagedInput, ...]:
+    """The staged index and launch pointer of an indexed launch, else none."""
+    if len(prepared.transport.stdin) <= CODEX_INLINE_LIMIT:
+        return ()
     expected = navigation_index(prepared.transport.stdin, prepared.diff_text)
-    verify_staged_input(
-        paths.temp_dir / "input-index.json", expected, "captured Codex input index"
+    launch = _launch_instructions(
+        paths.temp_dir, prepared.transport.stdin.encode(), expected
     )
-    verify_staged_input(
-        paths.temp_dir / "launch.md",
-        _launch_instructions(
-            paths.temp_dir, prepared.transport.stdin.encode(), expected
-        ).encode(),
-        "captured Codex launch pointer",
+    return (
+        (paths.temp_dir / "input-index.json", expected, "captured Codex input index"),
+        (
+            paths.temp_dir / "launch.md",
+            launch.encode(),
+            "captured Codex launch pointer",
+        ),
     )
 
 
@@ -232,8 +244,13 @@ def execute_codex(
     stdin_source = _codex_stdin(paths, prepared)
 
     def verify_before_spawn() -> None:
-        verify_codex_navigation(paths, prepared)
-        verify_optional_reports(paths, prepared)
+        if prepared.optional_root_offset is None:
+            verify_codex_navigation(paths, prepared)
+        else:
+            # One check names the prompt, these pointers and each private file.
+            verify_optional_reports(
+                paths, prepared, pointers=navigation_pointers(paths, prepared)
+            )
         note_spawn()
 
     monitor = note_monitor(

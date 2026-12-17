@@ -718,8 +718,8 @@ def _launch(
         else:
             failure = outcome.reason
             append_log(paths.log, f"AgyOutcome: {outcome.reason} ({outcome.detail})")
-            concurrent = (
-                lane_outcome(
+            if failure is FailureReason.OUT_OF_SCOPE_ACCESS:
+                concurrent = lane_outcome(
                     monitor,
                     stream,
                     model=config.model,
@@ -727,15 +727,18 @@ def _launch(
                     uncovered=bool(audit.uncovered),
                     transport_intact=audit.transport_intact,
                 )
-                if failure is FailureReason.OUT_OF_SCOPE_ACCESS
-                else None
-            )
-            if concurrent is not None:
-                others = (concurrent.reason,)
-                append_log(
-                    paths.log,
-                    f"AgyOutcome: also {concurrent.reason} ({concurrent.detail})",
-                )
+                if concurrent is not None:
+                    others = (concurrent.reason,)
+                    append_log(
+                        paths.log,
+                        f"AgyOutcome: also {concurrent.reason} ({concurrent.detail})",
+                    )
+                elif (
+                    _checked_response(paths, stream.results[0]["structured_output"])
+                    is None
+                ):
+                    # The content checks still run. The response is never kept.
+                    others = (FailureReason.INVALID_OUTPUT_STRUCTURE,)
     except (OSError, TransportChanged) as error:
         raise AgyRunFailed(str(error), version, stream_kept=True) from error
     finally:
@@ -849,13 +852,22 @@ def _log_audit(paths: GatePaths, audit: AuditResult) -> None:
 
 def _write_response(paths: GatePaths, value: dict[str, Any]) -> FailureReason | None:
     """Write the selected object canonically and redacted, for validation."""
+    raw = _checked_response(paths, value)
+    if raw is None:
+        return FailureReason.INVALID_OUTPUT_STRUCTURE
+    paths.last_message.write_bytes(redact_bytes(raw))
+    return None
+
+
+def _checked_response(paths: GatePaths, value: dict[str, Any]) -> bytes | None:
+    """The selected object's canonical bytes, or None once the log says why
+    they are not a review."""
     try:
         raw = canonical_json(value, newline=True)
     except (ValueError, TypeError, RecursionError) as error:
         append_log(paths.log, f"NativeContentError: {error}")
-        return FailureReason.INVALID_OUTPUT_STRUCTURE
+        return None
     if len(raw) > MAX_REVIEW_BYTES:
         append_log(paths.log, "NativeContentError: review content exceeds byte limit")
-        return FailureReason.INVALID_OUTPUT_STRUCTURE
-    paths.last_message.write_bytes(redact_bytes(raw))
-    return None
+        return None
+    return raw

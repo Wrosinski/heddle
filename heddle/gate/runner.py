@@ -51,7 +51,7 @@ from heddle.gate.runners.antigravity import (
     transport_sizes as antigravity_transport_sizes,
 )
 from heddle.gate.runners.claude import execute_claude
-from heddle.gate.runners.codex import execute_codex, verify_codex_navigation
+from heddle.gate.runners.codex import execute_codex, navigation_pointers
 from heddle.gate.runners.codex import transport_sizes as codex_transport_sizes
 from heddle.gate.summary import build_summary, write_summary
 from heddle.gate.types import (
@@ -116,9 +116,14 @@ def _launch_input(
         verify_optional_reports(paths, prepared, staged=False)
         launch = replace(prepared, transport=transport, antigravity_route=route)
         yield launch
-        if launch.invocation.exec_config.cli == "codex":
-            verify_codex_navigation(paths, launch)
-        verify_optional_reports(paths, launch)
+        # One check names every damaged staged input and private file.
+        verify_optional_reports(
+            paths,
+            launch,
+            pointers=navigation_pointers(paths, launch)
+            if launch.invocation.exec_config.cli == "codex"
+            else (),
+        )
     except BaseException as original:
         # A stuck private directory must not replace the dispatch failure.
         # The failure inventory also records any remaining report pieces.
@@ -182,6 +187,10 @@ class GateRunner:
         self._context = context
         # The bound launch's physical counts, once it is dispatched.
         self.physical: dict[str, int] | None = None
+        # How far the launch got, as its adapter reports it. Every exit logs
+        # its delivery once from this record.
+        self._progress = LaunchProgress()
+        self._delivery_logged = False
         # Private input cleanup failures after the launch returned a result.
         # A success keeps them as warnings. A failure reports them.
         self._cleanup_failures: list[str] = []
@@ -255,14 +264,13 @@ class GateRunner:
                 ) as launch:
                     paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
                     planned = physical_delivery(launch, paths.temp_dir)
-                    progress = LaunchProgress()
                     try:
-                        with tracking_launch(progress):
+                        with tracking_launch(self._progress):
                             execution = self._execute(
                                 paths, launch.transport.stdin, launch
                             )
                     finally:
-                        self._log_delivery(paths, planned, progress)
+                        self._log_delivery(paths, planned)
             except OptionalReportError as error:
                 details = "\n".join((str(error), *getattr(error, "__notes__", ())))
                 failure = execution.failure_reason if execution is not None else None
@@ -606,13 +614,21 @@ class GateRunner:
         note_monitor(execution.monitor)
         return execution
 
+    @property
+    def undispatched(self) -> bool:
+        """Whether this run is known to have started no provider: it stopped
+        before its adapter's pre-spawn checks passed, or never reached them."""
+        return self._progress.monitor is None and not self._progress.spawning
+
     def _log_delivery(
-        self, paths: GatePaths, planned: dict[str, int], progress: LaunchProgress
+        self, paths: GatePaths, planned: dict[str, int] | None = None
     ) -> None:
         """Log physical counts only for a launch whose provider monitor
         returned. A launch stopped before its spawn sent nothing. One that
         failed between the spawn and the monitor's return is unconfirmed."""
-        if progress.monitor is not None:
+        progress = self._progress
+        self._delivery_logged = True
+        if progress.monitor is not None and planned is not None:
             self.physical = planned
             append_log(
                 paths.log,
@@ -655,7 +671,10 @@ class GateRunner:
         no-status-log behavior.
 
         A private input cleanup failure follows the classified reason, so the
-        failure category stays first and the attempt is never retried."""
+        failure category stays first and the attempt is never retried. A
+        failure before the launch reached its adapter logs its delivery here."""
+        if not self._delivery_logged:
+            self._log_delivery(paths)
         if self._cleanup_failures:
             separator = "." if ":" in reason else ":"
             reason = f"{reason}{separator} " + ". ".join(self._cleanup_failures)
@@ -721,6 +740,8 @@ class GateRunner:
             resolved_paths.log,
             f"InternalError: {exc}\n{traceback.format_exc().rstrip()}",
         )
+        if not self._delivery_logged:
+            self._log_delivery(resolved_paths)
         execution = self._unexpected_execution(resolved_paths)
         summary = build_summary(
             ctx=resolved_ctx,

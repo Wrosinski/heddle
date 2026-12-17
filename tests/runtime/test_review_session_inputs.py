@@ -1130,8 +1130,9 @@ def test_ac5_ac7_truncated_stream_retries_only_an_intact_authorized_launch(
 
 
 @pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
 def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
-    tmp_path, monkeypatch, retained
+    tmp_path, monkeypatch, retained, changed
 ):
     host, state = _scaffold(tmp_path, monkeypatch)
     response = review_content(SCAFFOLD)
@@ -1164,6 +1165,24 @@ def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
         for path in root.iterdir()
     }
     assert (root / index).exists() and len(remnants) > 1
+    if changed:
+        (host / AUX).rename(host / "fixtures/auxiliary-b")
+        replacement = _preview()["run_identity"]
+        assert replacement != identity
+        rerun = run_slot(SCAFFOLD, PRIMARY)
+        assert rerun.ok and len(calls) == 2 and rerun.data["accepted"] is not retained
+        assert rerun.exit_code == (4 if retained else 0)
+        (fresh,) = _attempts(state)
+        assert fresh["invocation"]["input_hash"] == replacement
+        assert remnants.keys().isdisjoint(a["path"] for a in fresh["artifacts"])
+        marker = root.parent / REPORTS_PENDING
+        assert marker.is_file()
+        assert json.loads(marker.read_bytes())["invocation"]["input_hash"] == identity
+        diagnostic = json.dumps(rerun.to_envelope())
+        assert root.parent.name in diagnostic and "cleanup" in diagnostic.lower()
+        for path in [marker, *root.iterdir()]:
+            assert path.name in diagnostic
+        return
     # Even a second interruption during recovery must leave the original
     # association intact until state has been written.
     with monkeypatch.context() as faults:
@@ -1255,7 +1274,41 @@ def test_ac7_access_keeps_concurrent_adapter_reason(
     assert reason in result.error.message
 
 
-def test_ac7_all_damaged_files_named_after_dispatch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("foreign", [False, True])
+def test_ac7_claude_size_failure_survives_foreign_read(tmp_path, monkeypatch, foreign):
+    from heddle.gate.results import MAX_REVIEW_BYTES
+
+    _, state = _scaffold(tmp_path, monkeypatch)
+    calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+
+    def inject(prompt, raw):
+        body = dict(review_content(SCAFFOLD), summary="x" * MAX_REVIEW_BYTES)
+        events = (
+            read_event("claude", None, state.parent / "reviews/archive/foreign.json")
+            if foreign
+            else []
+        )
+        terminal = dict(
+            type="result", subtype="success", is_error=False, structured_output=body
+        )
+        raw.write_text("".join(json.dumps(ev) + "\n" for ev in [*events, terminal]))
+
+    _watch_monitor(monkeypatch, claude, after=inject)
+    result = run_slot(SCAFFOLD, SECONDARY)
+    assert not result.ok and result.exit_code == 3 and len(calls) == 1
+    (attempt,) = _attempts(state)
+    assert attempt["source"] is None and attempt["outcome"]["kind"] == "engine-failure"
+    reason = attempt["outcome"]["reason"]
+    assert reason.startswith("out-of-scope-access") is foreign
+    assert "invalid-output-structure" in reason or "byte limit" in reason
+    assert "byte limit" in _log(state, attempt)
+    assert not list((state.parent / "reviews").glob("*.capture.json"))
+
+
+@pytest.mark.parametrize("damage_prompt", [False, True])
+def test_ac7_all_damaged_files_named_after_dispatch(
+    tmp_path, monkeypatch, damage_prompt
+):
     host, state = _scaffold(tmp_path, monkeypatch)
     calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
     damaged = []
@@ -1263,13 +1316,16 @@ def test_ac7_all_damaged_files_named_after_dispatch(tmp_path, monkeypatch):
     def damage(prompt, raw):
         root, index = _index(prompt.read_text(), host, state)
         [leaf] = ranges(root, index, "untracked_files", name=AUX)
+        if damage_prompt:
+            prompt.write_text("wrong prompt")
+            damaged.append(prompt.name)
         for name in (index, leaf["path"]):
             (root / name).unlink()
             damaged.append(name)
 
     _watch_monitor(monkeypatch, codex, after=damage)
     refused = run_slot(SCAFFOLD, PRIMARY)
-    assert len(damaged) == 2 and len(calls) == 1
+    assert len(damaged) == 2 + int(damage_prompt) and len(calls) == 1
     assert refused.exit_code == 3 and not refused.ok
     (attempt,) = _attempts(state)
     assert attempt["source"] is None
@@ -1277,6 +1333,56 @@ def test_ac7_all_damaged_files_named_after_dispatch(tmp_path, monkeypatch):
     for name in damaged:
         assert name in detail
     assert attempt["attempt_id"] in detail and "retry" in detail.lower()
+
+
+def _assert_no_delivery(refused, preview):
+    assert "delivery" in refused.error.details
+    actual = refused.error.details["delivery"]
+    _assert_composition(actual, preview["prompt"])
+    assert (
+        actual["sizes"] == preview["delivery"]["sizes"] and actual["route"] == "refused"
+    )
+    for key in (
+        "physical_stdin_bytes",
+        "transport_payload_bytes",
+        "transport_index_bytes",
+    ):
+        assert actual[key] is None
+
+
+def _check_early_refusal(role, state, monkeypatch, preview, cause):
+    calls = provider_transport(monkeypatch, review_content(role))
+    refused = execute(ops.RunGate(role, feature=V7_FEATURE, **SOL))
+    assert not refused.ok and refused.exit_code == 3 and not calls
+    (attempt,) = _attempts(state)
+    assert attempt["source"] is None and attempt["outcome"]["kind"] == "engine-failure"
+    assert cause in json.dumps(refused.to_envelope()) and refused.error.hint
+    _assert_no_delivery(refused, preview)
+    log = _log(state, attempt)
+    assert re.search(
+        r"^Delivery:.*(not dispatched|not started|unperformed|refused)",
+        log,
+        re.M | re.I,
+    )
+    assert not re.search(r"^Delivery:.*physical_stdin_bytes=\d+", log, re.M)
+
+
+def test_ac8_initial_staging_refusal_reports_unperformed_delivery(
+    tmp_path, monkeypatch
+):
+    _, state = _scaffold(tmp_path, monkeypatch)
+    preview = _preview()
+    original = Path.open
+
+    def refuse(path, mode="r", *args, **kwargs):
+        if mode == "xb" and path.parent.name == "reports" and path.name == "index.json":
+            raise PermissionError("initial private index refused")
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", refuse)
+    _check_early_refusal(
+        SCAFFOLD, state, monkeypatch, preview, "initial private index refused"
+    )
 
 
 def test_ac8_preflight_refusal_keeps_logical_counts_only(tmp_path, monkeypatch):
@@ -1304,10 +1410,14 @@ def test_ac8_preflight_refusal_keeps_logical_counts_only(tmp_path, monkeypatch):
         "transport_index_bytes",
     ):
         assert delivery[key] is None
+    _check_early_refusal(
+        MILESTONE, state, monkeypatch, result, "empty-authoritative-diff"
+    )
 
 
 def test_ac8_failure_before_spawn_never_logs_a_dispatch(tmp_path, monkeypatch):
     host, state = _scaffold(tmp_path, monkeypatch)
+    preview = _preview()
     calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
 
     def damage(prompt):
@@ -1317,6 +1427,7 @@ def test_ac8_failure_before_spawn_never_logs_a_dispatch(tmp_path, monkeypatch):
     _watch_monitor(monkeypatch, codex, before=damage)
     refused = run_slot(SCAFFOLD, PRIMARY)
     assert not calls and not refused.ok and refused.exit_code == 3
+    _assert_no_delivery(refused, preview)
     (attempt,) = _attempts(state)
     report = _log(state, attempt)
     assert not re.search(r"^Delivery:.*physical_stdin_bytes=\d+", report, re.M)

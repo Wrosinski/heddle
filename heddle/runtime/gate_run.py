@@ -777,10 +777,11 @@ def _prepare_member(
     recovered = _unrecorded_completion(
         resolved, parsed, prepared, stale=stale, notes=notes
     )
+    # Recovered, reused or fresh, the member reports every unfinished cleanup.
+    preparation_diagnostics += _cleanup_diagnostics(notes)
     if size_refusal is not None and recovered is None:
         raise size_refusal
     if recovered is not None:
-        preparation_diagnostics += _cleanup_diagnostics(notes)
         attempt = _review_attempt(
             policy, snapshot.state, invocation.exec_config.cli, cached=False
         )
@@ -989,7 +990,9 @@ def _unrecorded_completion(
     ``stale`` collects the artifact of each unrecorded publication of this
     very launch whose identity alone is incompatible with ``prepared``.
     ``notes`` collects the explanation of private files a recovered
-    publication's attempt left behind, which its outcome then lists.
+    publication's attempt left behind, which its outcome then lists, and the
+    inventory of those a stale publication's attempt left, which nothing
+    lists or records.
     """
     snapshot = resolved.snapshot
     workspace = resolved.config.root / snapshot.workspace
@@ -1014,6 +1017,13 @@ def _unrecorded_completion(
             current.append(item)
         elif stale is not None and _launch(_publication_invocation(item)) == launch:
             stale.append(item.artifact_relpath)
+            if notes is not None:
+                # Its attempt stays bound to it, but nothing is adopted here.
+                notes.extend(
+                    entry.published_attempt_leftovers(
+                        workspace, item, recorded_paths=recorded_paths, adopted=False
+                    )[1]
+                )
     if len(current) > 1:
         raise ValueError(
             f"multiple unrecorded {parsed.gate} outputs need reconciliation"
@@ -1617,6 +1627,7 @@ def _batch_result(
                     run_error.code,
                     run_error.message,
                     f"{run_error.hint}; follow every member remedy, then reassess",
+                    run_error.details,
                 )
                 if run_error is not None
                 else HeddleError(
@@ -1928,6 +1939,7 @@ def _member_run_error(member: _BatchMember) -> HeddleError | None:
         outcome.artifacts,
         member.context.workspace_dir,
         run_id=member.run_id,
+        refused=_refused_launch(outcome, member.prepared),
     )
 
 
@@ -1993,6 +2005,9 @@ def _batch_failure(
             error.message,
             error.hint,
             {
+                # The selected run's refused delivery, as its standalone
+                # run reports it. No other error detail is carried over.
+                **{k: v for k, v in error.details.items() if k == "delivery"},
                 "members": [
                     _batch_member_summary(member, actions[member.key])
                     for member in members
@@ -2296,6 +2311,20 @@ def _run_locked(
                     current.snapshot,
                     captured_response,
                     cached=member.reuse == "recovered",
+                )
+                # As for a canonical review, every unfinished private input
+                # cleanup this member found stays visible.
+                response_result = replace(
+                    response_result,
+                    diagnostics=(
+                        *response_result.diagnostics,
+                        *(
+                            diagnostic
+                            for diagnostic in member.preparation_diagnostics
+                            if diagnostic.code == _CLEANUP_ADVICE_CODE
+                            and diagnostic not in response_result.diagnostics
+                        ),
+                    ),
                 )
                 # As for a canonical review, only this call's own dispatch
                 # has physical counts. A recovered response reports none.
@@ -3068,6 +3097,7 @@ def _gate_result(
                 completion.artifacts,
                 resolved.config.root / resolved.snapshot.workspace,
                 run_id=run_id,
+                refused=_refused_launch(completion, prepared),
             ),
             exit_code=decision.exit_code,
             diagnostics=diagnostics,
@@ -3137,9 +3167,12 @@ def _failed_run_error(
     workspace: Path,
     *,
     run_id: str | None,
+    refused: PreparedGateRun | None = None,
 ) -> HeddleError:
     """A failed gate run's error: its typed reason and failure-guide remedy,
-    the same in standalone and batch output."""
+    the same in standalone and batch output. A run that stopped before any
+    provider started reports the logical delivery it refused, without
+    physical counts."""
     attempt = f" (run {run_id})" if run_id else ""
     return HeddleError(
         code="gate-not-converged",
@@ -3149,7 +3182,21 @@ def _failed_run_error(
         hint=_failure_guidance_hint(
             failure_reason.partition(":")[0], artifacts, workspace
         ),
+        details=(
+            {"delivery": {**delivery_projection(refused), "route": "refused"}}
+            if refused is not None
+            else {}
+        ),
     )
+
+
+def _refused_launch(
+    outcome: GateOutcome, prepared: PreparedGateRun
+) -> PreparedGateRun | None:
+    """The preparation a failed run refused, when no provider was started."""
+    if isinstance(outcome, GateEngineFailure) and outcome.undispatched:
+        return prepared
+    return None
 
 
 def _failure_guidance_hint(

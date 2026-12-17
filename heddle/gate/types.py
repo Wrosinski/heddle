@@ -148,6 +148,9 @@ class GateEngineFailure:
     interrupted_invocation: ReviewInvocation | None = None
     interrupted_basis_manifest: SourceEvidence | None = None
     interrupted_explicit_axes: frozenset[str] = frozenset()
+    # True only when this run is known to have started no provider. Never
+    # recorded: a recovered or unconfirmed launch keeps the default.
+    undispatched: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.gate_exit == 0:

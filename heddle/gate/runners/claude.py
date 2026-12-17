@@ -234,18 +234,16 @@ def execute_claude(
                 or terminals[0].get("is_error") is not False
             ):
                 failure_reason = FailureReason.EXECUTION_FAILURE
-            elif access:
-                pass  # A response after unauthorized access is never kept.
             elif not isinstance(terminals[0].get("structured_output"), dict):
-                if prepared.assignment_id is not None:
+                if prepared.assignment_id is None:
+                    failure_reason = FailureReason.INVALID_OUTPUT_STRUCTURE
+                elif not access:
                     response_warning = (
                         "completed provider response has no native object"
                     )
                     response_channel = "claude.result-event"
                     # The exact event stream remains the authority; do not replace
                     # a missing structured channel with unrelated assistant prose.
-                else:
-                    failure_reason = FailureReason.INVALID_OUTPUT_STRUCTURE
             else:
                 try:
                     raw = canonical_json(
@@ -261,11 +259,12 @@ def execute_claude(
                             paths.log,
                             "NativeContentError: review content exceeds byte limit",
                         )
-                    else:
+                    elif not access:
+                        # A response after unauthorized access is never kept.
                         paths.last_message.write_bytes(raw)
         if access:
             # The `reviews/` rule outranks the lane's own classification,
-            # which stays a cause.
+            # which stays a cause. Its content checks still ran above.
             if failure_reason is not None:
                 other_failures = (failure_reason,)
             failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS

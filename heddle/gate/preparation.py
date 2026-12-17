@@ -1216,11 +1216,13 @@ _PROPOSAL_END = re.compile(r"#{1,3} ")
 # comma-delimited list of IDs, optionally possessive, between any opening and
 # closing punctuation. Every part of the word must belong to that grammar, so
 # no ID is read from inside a URL, an email address or a path. Words end at
-# whitespace and at the pipes of a compact table row, which plain CommonMark
-# keeps as paragraph text. En and em dashes also end words, except within a
-# word that holds a URL, a path or an email address, which stays whole.
-_WORD_BREAK = re.compile(r"[\s|]+")
+# whitespace. Table cells are the parser's, so a pipe in text, escaped or not,
+# is part of a word. En and em dashes also end words within an unspaced run,
+# but a URL or path runs to the next space and an email address's local part
+# can span dashes, so neither yields a word.
+_WORD_BREAK = re.compile(r"\s+")
 _DASH = re.compile(r"[\u2013\u2014]+")
+_EMAIL = re.compile(r"\w@")
 _DECISION = re.compile(r"D[0-9]+")
 _DECISION_CITATION = re.compile(
     r"[(\[\"'“‘]*(D[0-9]+(?:[/,]D[0-9]+)*)(?:['’]s)?[)\]\"'”’.,;:!?]*"
@@ -1322,15 +1324,19 @@ def _inline_grants(
 
 
 def _prose_words(prose: str) -> Iterator[str]:
-    """Each word of ``prose``. A dash joins the parts of a word that holds a
-    URL, a path or an email address, so none of its parts is a word."""
-    for word in _WORD_BREAK.split(prose):
-        parts = _DASH.split(word)
-        if not any(
-            ("/" in part or "@" in part) and not _DECISION_CITATION.fullmatch(part)
-            for part in parts
-        ):
-            yield from parts
+    """Each word of ``prose`` that can be a citation.
+
+    In an unspaced run split at dashes, prose before a URL or path stays a
+    word, as in D7—read/write, but the URL or path and what follows it are
+    data, as in docs/file–D96. A run holding an email address is data whole.
+    """
+    for run in _WORD_BREAK.split(prose):
+        if _EMAIL.search(run):
+            continue
+        for word in _DASH.split(run):
+            if "/" in word and not _DECISION_CITATION.fullmatch(word):
+                break
+            yield word
 
 
 def _local_reference(href: str, plan: str) -> tuple[str, str] | None:
@@ -1367,10 +1373,12 @@ def _local_reference(href: str, plan: str) -> tuple[str, str] | None:
 
 @cache
 def _commonmark() -> MarkdownIt:
-    """The shared CommonMark parser, loaded only when a proposal is read."""
+    """The citation parser, loaded only when a proposal is read: CommonMark
+    with its built-in table rule, so each actual cell is its own inline run
+    and an escaped pipe stays literal text within its cell."""
     from markdown_it import MarkdownIt
 
-    return MarkdownIt("commonmark")
+    return MarkdownIt("commonmark").enable("table")
 
 
 def _review_basis_records(

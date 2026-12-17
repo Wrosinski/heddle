@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -478,14 +478,36 @@ def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
             raise ValueError(f"{label} changed ({path.name})")
 
 
+# A staged launch file: its path, its planned bytes and the label a failure names.
+type StagedInput = tuple[Path, bytes, str]
+
+
+def staged_input_failures(inputs: Iterable[StagedInput]) -> list[str]:
+    """Check each staged file on its own and name every one that differs."""
+    failures: list[str] = []
+    for path, expected, label in inputs:
+        try:
+            verify_staged_input(path, expected, label)
+        except ValueError as error:
+            failures.append(str(error))
+        except OSError as error:
+            failures.append(f"{label} ({path.name}): {error.strerror or error}")
+    return failures
+
+
 def verify_optional_reports(
-    paths: GatePaths, prepared: PreparedGateRun, *, staged: bool = True
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    *,
+    staged: bool = True,
+    pointers: Iterable[StagedInput] = (),
 ) -> None:
     """Compare every piece and pointer with its frozen source, including unread ones.
 
     Each expected name is checked on its own against the frozen bytes, never
     through another file's contents, so one failure names every damaged or
-    missing file. An unsafe directory or a changed staged prompt stops first.
+    missing file: the staged prompt, a lane's ``pointers`` and each private
+    file. Only an unsafe private directory stops first.
     """
     if prepared.optional_root_offset is None:
         return
@@ -493,11 +515,10 @@ def verify_optional_reports(
         optional_report_operation(),
         open_report_directory(paths.temp_dir) as directory,
     ):
-        if staged:
-            verify_staged_input(
-                paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"
-            )
-        failures: list[str] = []
+        prompt: tuple[StagedInput, ...] = (
+            (paths.prompt, prepared.transport.stdin.encode(), "staged review prompt"),
+        )
+        failures = staged_input_failures((*(prompt if staged else ()), *pointers))
         for source, name, data in _private_files(prepared):
             try:
                 with open_report_file(directory, name) as stream:
