@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
@@ -147,7 +148,8 @@ def audited_result(
     derived artifact can hide it. ``classify`` receives the verdict. When it
     or the stream fails after access, access stays the primary cause, the
     provider's own ending and this failure follow it, and the gate log keeps
-    the failure's message. Without access the failure is raised unchanged.
+    the failure's message if it can be written. Without access the failure
+    is raised unchanged.
 
     A stream that failed after its bytes were read, with access, is still
     classified from those bytes, which access keeps from counting, so the
@@ -159,12 +161,12 @@ def audited_result(
         if fault is not None:
             if not access:
                 raise fault
-            append_log(paths.log, f"PostRunError: {type(fault).__name__}: {fault}")
+            _note_post_run(paths, fault)
         result = classify(access)
     except Exception as error:
         if not access:
             raise
-        append_log(paths.log, f"PostRunError: {type(error).__name__}: {error}")
+        _note_post_run(paths, error)
     else:
         if fault is None:
             return result
@@ -199,3 +201,11 @@ def audited_result(
             FailureReason.EXECUTION_FAILURE,
         ),
     )
+
+
+def _note_post_run(paths: GatePaths, error: BaseException) -> None:
+    """Log a failure that follows established access. The result already
+    records it as ``EXECUTION_FAILURE``, so a gate log that cannot take the
+    line, even persistently, never costs the access verdict."""
+    with suppress(OSError):
+        append_log(paths.log, f"PostRunError: {type(error).__name__}: {error}")

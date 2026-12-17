@@ -77,3 +77,140 @@ def test_ac12_controls(tmp_path, monkeypatch, case):
 def test_ac13_trial_admission(tmp_path, monkeypatch, case):
     denied = cases.admission(tmp_path, monkeypatch, CLI, _events, case)
     assert not denied["credited"]
+
+
+def _numbered(root, reads, answer):
+    from tests.review_session_trial_helpers import render_numbered
+
+    for event in _events(root, reads, answer):
+        if event["type"] == "user":
+            block = event["message"]["content"][0]
+            key = block["tool_use_id"]
+            if key != "other":
+                read = reads[int(key.split("_")[1]) - 1]
+                if not read.metadata() and read.action not in {
+                    "13-unknown",
+                    "bad-numbering",
+                    "clipping-notice",
+                }:
+                    start = 21 if read.action == "last-twenty" else 1
+                    text = render_numbered(read.body, start)
+                    if read.action == "text-block":
+                        block["content"][0]["text"] = text
+                    else:
+                        block["content"] = text
+        yield event
+
+
+@pytest.mark.parametrize("case", CONTROLS)
+def test_ac12_numbered(tmp_path, monkeypatch, case):
+    cases.control(tmp_path, monkeypatch, CLI, _numbered, case, CONTROLS[case])
+
+
+def _change_stream(args, change):
+    import json
+
+    raw = args["execution"].raw_out_path
+    events = [json.loads(line) for line in raw.read_bytes().splitlines()]
+    change(events)
+    raw.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+
+def test_ac12_numbered_missing_empty_field(tmp_path, monkeypatch):
+    args = cases.attempt(tmp_path, monkeypatch, CLI, _numbered, "01-whole")
+
+    def shorten(events):
+        result = events[4]["message"]["content"][0]
+        assert result["content"].endswith("\n41\t")
+        result["content"] = result["content"][:-4]
+
+    _change_stream(args, shorten)
+    verdict = cases.evaluate(args)
+    assert not verdict["credited"] and verdict["pieces"][1]["gaps"] == [[879, 880]]
+
+
+@pytest.mark.parametrize("shape", ["unknown", "container", "block", "not-dict"])
+def test_ac13_unrecognized_claude_operations(tmp_path, monkeypatch, shape):
+    args = cases.attempt(tmp_path, monkeypatch, CLI, _numbered, "01-whole")
+    path = args["targets"][1][0]
+    call = dict(
+        type="tool_use",
+        id="write",
+        name="Write",
+        input=dict(file_path=str(path), content="x"),
+    )
+    bad = dict(type="assistant", message=dict(role="assistant", content=call))
+    if shape == "unknown":
+        bad = dict(type="mystery")
+    elif shape == "block":
+        bad["message"]["content"] = [dict(call, type="unknown_operation")]
+    elif shape == "not-dict":
+        bad["message"]["content"] = [False]
+    _change_stream(args, lambda events: events.insert(-1, bad))
+    verdict = cases.evaluate(args)
+    assert not verdict["credited"] and verdict["outcome"] == "insufficient"
+    assert any("stream:" in f for f in verdict["failures"])
+
+
+@pytest.mark.parametrize("together", [False, True])
+@pytest.mark.parametrize("whole_pair", [False, True])
+def test_ac12_delayed_read_keeps_its_own_result(
+    tmp_path, monkeypatch, together, whole_pair
+):
+    """A is whole upstream. Its own downstream return decides its credit."""
+    from copy import deepcopy
+
+    args = cases.attempt(tmp_path, monkeypatch, CLI, _events, "01-whole")
+    first, (path, data), last = args["downstream"]
+
+    def reorder(events):
+        call, returned = events[3:5]
+        second = deepcopy(call)
+        second["message"]["content"][0]["id"] = "extra"
+        result = deepcopy(returned)
+        block = result["message"]["content"][0]
+        block.update(tool_use_id="extra", content=data[:440].decode())
+        events[3:5] = [call, second, result]
+        if together:
+            result["message"]["content"].extend(returned["message"]["content"])
+        else:
+            events.insert(6, returned)
+
+    _change_stream(args, reorder)
+    a, b = (data, data[:440]) if whole_pair else (data[:440], data)
+    args["downstream"] = (first, (path, a), (path, b), last)
+    verdict = cases.evaluate(args)
+    assert verdict["credited"] is whole_pair
+    assert verdict["pieces"][1]["missing"] == ([] if whole_pair else [[0, 880]])
+
+
+def test_ac11_disabled_source_cannot_establish_delivery():
+    from tests.review_session_trial_helpers import summarize_series
+
+    _, sample, _, _ = next(cases._series_inputs(CLI))
+    sample["checks"][1]["status"] = "downstream"
+    sample["checks"][2]["status"] = "absent"
+    verdict = summarize_series(**sample)
+    assert verdict["outcome"] == "pending" and not verdict["credited"]
+    assert verdict["reasons"]
+
+
+def test_ac13_quiet_events_cannot_hide_a_message(tmp_path, monkeypatch):
+    args = cases.attempt(tmp_path, monkeypatch, CLI, _numbered, "01-whole")
+    quiet = [
+        dict(type="rate_limit_event", rate_limit_info={"status": "allowed"}),
+        dict(
+            type="system",
+            subtype="thinking_tokens",
+            estimated_tokens=12,
+            estimated_tokens_delta=3,
+        ),
+    ]
+
+    def with_metadata(events):
+        events[1:1] = quiet
+
+    _change_stream(args, with_metadata)
+    assert cases.evaluate(args)["credited"]
+    _change_stream(args, lambda events: events[1].update(message=events[3]["message"]))
+    assert not cases.evaluate(args)["credited"]

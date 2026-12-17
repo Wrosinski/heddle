@@ -600,7 +600,9 @@ NAMED_REVIEWS_ACCESS: dict[str, Callable[[ReviewLayout], list[ClaudeStep]]] = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(NAMED_REVIEWS_ACCESS))
+@pytest.mark.parametrize(
+    "case", [*sorted(NAMED_REVIEWS_ACCESS), "read-log-fault", "permanent-log-fault"]
+)
 def test_ac21_named_reviews_access_fails_on_the_claude_lane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -612,11 +614,39 @@ def test_ac21_named_reviews_access_fails_on_the_claude_lane(
     """
     monkeypatch.setenv("HOME", str(tmp_path))
     layout = _review_layout(tmp_path)
-    stream = ClaudeStream(layout, NAMED_REVIEWS_ACCESS[case](layout))
+    failure = case.endswith("-log-fault")
+    launches = []
+    if failure:
+        from heddle.gate.runners import claude, structured
 
+        original = claude.append_log
+        raw = _layout_paths(layout).raw_out
+
+        def faulty(log, text):
+            if text.startswith("ClaudeCmd:"):
+                launches.append("start")
+            elif raw.exists() and (
+                "fault" not in launches or case == "permanent-log-fault"
+            ):
+                launches.append("fault")
+                raise OSError("post-stream diagnostic failure")
+            original(log, text)
+
+        monkeypatch.setattr(claude, "append_log", faulty)
+        monkeypatch.setattr(structured, "append_log", faulty)
+    stream = ClaudeStream(
+        layout, NAMED_REVIEWS_ACCESS["read-tool" if failure else case](layout)
+    )
     result, _ = _run_claude_stream(tmp_path, monkeypatch, stream)
-
     _assert_out_of_scope(result, case)
+    if failure:
+        from heddle.gate.types import FailureReason
+
+        assert FailureReason.EXECUTION_FAILURE in result.other_failures
+        assert launches[:2] == ["start", "fault"] and launches.count("start") == 1
+        assert (
+            len(launches) > 2 if case == "permanent-log-fault" else len(launches) == 2
+        )
 
 
 SHOWN_REVIEWS_ENTRIES: dict[str, Callable[[ReviewLayout], list[ClaudeStep]]] = {

@@ -15,6 +15,7 @@ import re
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 
 CONTROL = "30cd5891f2cfa0ab"
@@ -97,8 +98,9 @@ class _Piece:
     path: Path
     key: Path
     body: bytes
-    # (terminal event position, kind, value): kind is whole or range with a
-    # byte window, short with the reported byte total, or unknown.
+    # (order, kind, value), in Antigravity's terminal event order or Claude
+    # Code's call order: kind is whole or range with a byte window, short
+    # with the reported byte total, or unknown.
     returns: list[tuple[int, str, object]] = field(default_factory=list)
     unresolved: str | None = None
     # Ordered model-side returns for this path; None without a channel.
@@ -142,6 +144,9 @@ def evaluate_trial(
     reads lacking only a channel, is a limitation. `effort` and `route` are
     recorded as supplied: the stream shows neither. A Claude Code stream
     shows its model, version and directory only in an optional init event.
+    Its returns pair with the independent ones in call order. In a trusted
+    Claude Code attempt, a piece whose one return is a strict prefix also
+    reports that observed `tool_prefix` by size and digest, for no credit.
     """
     readers = {"antigravity": _read_antigravity, "claude": _read_claude}
     if cli not in readers:
@@ -180,17 +185,18 @@ def evaluate_trial(
         if status == "unobserved":
             unobserved.add(why)
         credited = status == "complete" and not untrusted
-        rows.append(
-            dict(
-                path=str(piece.path),
-                bytes=len(piece.body),
-                lines=len(piece.body.splitlines()),
-                status=status,
-                credited=credited,
-                missing=[] if credited else [[0, len(piece.body)]],
-                gaps=gaps,
-            )
+        row = dict(
+            path=str(piece.path),
+            bytes=len(piece.body),
+            lines=len(piece.body.splitlines()),
+            status=status,
+            credited=credited,
+            missing=[] if credited else [[0, len(piece.body)]],
+            gaps=gaps,
         )
+        if cli == "claude" and not untrusted:
+            row.update(_tool_prefix(piece))
+        rows.append(row)
     statuses = {row["status"] for row in rows}
     if not failures:
         outcome = "demonstrated"
@@ -218,6 +224,18 @@ def evaluate_trial(
         failures=failures,
         pieces=rows,
     )
+
+
+def _tool_prefix(piece: _Piece) -> dict:
+    """The strict prefix the piece's one unambiguous tool return showed, by
+    size and digest, or nothing."""
+    if piece.unresolved or len(piece.returns) != 1:
+        return {}
+    _, kind, value = piece.returns[0]
+    if kind != "range" or value[0] != 0 or not 0 < value[1] < len(piece.body):
+        return {}
+    shown = piece.body[: value[1]]
+    return dict(tool_prefix=dict(bytes=len(shown), sha256=sha256(shown).hexdigest()))
 
 
 def _pieces(targets: Sequence[tuple[Path, bytes]]) -> list[_Piece]:
@@ -567,6 +585,22 @@ _BASH_INPUTS = frozenset({"command", "description"})
 _READ_WINDOW = frozenset({"offset", "limit"})
 _TAB_FIELD = re.compile(r"([0-9]+)\t")
 _ARROW_LINE = re.compile(r" *([0-9]+)→")
+# A trial stream's only quiet messages: each role's known content blocks.
+# Its other quiet events are one init and the final result.
+_CLAUDE_BLOCKS = {
+    "assistant": frozenset({"text", "thinking", "redacted_thinking", "tool_use"}),
+    "user": frozenset({"tool_result"}),
+}
+# Quiet metadata events: (type, subtype) and every field but the optional
+# _QUIET_EXTRA. Any other field, such as a message, makes one unknown.
+_CLAUDE_QUIET = (
+    (("rate_limit_event", None), frozenset({"type", "rate_limit_info"})),
+    (
+        ("system", "thinking_tokens"),
+        frozenset({"type", "subtype", "estimated_tokens", "estimated_tokens_delta"}),
+    ),
+)
+_QUIET_EXTRA = frozenset({"session_id", "uuid", "written_at"})
 
 
 def render_numbered(data: bytes, start: int = 1) -> str:
@@ -605,11 +639,10 @@ def _read_claude(pieces, cwd, execution, model, version, access):
     tool_result answering it. Return causes as _read_antigravity does.
 
     An init event, which an installed double may omit, must name this
-    directory and, where it states them, this model and version. Any
-    other tool, a delegated event or an unproven Bash command voids every
-    observation. A repeated tool_use ID or a second result for one call is
-    a conflict, and no read under it counts. A result answering no earlier
-    call is attributed to none.
+    directory and, where it states them, this model and version. Anything
+    _claude_faults finds voids every observation. A repeated tool_use ID
+    or a second result for one call is a conflict, and no read under it
+    counts. A result answering no earlier call is attributed to none.
     """
     from heddle.gate.runners.structured import read_native_stream
     from heddle.gate.types import FailureReason
@@ -661,10 +694,9 @@ def _read_claude(pieces, cwd, execution, model, version, access):
     ) != ("success", False):
         causes["terminal"] = "terminal: no single final successful result"
 
+    void += _claude_faults(events)
     calls, by_id, conflicts = [], {}, set()
     for position, event in enumerate(events):
-        if event.get("parent_tool_use_id") is not None:
-            void.append(f"stream: event {position} belongs to a delegated task")
         message = event.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         for block in content if isinstance(content, list) else ():
@@ -673,8 +705,6 @@ def _read_claude(pieces, cwd, execution, model, version, access):
             kind, key = block.get("type"), block.get("id")
             if event.get("type") == "assistant" and kind == "tool_use":
                 name, inputs = block.get("name"), block.get("input")
-                if not _claude_unchanging(name, inputs):
-                    void.append(f"stream: a {name!r} call may change any piece")
                 call = dict(name=name, inputs=inputs, results=[], ambiguous=False)
                 calls.append(call)
                 if not isinstance(key, str) or not key:
@@ -694,15 +724,14 @@ def _read_claude(pieces, cwd, execution, model, version, access):
                     if len(call["results"]) > 1:
                         conflicts.add(key)
                         call["ambiguous"] = True
-            elif isinstance(kind, str) and kind.endswith("tool_use"):
-                void.append(f"stream: an unrecognized {kind!r} call")
     if conflicts:
         named = ", ".join(sorted(conflicts))
         causes["conflict"] = f"conflict: tool_use IDs {named} pair ambiguously"
 
     launch = Path(os.path.normpath(cwd))
     by_key = {piece.key: piece for piece in pieces}
-    for call in calls:
+    # Each return keeps its call's place, however late or together results come.
+    for order, call in enumerate(calls):
         inputs = call["inputs"]
         if call["name"] != "Read" or not isinstance(inputs, dict):
             continue
@@ -714,7 +743,7 @@ def _read_claude(pieces, cwd, execution, model, version, access):
         elif not call["results"]:
             piece.unresolved = "a Read call has no paired result"
         else:
-            position, result = call["results"][0]
+            _, result = call["results"][0]
             failed = result.get("is_error", False)
             if failed is True:
                 continue  # A failed read returns nothing.
@@ -723,10 +752,53 @@ def _read_claude(pieces, cwd, execution, model, version, access):
                 if failed is False
                 else ("unknown", "a malformed error flag")
             )
-            piece.returns.append((position, kind, value))
+            piece.returns.append((order, kind, value))
     if void:
         causes["void"] = list(dict.fromkeys(void))
     return causes
+
+
+def _claude_faults(events) -> list[str]:
+    """What voids a Claude Code stream beyond its terminal checks: an event
+    other than the init, a result, an exact quiet metadata event or an
+    assistant or user message; a
+    delegated event; a message that is not a list of its role's known
+    blocks; and a call that may change a piece."""
+    faults = []
+    for position, event in enumerate(events):
+        kind = event.get("type")
+        if event.get("parent_tool_use_id") is not None:
+            faults.append(f"stream: event {position} belongs to a delegated task")
+        shape = (kind, event.get("subtype"))
+        if kind == "result" or shape == ("system", "init"):
+            continue
+        if any(
+            shape == quiet and set(event) - _QUIET_EXTRA == fields
+            for quiet, fields in _CLAUDE_QUIET
+        ):
+            continue
+        known = _CLAUDE_BLOCKS.get(kind) if isinstance(kind, str) else None
+        message = event.get("message")
+        if known is None:
+            faults.append(f"stream: event {position} is unrecognized")
+        elif not (
+            isinstance(message, dict)
+            and message.get("role") == kind
+            and isinstance(message.get("content"), list)
+        ):
+            faults.append(f"stream: event {position} holds a malformed message")
+        else:
+            for block in message["content"]:
+                name = block.get("type") if isinstance(block, dict) else None
+                if not isinstance(name, str) or name not in known:
+                    faults.append(f"stream: event {position} holds an unknown block")
+                elif name == "tool_use" and not _claude_unchanging(
+                    block.get("name"), block.get("input")
+                ):
+                    faults.append(
+                        f"stream: a {block.get('name')!r} call may change any piece"
+                    )
+    return faults
 
 
 def _claude_unchanging(name: object, inputs: object) -> bool:
@@ -817,10 +889,13 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
     request: a shorter prefix stays short. A failed Read shows nothing;
     evaluate_trial confirms a skip from the events. Only index entries of
     the stream's session whose message ID is a reply in the stream are
-    opened, by name inside `capture` alone. Each must carry the launch
-    model, its response's ID and the exact prompt in a user message. Every
-    result needs such a request whose Read matches the stream's call, and
-    repeats must agree. Any other case raises CaptureCheck with the check.
+    opened, by name inside `capture` alone. The response must be that
+    successful assistant message of the launch model. The request must
+    carry the launch model, the exact prompt in a user message and exactly
+    the stream's calls before that reply, in order and of the same
+    identity, each with its one result if the stream had returned it by
+    then. Every target Read needs such a later reply, and repeats must
+    agree. Any other case raises CaptureCheck with the check.
     """
     if cli != "claude":
         raise NotImplementedError(f"no {cli} request capture before its milestone")
@@ -832,7 +907,7 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
     ):
         raise CaptureCheck("channel")
     by_key = {piece.key: piece for piece in _pieces(targets)}
-    session, model, replies, reads = _claude_launch(execution, by_key)
+    session, model, replies, calls, results, reads = _claude_launch(execution, by_key)
     found: dict[str, list[bytes | None]] = {key: [] for key in reads}
     try:
         directory = os.open(capture, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -860,7 +935,12 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
             ):
                 raise CaptureCheck("capture file")
             response = _capture_json(directory, answer)
-            if not isinstance(response, dict) or response.get("id") != reply:
+            if not isinstance(response, dict) or (
+                response.get("type"),
+                response.get("role"),
+                response.get("id"),
+                response.get("model"),
+            ) != ("message", "assistant", reply, model):
                 raise CaptureCheck("response")
             request = _capture_json(directory, asked)
             if not isinstance(request, dict) or request.get("model") != model:
@@ -868,8 +948,18 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
             messages = request.get("messages")
             if not _carries(messages, prompt):
                 raise CaptureCheck("launch")
-            for key, (piece, inputs, failed) in reads.items():
-                result = _request_result(messages, key, inputs)
+            # The request answers the stream exactly as it stood before
+            # this reply, never a reply that issued or preceded a result.
+            at = replies[reply]
+            carried = _request_calls(messages, calls)
+            if list(carried) != [key for key in calls if calls[key][0] < at]:
+                raise CaptureCheck("order")
+            if {key for key in carried if carried[key] is not None} != {
+                key for key in results if results[key][0] < at
+            }:
+                raise CaptureCheck("pairing")
+            for key, (piece, inputs) in reads.items():
+                result, failed = carried.get(key), results[key][1]
                 if result is None:
                     continue
                 if _failed(result) is not failed:
@@ -880,7 +970,7 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
     finally:
         os.close(directory)
     observed = []
-    for key, (piece, _, _) in reads.items():
+    for key, (piece, _) in reads.items():
         if not found[key]:
             raise CaptureCheck("coverage")
         if any(data != found[key][0] for data in found[key]):
@@ -891,7 +981,10 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
 
 
 def _claude_launch(execution, by_key):
-    """The session, model, replies and target Reads of a successful stream."""
+    """A successful, recognized stream with its init: its session and model,
+    each reply's first position, each call's position and block, each
+    result's position and error flag, and the target Reads, all in order.
+    Every Read names an exact absolute path."""
     from heddle.gate.runners.structured import read_native_stream
 
     if getattr(execution, "cli_exit", None) != 0:
@@ -903,7 +996,7 @@ def _claude_launch(execution, by_key):
         events = stream.parse().events
     except (OSError, ValueError, UnicodeError):
         raise CaptureCheck("stream") from None
-    if not events:
+    if not events or _claude_faults(events):
         raise CaptureCheck("stream")
     sessions = [event["session_id"] for event in events if "session_id" in event]
     session = sessions[0] if sessions else None
@@ -925,47 +1018,48 @@ def _claude_launch(execution, by_key):
         len(events) - 1
     ] or (last.get("subtype"), last.get("is_error")) != ("success", False):
         raise CaptureCheck("terminal")
-    replies, calls, flags = set(), {}, {}
-    for event in events:
+    replies, calls, results = {}, {}, {}
+    for position, event in enumerate(events):
         kind, message = event.get("type"), event.get("message")
-        if event.get("parent_tool_use_id") is not None or not isinstance(message, dict):
-            continue
+        if kind not in {"assistant", "user"}:
+            continue  # _claude_faults admits only the init and the result.
         if kind == "assistant" and isinstance(message.get("id"), str):
-            replies.add(message["id"])
-        content = message.get("content")
-        for block in content if isinstance(content, list) else ():
-            if not isinstance(block, dict):
-                continue
-            if kind == "assistant" and block.get("type") == "tool_use":
+            replies.setdefault(message["id"], position)
+        for block in message["content"]:
+            if block["type"] == "tool_use":
                 key = block.get("id")
                 if not isinstance(key, str) or not key or key in calls:
                     raise CaptureCheck("tool id")
-                calls[key] = block
-            elif kind == "user" and block.get("type") == "tool_result":
+                calls[key] = (position, block)
+            elif block["type"] == "tool_result":
                 key = block.get("tool_use_id")
-                if isinstance(key, str):
-                    flags.setdefault(key, []).append(_failed(block))
+                if not isinstance(key, str) or key not in calls or key in results:
+                    raise CaptureCheck("pairing")
+                results[key] = (position, _failed(block))
     reads = {}
-    for key, block in calls.items():
+    for key, (_, block) in calls.items():
         inputs = block.get("input")
-        if block.get("name") != "Read" or not isinstance(inputs, dict):
+        if block.get("name") != "Read":
             continue
-        path = inputs.get("file_path")
-        exact = isinstance(path, str) and os.path.isabs(path)
-        piece = (
-            by_key.get(Path(path)) if exact and os.path.normpath(path) == path else None
-        )
+        path = inputs.get("file_path") if isinstance(inputs, dict) else None
+        if not (
+            isinstance(path, str)
+            and os.path.isabs(path)
+            and os.path.normpath(path) == path
+        ):
+            raise CaptureCheck("read path")
+        piece = by_key.get(Path(path))
         if piece is None:
             continue
-        if len(flags.get(key, ())) != 1:
+        if key not in results:
             raise CaptureCheck("pairing")
         if not set(inputs) - {"file_path"} <= _READ_WINDOW or not all(
             type(inputs[name]) is int and inputs[name] >= 1
             for name in set(inputs) & _READ_WINDOW
         ):
             raise CaptureCheck("read window")
-        reads[key] = (piece, inputs, flags[key][0])
-    return session, models[0], replies, reads
+        reads[key] = (piece, inputs)
+    return session, models[0], replies, calls, results, reads
 
 
 def _capture_name(capture, value: object) -> str:
@@ -1022,33 +1116,39 @@ def _carries(messages: object, prompt: str) -> bool:
     return False
 
 
-def _request_result(messages: list, key: str, inputs: dict) -> dict | None:
-    """The one user tool_result answering the request's one assistant Read
-    `key` of exactly `inputs`, or None if the request does not carry it."""
-    uses, results = [], []
-    for position, message in enumerate(messages):
+def _request_calls(messages: list, calls: dict) -> dict:
+    """Each tool call a request carries, in its order, with the one later
+    user tool_result answering it or None. Each is an assistant call the
+    stream made, with the same name and input."""
+    carried: dict[str, dict | None] = {}
+    for message in messages:
         role = message.get("role") if isinstance(message, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         for block in content if isinstance(content, list) else ():
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "tool_use" and block.get("id") == key:
-                uses.append((position, role, block))
-            elif block.get("type") == "tool_result" and block.get("tool_use_id") == key:
-                results.append((position, role, block))
-    if len(uses) > 1 or len(results) > 1:
-        raise CaptureCheck("pairing")
-    for _, role, block in uses:
-        if role != "assistant" or (block.get("name"), block.get("input")) != (
-            "Read",
-            inputs,
-        ):
-            raise CaptureCheck("read identity")
-    if not results:
-        return None
-    if not uses or results[0][1] != "user" or results[0][0] <= uses[0][0]:
-        raise CaptureCheck("pairing")
-    return results[0][2]
+            kind = block.get("type") if isinstance(block, dict) else None
+            if kind == "tool_use":
+                key = block.get("id")
+                native = calls.get(key) if isinstance(key, str) else None
+                if (
+                    native is None
+                    or role != "assistant"
+                    or key in carried
+                    or (block.get("name"), block.get("input"))
+                    != (native[1].get("name"), native[1].get("input"))
+                ):
+                    raise CaptureCheck("read identity")
+                carried[key] = None
+            elif kind == "tool_result":
+                key = block.get("tool_use_id")
+                if (
+                    role != "user"
+                    or not isinstance(key, str)
+                    or key not in carried
+                    or carried[key] is not None
+                ):
+                    raise CaptureCheck("pairing")
+                carried[key] = block
+    return carried
 
 
 def _failed(block: dict) -> bool:
@@ -1354,5 +1454,9 @@ def _channel_statuses(cli, checks, pending: list[str]) -> set[str]:
             pending.append(f"{source}: status {status!r} leaves the source unresolved")
         elif flag != expected:
             pending.append(f"{source}: disabled_by must be {expected!r}, not {flag!r}")
+        elif flag and status == "downstream":
+            # As qualification_evidence: a disabled source observes nothing,
+            # whatever any other source shows.
+            pending.append(f"{source}: disabled by {flag}, it cannot be downstream")
         statuses.add(status)
     return statuses

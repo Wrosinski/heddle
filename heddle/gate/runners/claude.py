@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -213,18 +214,17 @@ def execute_claude(
         )
     )
     stream = read_native_stream(paths.raw_out)
-    ambiguous = False
-
-    def reaches(events: list[dict[str, Any]]) -> bool:
-        nonlocal ambiguous
-        reached, ambiguous = _reaches_reviews(paths, events)
-        return reached
-
+    # The audit always finishes. A diagnostic it could not write is a fault
+    # after the read: with access it cannot hide the verdict, and without
+    # access it still fails the run.
+    reached, ambiguous, fault = _reaches_reviews(paths, stream.visible_events)
+    if fault is not None and stream.fault is None:
+        stream = replace(stream, fault=fault)
     return audited_result(
         paths,
         monitor,
         stream,
-        reaches,
+        lambda _: reached,
         lambda access: _claude_result(
             paths, prepared, monitor, stream, access, ambiguous
         ),
@@ -388,10 +388,12 @@ class _Claim:
 
 def _reaches_reviews(
     paths: GatePaths, events: list[dict[str, Any]]
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, OSError | None]:
     """Whether any tool call named or showed a path under the feature's
-    ``reviews/`` outside this run's temp directory, and whether any results
-    could not be attributed to their calls. Warnings go to the gate log.
+    ``reviews/`` outside this run's temp directory, whether any results
+    could not be attributed to their calls, and the first failure to write a
+    warning to the gate log. Such a failure never ends the audit early, so
+    the verdict it supports survives for the caller to classify.
 
     File tools resolve against Claude's process directory, this process's
     working directory. The ``Bash`` tool keeps its directory between calls,
@@ -409,6 +411,14 @@ def _reaches_reviews(
     call would read its output the same way, the same search from the same
     directory, are their results inspected together, once.
     """
+    faults: list[OSError] = []
+
+    def warn(message: str) -> None:
+        try:
+            append_log(paths.log, message)
+        except OSError as error:
+            faults.append(error)
+
     calls: list[tuple[str, dict[str, Any], _Claim]] = []
     # Each ID's latest claim, and the results that arrived before any call
     # with their ID, which the first such call takes.
@@ -453,7 +463,7 @@ def _reaches_reviews(
             and len(claim.names) == 1
             and (not received or len(shown) < len(received))
         ):
-            append_log(paths.log, unrecognized_warning("claude", name))
+            warn(unrecognized_warning("claude", name))
         if name == "Bash":
             command = inputs.get("command")
             text = command if isinstance(command, str) else None
@@ -496,11 +506,10 @@ def _reaches_reviews(
                 entries=output.splitlines() if listed and output else (),
             )
         if verdict.ambiguous:
-            append_log(paths.log, ambiguous_warning("claude", name))
+            warn(ambiguous_warning("claude", name))
         if verdict.named or verdict.observed:
             how = "named" if verdict.named else "showed"
-            append_log(
-                paths.log,
+            warn(
                 f"ReviewScope: out-of-scope access on the claude lane: a {name} "
                 f"call {how} a path under reviews/ outside the run temp directory",
             )
@@ -511,16 +520,14 @@ def _reaches_reviews(
         if first is None or any(
             source is None or source[0] != first[0] for source in claim.sources
         ):
-            append_log(
-                paths.log,
+            warn(
                 "ReviewScope: ambiguous results on the claude lane: "
                 f"{len(claim.names)} calls ({names}) shared one tool_use ID "
                 "while an earlier one still awaited a result, so none of their "
                 "results was inspected or attributed",
             )
             continue
-        append_log(
-            paths.log,
+        warn(
             "ReviewScope: ambiguous results on the claude lane: "
             f"{len(claim.names)} equivalent calls ({names}) shared one tool_use "
             "ID while an earlier one still awaited a result, so their results "
@@ -540,8 +547,7 @@ def _reaches_reviews(
             entries=output.splitlines() if command is None else (),
         )
         if verdict.observed:
-            append_log(
-                paths.log,
+            warn(
                 "ReviewScope: out-of-scope access on the claude lane: equivalent "
                 f"calls ({names}) showed a path under reviews/ outside the run "
                 "temp directory",
@@ -549,12 +555,11 @@ def _reaches_reviews(
             reached = True
     for received in unclaimed.values():
         for _ in received:
-            append_log(
-                paths.log,
+            warn(
                 "ReviewScope: a tool_result on the claude lane answers no "
                 "tool_use call; its shown entries were not inspected",
             )
-    return reached, bool(overlaps)
+    return reached, bool(overlaps), faults[0] if faults else None
 
 
 def _result_text(content: object) -> str | None:

@@ -341,6 +341,8 @@ def record_evaluation(report, targets, verdict, downstream):
                         "gaps",
                     )
                 },
+                # A Claude Code Read's observed strict prefix, by size and digest.
+                **{key: row[key] for key in ("tool_prefix",) if key in row},
             )
             for row in verdict["pieces"]
         ],
@@ -360,8 +362,10 @@ def classify_trial(report):
     Re-derive it piece by piece from the stored structural evidence, never
     from verdict labels alone. An unrelated failure is never an absent
     channel, a directed skip or a clipping. A short return needs an
-    independent channel or a stored history of that strict prefix. A Claude
-    Code structured final answer is neither a read nor a receipt source.
+    independent channel, with a stored history or a verified Claude Code
+    `tool_prefix` where the tool return itself was that strict prefix. A
+    Claude Code structured final answer is neither a read nor a receipt
+    source. A failed request check or inconsistent turns are never positive.
     Anything missing, malformed, contradictory or unresolved raises
     AssertionError, which leaves the case pending.
     """
@@ -387,6 +391,13 @@ def _classify(report):
     assert not report.get("diagnostic") and not report.get("cleanup_error"), (
         "an unrelated diagnostic or cleanup error"
     )
+    assert "failed_request_check" not in report, "a failed request check"
+    # Only Claude Code reports turns: observed within its bound, else none.
+    turns = report["turns"]
+    assert report["turns_observed"] is (turns is not None), "turns"
+    assert turns is None or (
+        cli == "claude" and type(turns) is int and 0 < turns <= 64
+    ), "turns"
     seconds = report["provider_seconds"]
     assert type(seconds) in {int, float} and 0 < seconds <= PROVIDER_SECONDS
     assert hexadecimal(report["output_sha256"], 64), "response digest"
@@ -486,6 +497,16 @@ def _classify(report):
         assert row["credited"] is (status == "complete")
         assert row["missing"] == ([] if status == "complete" else [[0, size]])
         statuses.append(status)
+        prefix = row.get("tool_prefix")
+        if prefix is not None:
+            # MR-4: Claude Code's one Read showed this strict prefix of the
+            # receipt-bound piece, holding its receipt. It is never credit.
+            assert cli == "claude" and status == "incomplete", "a misplaced prefix"
+            raw, code = known[j]
+            seen = prefix["bytes"]
+            assert set(prefix) == {"bytes", "sha256"} and type(seen) is int
+            assert 0 < seen < size and code in raw[:seen], "prefix extent"
+            assert prefix["sha256"] == digest(raw[:seen]), "prefix digest"
         if status == "complete":
             # Credit needs the independent channel and an exact upstream return.
             assert independent and upstream[j] in {"whole", None}, "unsupported"
@@ -515,14 +536,20 @@ def _classify(report):
                 all(0 <= a < b <= size for a, b in gaps)
                 and all(x[1] < y[0] for x, y in zip(gaps, gaps[1:], strict=False))
             ), "gaps"
-            if upstream[j] in {"whole", None}:
+            shortened = upstream[j]
+            if prefix is not None:
+                # A tool-side prefix counts only with its exact gap and the
+                # same model-side copy, checked below.
+                shortened = prefix["bytes"]
+                assert independent and gaps == [[shortened, size]], "prefix gaps"
+            if shortened in {"whole", None}:
                 # Only a channel after the tool can show a shortening that an
                 # exact upstream return lacks. A short summary cannot.
                 assert independent and why != "every tool return is partial", (
                     "a short summary with a complete stored rendering"
                 )
             else:
-                assert gaps in (None, [[upstream[j], size]]), "conflicting gaps"
+                assert gaps in (None, [[shortened, size]]), "conflicting gaps"
             if independent:
                 # The model-side copy is the contiguous part the gaps leave,
                 # shorter than the piece and holding its receipt.
@@ -715,6 +742,62 @@ def _uninherited(env):
     assert not inherited, f"inherited diagnostic settings: {', '.join(inherited)}"
 
 
+# Claude Code's managed settings, beside the user's and each project's.
+_MANAGED_SETTINGS = (Path("/etc/claude-code"), Path("/usr/share/claude-code"))
+
+
+def _settings_unchanged(home, cwd):
+    """Refuse D11 while any Claude Code settings file the launch could load
+    (user, managed, or project in `cwd` and its parents) could change its
+    diagnostics or cannot be read unambiguously. Only a count is shown."""
+    conflicts = _settings_conflicts(home, cwd)
+    assert not conflicts, f"{conflicts} Claude Code settings file(s) conflict"
+
+
+def _settings_conflicts(home, cwd):
+    names = ("settings.json", "settings.local.json")
+    files = [
+        folder / ".claude" / name
+        for folder in (home, cwd, *cwd.parents)
+        for name in names
+    ]
+    unclear = 0
+    for root in _MANAGED_SETTINGS:
+        files.append(root / "managed-settings.json")
+        drop_ins = root / "managed-settings.d"
+        if os.path.lexists(drop_ins):
+            try:
+                listed = sorted(os.listdir(drop_ins))
+            except OSError:
+                unclear += 1
+                continue
+            files += [drop_ins / name for name in listed if name.endswith(".json")]
+    return unclear + sum(not _settings_clear(path) for path in files)
+
+
+def _settings_clear(path):
+    """Whether a settings file is absent, or one JSON object without
+    duplicate keys, a diagnostic `env` variable or an OpenTelemetry or
+    telemetry key of its own."""
+
+    def unique(pairs):
+        if len({key for key, _ in pairs}) != len(pairs):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+
+    try:
+        settings = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    env = settings.get("env", {}) if isinstance(settings, dict) else None
+    return isinstance(env, dict) and not (
+        any(key.startswith(_DIAGNOSTIC_SETTINGS) for key in env)
+        or any("otel" in key.lower() or "telemetry" in key.lower() for key in settings)
+    )
+
+
 def _private_capture(capture, *outside):
     """D11 readiness: a fresh, empty, owner-only local directory that no
     path in `outside` contains."""
@@ -749,6 +832,9 @@ def one_launch(
         effective = check_command(cli, cmd, shutil.which(BIN[cli]), env)
         if capture is not None:
             _uninherited(effective)
+            # The launch directory exists only now. The cwd check below
+            # confirms it is the one these project settings belong to.
+            _settings_unchanged(Path(effective["HOME"]), Path.cwd())
         assert profile(cli, effective) == selected, "provider changed after admission"
         if cli in {"claude", "codex"}:
             flag = "--no-session-persistence" if cli == "claude" else "--ephemeral"
@@ -868,20 +954,46 @@ def finish_series(directory, cli, report, proof):
         assert series["untested"] == list(CASES[len(records) :])
 
 
+def _teardown(report, previous, finished, progress, cwd):
+    """Disarm the case alarm, end the heartbeat and restore `cwd`. Each duty
+    runs whatever the others did. A failure is kept by type only."""
+    for duty in (
+        lambda: signal.setitimer(signal.ITIMER_REAL, 0),
+        lambda: signal.signal(signal.SIGALRM, previous),
+        finished.set,
+        lambda: progress.join(timeout=2),
+        lambda: os.chdir(cwd),
+    ):
+        try:
+            duty()
+        except Exception as exc:
+            report.setdefault("cleanup_error", type(exc).__name__)
+
+
 def _finish(directory, report, temporary, start, token, capture):
-    stopped = stop_launch(None, token, min(start + 899, time.monotonic() + 20))
-    processes = not stopped["survivors"]
+    """Stop the launch, remove its request capture, then its tree, and save
+    the case. Each duty runs whatever the earlier ones did. A failure is
+    kept by type only and leaves the case pending for inspection."""
+    try:
+        stopped = stop_launch(None, token, min(start + 899, time.monotonic() + 20))
+        processes = not stopped["survivors"]
+    except Exception as exc:
+        report.setdefault("cleanup_error", type(exc).__name__)
+        processes = False
+    if not processes:
+        report.setdefault("cleanup_error", "unconfirmed process stop")
     if capture is not None:
-        # D11: raw request bodies never outlive the case, whatever happened.
+        # D11: raw request bodies never outlive the case. While a process
+        # may remain, a removed directory proves nothing.
         try:
             shutil.rmtree(capture)
-            report["diagnostic_cleanup"] = not os.path.lexists(capture)
         except OSError as exc:
-            report.update(diagnostic_cleanup=False, cleanup_error=type(exc).__name__)
+            report.setdefault("cleanup_error", type(exc).__name__)
+        report["diagnostic_cleanup"] = processes and not os.path.lexists(capture)
         if not report["diagnostic_cleanup"]:
-            _pending(report, "ambiguous", "unremoved request capture")
+            report.setdefault("cleanup_error", "unconfirmed capture removal")
     removed = False
-    if processes and report["status"] != "pending":
+    if not report.get("cleanup_error") and report["status"] != "pending":
         try:
             shutil.rmtree(temporary)
             removed = not temporary.exists()
@@ -889,11 +1001,13 @@ def _finish(directory, report, temporary, start, token, capture):
             report["cleanup_error"] = type(exc).__name__
     elapsed = time.monotonic() - start
     if (
-        not processes
+        report.get("cleanup_error")
         or elapsed > CASE_SECONDS
         or (report["status"] != "pending" and not removed)
     ):
-        _pending(report, "ambiguous", "unclean or over-budget live case")
+        # An earlier failure stays the named cause.
+        reason = report.get("diagnostic") or "unclean or over-budget live case"
+        _pending(report, "ambiguous", reason)
     report.update(
         elapsed=elapsed,
         process_cleanup=processes,
@@ -912,7 +1026,10 @@ def attempt(cli, case, temporary):
     assert stage in (*RETRIEVAL, *QUALIFY.values())
     captures = _captures(cli, stage)
     if captures:
+        # Before the claim: a known conflict spends no slot. The final
+        # dispatch checks again, with its launch directory.
         _uninherited(os.environ)
+        _settings_unchanged(Path(os.environ["HOME"]), Path(temporary).absolute())
     directory = EVIDENCE / stage
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     assert directory.resolve() == directory
@@ -969,12 +1086,10 @@ def attempt(cli, case, temporary):
         _pending(report, "timeout" if timeout else "ambiguous", type(exc).__name__)
         raise
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        finished.set()
-        progress.join(timeout=2)
-        os.chdir(cwd)
-        _finish(directory, report, temporary, start, token, capture)
+        try:
+            _teardown(report, previous, finished, progress, cwd)
+        finally:
+            _finish(directory, report, temporary, start, token, capture)
         if proof and case != "full":
             finish_series(directory, cli, report, proof)
     assert report["status"] != "pending", report.get("diagnostic", "missing result")

@@ -1991,6 +1991,9 @@ def test_ac11_harness_private_claude_capture_never_exported(
     from pathlib import Path
 
     cli = "claude"
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     _synthetic_stage(tmp_path, monkeypatch)
     monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m4")
     selected = dict(live.REVIEWERS[cli], version="v1")
@@ -2090,6 +2093,25 @@ def test_ac11_harness_private_claude_capture_never_exported(
                 settings.setenv(key, "invalid")
                 with pytest.raises(AssertionError):
                     launch()
+        if cli == "claude":
+            # A local project or user setting may turn on an exporter.
+            for folder in (home, host, base):
+                path = folder / ".claude/settings.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    json.dumps(
+                        {
+                            "env": {
+                                "OTEL_LOGS_EXPORTER": "otlp",
+                                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector.invalid",
+                            }
+                        }
+                    )
+                )
+                with pytest.raises(AssertionError):
+                    launch()
+                assert not calls
+                path.unlink()
         assert not calls
         launch()
         report.update(_claude_observation(selected, report["proof_id"]))
@@ -2255,6 +2277,36 @@ def test_ac11_private_claude_request_observer(tmp_path, skip):
     res.write_text(json.dumps(response))
     index.write_text(lines([entry]))
     assert check() == expected
+    # An error, the earlier response issuing the Reads, or an extra
+    # target found only in the captured request cannot establish delivery.
+    if skip:
+        hidden = dict(
+            type="tool_use",
+            name="Read",
+            id="extra",
+            input=dict(file_path=str(targets[1][0])),
+        )
+        calls.append(hidden)
+        results.append(
+            dict(type="tool_result", tool_use_id="extra", content=render(targets[1][1]))
+        )
+        req.write_text(json.dumps(payload))
+        with pytest.raises((AssertionError, ValueError)):
+            check()
+        calls.pop()
+        results.pop()
+        req.write_text(json.dumps(payload))
+    for other in (
+        dict(response, id="msg_reads"),
+        dict(type="error", id=response["id"], error={"type": "failed"}),
+        dict(response, model="different"),
+    ):
+        index.write_text(lines([dict(entry, message_id=other["id"])]))
+        res.write_text(json.dumps(other))
+        with pytest.raises((AssertionError, ValueError)):
+            check()
+    index.write_text(lines([entry]))
+    res.write_text(json.dumps(response))
     for changes in (
         dict(session_id="unrelated"),
         dict(message_id="not-this-reply"),
@@ -2286,3 +2338,145 @@ def test_ac11_private_claude_request_observer(tmp_path, skip):
     res.write_text(json.dumps(dict(response, id="wrong-message")))
     with pytest.raises((AssertionError, ValueError)):
         check()
+
+
+def test_ac11_observed_claude_prefix_survives_restart(tmp_path, monkeypatch):
+    from tests import review_session_trial_cases as cases
+    from tests.gate.test_review_session_claude import _numbered
+
+    cli = "claude"
+    profile = dict(live.REVIEWERS[cli], version=cases.VERSIONS[cli])
+    sample = _claude_observation(profile, "bound")
+    proof = {
+        k: sample[k]
+        for k in ("checks", "control_sources", "proof_reference", "profile")
+    }
+    proof.update(controls={str(n): True for n in range(1, 15)}, proof_sha256="b" * 64)
+    key = live._proof_id(proof)
+    live._write_once(tmp_path / "claude-channels.json", proof)
+    live.claim(tmp_path, "m4", cli, "full", profile, proof_id=key)
+    sample.update(
+        proof_id=key, diagnostic_cleanup=True, status="clipped", eligible=False
+    )
+    sample["measurement"].update(
+        observation="clipped", outcome="limitation", credited=False
+    )
+    codes = sample["receipts"][:-1]
+    monkeypatch.setattr(cases.trial, "RECEIPTS", codes)
+    monkeypatch.setattr(cases.trial, "CONTROL", sample["control"])
+
+    def pieces(directory, **kwargs):
+        directory.mkdir(parents=True, exist_ok=True)
+        targets = []
+        for i, code in enumerate(codes, 1):
+            p = directory / f"part-{i:02d}.txt"
+            body = _probe_bytes(i, 1024, code)
+            p.write_bytes(body)
+            targets.append((p, body))
+        return tuple(targets)
+
+    monkeypatch.setattr(cases.trial, "stage_targets", pieces)
+
+    def renderer(root, reads, answer):
+        from dataclasses import replace
+
+        reads[1] = replace(reads[1], body=reads[1].body[:718])
+        yield from _numbered(root, reads, answer)
+
+    args = cases.attempt(tmp_path / "adapter", monkeypatch, cli, renderer, "01-whole")
+    first, (path, data), last = args["downstream"]
+    args["downstream"] = (first, (path, data[:718]), last)
+    verdict = cases.evaluate(args)
+    assert verdict["outcome"] == "limitation" and not verdict["credited"]
+    assert verdict["pieces"][1]["gaps"] == [[718, 1024]]
+    live.record_evaluation(sample, args["targets"], verdict, args["downstream"])
+    assert live.classify_trial(sample) == "clipped"
+    live._write_once(tmp_path / "claude-full.json", sample)
+    assert live.read_case(tmp_path, cli, "full")["status"] == "clipped"
+    prefix = sample["evaluation"]["pieces"][1]["tool_prefix"]
+    assert prefix == dict(bytes=718, sha256=live.digest(data[:718]))
+    for changes in (dict(bytes=717), dict(sha256="c" * 64)):
+        old = prefix.copy()
+        prefix.update(changes)
+        with pytest.raises(AssertionError):
+            live.classify_trial(sample)
+        prefix.update(old)
+
+
+@pytest.mark.parametrize("fault", ["exception", "survivors"])
+def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, fault):
+    from tests.review_session_trial_helpers import CaptureCheck
+
+    cli = "claude"
+    _synthetic_stage(tmp_path, monkeypatch)
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m4")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in list(live.os.environ):
+        if name.startswith(live._DIAGNOSTIC_SETTINGS):
+            monkeypatch.delenv(name)
+    selected = dict(live.REVIEWERS[cli], version="v1")
+    monkeypatch.setattr(live, "profile", lambda *a: selected)
+    monkeypatch.setattr(live, "qualification_evidence", lambda *a: {"checks": []})
+
+    def broken(*args):
+        if fault == "exception":
+            raise OSError("no process list")
+        return {"survivors": [42]}
+
+    monkeypatch.setattr(live, "stop_launch", broken)
+    base = tmp_path / "case"
+    base.mkdir()
+    with (
+        pytest.raises(CaptureCheck, match="coverage"),
+        live.attempt(cli, "full", base) as (record, _, _, _, capture),
+    ):
+        (capture / "synthetic.request.json").write_text("private-body")
+        record["launches"] = 1
+        raise CaptureCheck("coverage")
+    assert not capture.exists()
+    saved = live.read_case(live.EVIDENCE / "m4", cli, "full")
+    assert saved["status"] == "pending" and saved["inspection_required"]
+    assert saved["diagnostic_cleanup"] is False and saved["process_cleanup"] is False
+    assert saved["cleanup_error"] and "private-body" not in json.dumps(saved)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [dict(failed_request_check="launch"), dict(turns=65), dict(turns_observed=False)],
+)
+def test_ac11_restart_checks_claude_turns_and_request_status(tmp_path, change):
+    cli = "claude"
+    profile = dict(live.REVIEWERS[cli], version="v1")
+    full = _claude_observation(profile, "bound")
+    proof = {
+        k: full[k] for k in ("checks", "control_sources", "proof_reference", "profile")
+    }
+    proof.update(controls={str(n): True for n in range(1, 15)}, proof_sha256="b" * 64)
+    key = live._proof_id(proof)
+    live._write_once(tmp_path / "claude-channels.json", proof)
+    full.update(proof_id=key, diagnostic_cleanup=True)
+    skip = _measured_probe("skip", "omitted", profile, key, independent=True)
+    skip.pop("history")
+    skip.update(
+        diagnostic_cleanup=True,
+        stage="m4",
+        trial_profile=full["trial_profile"],
+        checks=full["checks"],
+    )
+    skip["measurement"].update(skip["trial_profile"])
+    events = full["trace"]["events"]
+    names = ["part-01.txt", "part-03.txt"]
+    skip["trace"].update(
+        events=[events[0], *events[2:]], accessed=names, summary_only=[]
+    )
+    skip["observed_tool_calls"] = 3
+    for sample in (full, skip):
+        case = sample["case"]
+        live.claim(tmp_path, "m4", cli, case, profile, proof_id=key)
+        live._write_once(tmp_path / f"claude-{case}.json", sample)
+        assert live.read_case(tmp_path, cli, case)["status"] == sample["status"]
+    (tmp_path / "claude-full.json").write_text(json.dumps(dict(full, **change)))
+    assert live.read_case(tmp_path, cli, "full")["status"] == "pending"
+    with pytest.raises(AssertionError):
+        live.claim(tmp_path, "m4", cli, "300000-1", profile, proof_id=key)
+    assert not (tmp_path / "claude-300000-1.attempt").exists()
