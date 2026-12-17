@@ -20,7 +20,7 @@ CURRENT_INVENTORY: Path = (
     REPO_ROOT / "tests" / "fixtures" / "pytest-inventory-current.txt.gz.b64"
 )
 CURRENT_INVENTORY_SHA256 = (
-    "6fe582ee536c9fc84e5352f42fc6fbf58df0ffd7b5a17bd035c7dd2932780bb3"
+    "ff84c331915beb940cce6bd1065e68d2aa0b85cb398312173bcc65204dbec9ec"
 )
 
 COMPLETE_BAND_SCRIPT = REPO_ROOT / "scripts" / "run-complete-test-band.py"
