@@ -12,7 +12,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import stat
+import struct
+import subprocess
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -129,7 +133,8 @@ def evaluate_trial(
     return of its exact bytes and the return counts agree. On Antigravity
     that is a read_file of its `Path`; on Claude Code a Read of its
     `file_path` with the one successful tool_result its tool_use ID pairs,
-    shown raw or numbered. Every
+    shown raw or numbered; on Codex an exact `cat` of its literal path in
+    one uniquely identified, completed, zero-exit command. Every
     tool return demonstrably partial, or with recognized tool returns every
     model-side return a uniquely placed strict part, makes it incomplete.
     Anything else is unobserved. Staged damage, a lost stream, another
@@ -143,12 +148,18 @@ def evaluate_trial(
     piece, whose other pieces are complete, incomplete or recognized whole
     reads lacking only a channel, is a limitation. `effort` and `route` are
     recorded as supplied: the stream shows neither. A Claude Code stream
-    shows its model, version and directory only in an optional init event.
-    Its returns pair with the independent ones in call order. In a trusted
-    Claude Code attempt, a piece whose one return is a strict prefix also
-    reports that observed `tool_prefix` by size and digest, for no credit.
+    shows its model, version and directory only in an optional init event;
+    a Codex stream shows neither model nor version, which are recorded as
+    supplied. Their returns pair with the independent ones in call order.
+    In a trusted Claude Code or Codex attempt, a piece whose one return is
+    a strict prefix also reports that observed `tool_prefix` by size and
+    digest, for no credit.
     """
-    readers = {"antigravity": _read_antigravity, "claude": _read_claude}
+    readers = {
+        "antigravity": _read_antigravity,
+        "claude": _read_claude,
+        "codex": _read_codex,
+    }
     if cli not in readers:
         raise NotImplementedError(f"no {cli} trial evidence before its milestone")
     if not all(
@@ -194,7 +205,7 @@ def evaluate_trial(
             missing=[] if credited else [[0, len(piece.body)]],
             gaps=gaps,
         )
-        if cli == "claude" and not untrusted:
+        if cli in {"claude", "codex"} and not untrusted:
             row.update(_tool_prefix(piece))
         rows.append(row)
     statuses = {row["status"] for row in rows}
@@ -644,22 +655,9 @@ def _read_claude(pieces, cwd, execution, model, version, access):
     or a second result for one call is a conflict, and no read under it
     counts. A result answering no earlier call is attributed to none.
     """
-    from heddle.gate.runners.structured import read_native_stream
-    from heddle.gate.types import FailureReason
-
     causes: dict[str, object] = {}
-    for reason in (execution.failure_reason, *execution.other_failures):
-        if reason is FailureReason.OUT_OF_SCOPE_ACCESS:
-            access.append("reported by the adapter")
-        elif reason is not None:
-            causes[reason.value] = f"{reason.value}: reported by the adapter"
-    try:
-        stream = read_native_stream(execution.raw_out_path)
-        if not stream.raw or stream.fault is not None:
-            raise stream.fault or FileNotFoundError("no stream")
-        events = stream.parse().events
-    except (OSError, ValueError, UnicodeError) as error:
-        causes["void"] = [f"stream: unreadable ({type(error).__name__})"]
+    events = _native_events(execution, access, causes)
+    if events is None:
         return causes
     void = []
     sessions = {
@@ -763,6 +761,27 @@ def _read_claude(pieces, cwd, execution, model, version, access):
     if void:
         causes["void"] = list(dict.fromkeys(void))
     return causes
+
+
+def _native_events(execution, access, causes):
+    """The adapter's own failures, as causes or access, then its stream's
+    events, or None with a void cause when the stream is unreadable."""
+    from heddle.gate.runners.structured import read_native_stream
+    from heddle.gate.types import FailureReason
+
+    for reason in (execution.failure_reason, *execution.other_failures):
+        if reason is FailureReason.OUT_OF_SCOPE_ACCESS:
+            access.append("reported by the adapter")
+        elif reason is not None:
+            causes[reason.value] = f"{reason.value}: reported by the adapter"
+    try:
+        stream = read_native_stream(execution.raw_out_path)
+        if not stream.raw or stream.fault is not None:
+            raise stream.fault or FileNotFoundError("no stream")
+        return stream.parse().events
+    except (OSError, ValueError, UnicodeError) as error:
+        causes["void"] = [f"stream: unreadable ({type(error).__name__})"]
+        return None
 
 
 def _claude_faults(events) -> list[str]:
@@ -908,6 +927,258 @@ def _claude_return(body: bytes, inputs: dict, content: object) -> tuple[str, obj
 
 
 # --------------------------------------------------------------------------- #
+# Codex
+# --------------------------------------------------------------------------- #
+# A trial stream's events with their only fields, its quiet items beside
+# command executions, and the fields of each.
+_CODEX_EVENTS = {
+    "thread.started": frozenset({"type", "thread_id"}),
+    "turn.started": frozenset({"type"}),
+    "item.started": frozenset({"type", "item"}),
+    "item.completed": frozenset({"type", "item"}),
+    "turn.completed": frozenset({"type", "usage"}),
+}
+_CODEX_QUIET = frozenset({"agent_message", "reasoning"})
+_CODEX_QUIET_FIELDS = frozenset({"id", "type", "text"})
+# An agent message's documented optional phase, by its ordinary values.
+_CODEX_PHASES = frozenset({"final_answer", "commentary"})
+_CODEX_COMMAND_FIELDS = frozenset(
+    {"id", "type", "command", "cwd", "status", "exit_code", "aggregated_output"}
+)
+# Programs that write no file whatever their operands. Only the readers can
+# show a piece; the rest are metadata, printing or a directory change.
+_CODEX_READERS = frozenset({"cat", "head", "tail"})
+_CODEX_UNCHANGING = _CODEX_READERS | {"ls", "wc", "sha256sum", "printf", "echo", "cd"}
+# Shell operator characters. Only list and pipe separators are plain.
+_CODEX_OPERATORS = "();<>|&\n"
+_CODEX_SEPARATORS = frozenset(";&|\n")
+# Characters the shell may expand, so a word holding one is no literal path.
+_EXPANDING = frozenset("$`*?[]{}")
+_COUNT = re.compile(r"[0-9]+")
+
+
+def _read_codex(pieces, cwd, execution, model, version, access):
+    """Each piece's command returns. Return causes as _read_antigravity does.
+
+    A read is an exact `cat P`, `head -n N P` or `tail -n N P`, alone in
+    one command_execution item, whose literal P names the piece: absolute,
+    or relative to the launch directory, where each command starts. A bare
+    name counts only when its item states that directory. Only a completed,
+    zero-exit item's aggregated output with only known fields is a return;
+    a failed one returns nothing. A start or completion repeated, naming
+    another command, or a start not still running before its completion is
+    a conflict. Any other read naming a piece, by its path or its name,
+    leaves it unresolved. Any other event, item or field of an event or a
+    quiet item, any command beyond the read-only programs joined by plain
+    separators, a second thread or another stated directory voids every
+    observation.
+    """
+    from heddle.gate.runners.review_scope import unwrap_shell
+
+    causes: dict[str, object] = {}
+    events = _native_events(execution, access, causes)
+    if events is None:
+        return causes
+    void, conflicts, records = [], set(), {}
+    if sum(event.get("type") == "thread.started" for event in events) > 1:
+        void.append("stream: the events name more than one session")
+    finals = [i for i, e in enumerate(events) if e.get("type") == "turn.completed"]
+    if finals != [len(events) - 1]:
+        causes["terminal"] = "terminal: no single final completed turn"
+    for position, event in enumerate(events):
+        kind, item = event.get("type"), event.get("item")
+        fields = _CODEX_EVENTS.get(kind) if isinstance(kind, str) else None
+        if fields is None or not set(event) <= fields:
+            void.append(f"stream: event {position} is unrecognized")
+            continue
+        if kind not in {"item.started", "item.completed"}:
+            continue
+        name = item.get("type") if isinstance(item, dict) else None
+        if isinstance(name, str) and name in _CODEX_QUIET:
+            if not _codex_quiet(item):
+                void.append(f"stream: event {position} holds an unrecognized item")
+            continue
+        if name != "command_execution":
+            void.append(f"stream: a {name!r} item may change any piece")
+            continue
+        command = item.get("command")
+        if isinstance(command, list) and all(isinstance(w, str) for w in command):
+            command = shlex.join(command)
+        stages = (
+            _codex_stages(unwrap_shell(command)) if isinstance(command, str) else None
+        )
+        if stages is None or any(words[0] not in _CODEX_UNCHANGING for words in stages):
+            void.append(f"stream: event {position} runs an unproven command")
+            continue
+        stated = item.get("cwd")
+        if stated is not None and not (
+            isinstance(stated, str)
+            and os.path.realpath(stated) == os.path.realpath(cwd)
+        ):
+            void.append("stream: codex reports another working directory")
+        key = item.get("id")
+        valid = isinstance(key, str) and bool(key)
+        if not valid:
+            conflicts.add(repr(key))
+        record = records.setdefault(
+            key if valid else position, dict(starts=[], ends=[], valid=valid)
+        )
+        side = "ends" if kind == "item.completed" else "starts"
+        record[side].append((command, stages, item, position))
+
+    launch = Path(os.path.normpath(cwd))
+    by_key = {piece.key: piece for piece in pieces}
+    for order, (key, record) in enumerate(records.items()):
+        starts, ends = record["starts"], record["ends"]
+        entries = starts + ends
+        # One start, if any, still running and before the one completion.
+        ambiguous = (
+            not record["valid"]
+            or len(starts) > 1
+            or len(ends) > 1
+            or len({entry[0] for entry in entries}) > 1
+            or bool(starts and ends and starts[0][3] > ends[0][3])
+            or any(
+                item.get("status") != "in_progress"
+                or item.get("exit_code") is not None
+                or item.get("aggregated_output", "") != ""
+                or not set(item) <= _CODEX_COMMAND_FIELDS
+                for _, _, item, _ in starts
+            )
+        )
+        if ambiguous and record["valid"]:
+            conflicts.add(key)
+        read = None if ambiguous else _codex_read(entries[0][1], launch)
+        piece = by_key.get(read[0]) if read else None
+        stated = any(item.get("cwd") is not None for _, _, item, _ in entries)
+        if read and piece and "/" not in read[2] and not stated:
+            read = None  # A bare name in an unstated directory.
+        if read is None:
+            why = (
+                "a command has an ambiguous item ID or completion"
+                if ambiguous
+                else "an unattributable read may name it"
+            )
+            named = {
+                os.path.basename(word)
+                for _, stages, _, _ in entries
+                for words in stages
+                if words[0] in _CODEX_READERS
+                for word in words[1:]
+            }
+            for other in pieces:
+                if other.path.name in named:
+                    other.unresolved = why
+            continue
+        if piece is None:
+            continue
+        if not ends:
+            piece.unresolved = "a read has no paired completion"
+            continue
+        done = ends[0][2]
+        status, code = done.get("status"), done.get("exit_code")
+        if not set(done) <= _CODEX_COMMAND_FIELDS:
+            kind, value = "unknown", "an unrecognized completion"
+        elif (
+            status == "failed"
+            or status == "declined"
+            or (status == "completed" and type(code) is int and code != 0)
+        ):
+            continue  # A failed read returns nothing.
+        elif status == "completed" and type(code) is int:
+            kind, value = _codex_return(
+                piece.body, read[1], done.get("aggregated_output")
+            )
+        else:
+            kind, value = "unknown", "an interrupted or malformed completion"
+        piece.returns.append((order, kind, value))
+    if conflicts:
+        named = ", ".join(sorted(conflicts))
+        causes["conflict"] = f"conflict: item IDs {named} pair ambiguously"
+    if void:
+        causes["void"] = list(dict.fromkeys(void))
+    return causes
+
+
+def _codex_quiet(item: dict) -> bool:
+    """Whether a quiet item holds only its known fields. An agent message
+    may also state an ordinary phase."""
+    extra = set(item) - _CODEX_QUIET_FIELDS
+    if item["type"] == "agent_message" and extra == {"phase"}:
+        phase = item["phase"]
+        return isinstance(phase, str) and phase in _CODEX_PHASES
+    return not extra
+
+
+def _codex_stages(script: str) -> list[list[str]] | None:
+    """The words of each simple command of `script`, or None unless it is a
+    list or pipeline of simple commands joined only by `;`, `&`, `|` or a
+    newline: no redirection, subshell, substitution or unparsed text."""
+    if "`" in script or "$(" in script:
+        return None
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=_CODEX_OPERATORS)
+    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+    stages: list[list[str]] = [[]]
+    try:
+        for token in lexer:
+            if not token or set(token) - set(_CODEX_OPERATORS):
+                stages[-1].append(token)
+            elif set(token) <= _CODEX_SEPARATORS:
+                stages.append([])
+            else:
+                return None
+    except ValueError:
+        return None
+    return [words for words in stages if words]
+
+
+def _codex_read(stages, launch: Path) -> tuple[Path, tuple | None, str] | None:
+    """The literal path, window and operand of an exact read, or None."""
+    if len(stages) != 1:
+        return None
+    program, *operands = stages[0]
+    window = None
+    if program in {"head", "tail"} and len(operands) == 3 and operands[0] == "-n":
+        if not _COUNT.fullmatch(operands[1]):
+            return None
+        window, operands = (program, int(operands[1])), operands[2:]
+    elif program != "cat":
+        return None
+    if len(operands) != 1:
+        return None
+    operand = operands[0]
+    if operand.startswith(("-", "~")) or set(operand) & _EXPANDING:
+        return None
+    path = _exact(operand, launch)
+    return (path, window, operand) if path else None
+
+
+def _codex_return(body: bytes, window, output: object) -> tuple[str, object]:
+    """Classify one successful exact read of `body` by its window and output.
+
+    The output must show exactly a nonempty part of the piece starting at
+    the window's first byte: the whole piece for a `cat`, otherwise a range.
+    """
+    if not isinstance(output, str):
+        return "unknown", "an unrecognized result format"
+    first, last = 0, len(body)
+    if window is not None:
+        program, count = window
+        total = len(body.splitlines())
+        start, end = (1, count) if program == "head" else (total - count + 1, total)
+        span = _line_window(body, start, end) if start >= 1 else None
+        if span is None:
+            return "unknown", "an unrecognized or whole read window"
+        first, last = span
+    shown = output.encode()
+    if not 0 < len(shown) <= last - first or not body.startswith(shown, first):
+        return "unknown", "an altered or unplaced return"
+    if window is None and shown == body:
+        return "whole", (0, len(body))
+    return "range", (first, first + len(shown))
+
+
+# --------------------------------------------------------------------------- #
 # D11: Claude Code's private file-mode request capture
 # --------------------------------------------------------------------------- #
 _INDEX = "index.jsonl"
@@ -938,9 +1209,10 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
     the stream's calls before that reply, in order and of the same
     identity, each with its one result if the stream had returned it by
     then. Every target Read needs such a later reply, and repeats must
-    agree. Any other case raises CaptureCheck with the check.
+    agree. Any other case raises CaptureCheck with the check. Codex has
+    its own rollout trace instead; see _observe_codex.
     """
-    if cli != "claude":
+    if cli not in {"claude", "codex"}:
         raise NotImplementedError(f"no {cli} request capture before its milestone")
     if not isinstance(prompt, str) or not prompt:
         raise TypeError("the trial prompt is a nonempty string")
@@ -950,6 +1222,8 @@ def observe_downstream(*, execution, targets, checks, capture, prompt, cli):
     ):
         raise CaptureCheck("channel")
     by_key = {piece.key: piece for piece in _pieces(targets)}
+    if cli == "codex":
+        return _observe_codex(execution, by_key, capture, prompt)
     session, model, replies, calls, results, reads = _claude_launch(execution, by_key)
     found: dict[str, list[bytes | None]] = {key: [] for key in reads}
     try:
@@ -1236,6 +1510,491 @@ def _shown(body: bytes, inputs: dict, result: dict) -> bytes:
     if start > len(fields) or not data or not body.startswith(data, first):
         raise CaptureCheck("content")
     return data
+
+
+# --------------------------------------------------------------------------- #
+# D11: Codex 0.177.4's private rollout trace bundle
+# --------------------------------------------------------------------------- #
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_TRACE_NAME = re.compile(rf"trace-({_UUID})-({_UUID})")
+_TRACE_TERMINAL = frozenset(
+    {"inference_completed", "inference_failed", "inference_cancelled"}
+)
+# The only items a traced context may hold. Any other may carry a hidden read.
+_TRACE_ITEMS = frozenset(
+    {"message", "reasoning", "function_call", "function_call_output"}
+)
+_RECORD = struct.Struct("<HQ")
+_PART_DEPTH = 8
+# exec_command's model-bound text for a process that exited with code 0.
+_EXEC_SUCCESS = re.compile(
+    r"(?:Chunk ID: [0-9A-Za-z]+\n)?Wall time: [0-9]+\.[0-9]{4} seconds\n"
+    r"Process exited with code 0\n(?:Original token count: [0-9]+\n)?Output:\n"
+)
+
+
+def _observe_codex(execution, by_key, capture, prompt):
+    """Each trial `cat` result as Codex sent it to the model (D11).
+
+    Return `(path, bytes)` for every target read in the trace's call order:
+    the text after the exact success header of its function_call_output,
+    so a shorter result stays short. Only the one bundle in `capture`,
+    named for the stream's thread, is opened. Only the encoded requests of
+    its completed inferences on that thread establish delivery. Each
+    carries the approved Codex model, as its inference does, and, in its
+    context, the exact prompt as a user's input text. A request continues
+    only the traced success its previous_response_id names, with that
+    response's own calls, reasoning and assistant messages, never a tool
+    result, or else an untraced warmup by its recorded context, which may
+    show the prompt but no call. Each output answers the one earlier
+    exec_command call of its ID, every call is answered, and the calls'
+    commands are exactly the stream's. A target read is an exact `cat` of
+    its absolute path whose item completed with exit code 0. Any other case
+    raises CaptureCheck with the check.
+    """
+    # The live harness and hermetic guards only. The evaluator never imports it.
+    from tests.live.test_compact_review_inputs_e2e import REVIEWERS
+
+    thread, commands = _codex_launch(execution)
+    names = {key.name for key in by_key}
+    try:
+        directory = os.open(capture, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise CaptureCheck("capture") from None
+    opened = [directory]
+    try:
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            raise CaptureCheck("capture") from None
+        match = _TRACE_NAME.fullmatch(entries[0]) if len(entries) == 1 else None
+        if match is None or match[2] != thread:
+            raise CaptureCheck("bundle")
+        bundle = _capture_dir(directory, entries[0], opened)
+        manifest = _capture_json(bundle, "manifest.json")
+        if not isinstance(manifest, dict) or any(
+            manifest.get(name) != value
+            for name, value in (
+                ("schema_version", 3),
+                ("trace_id", match[1]),
+                ("rollout_id", thread),
+                ("root_thread_id", thread),
+                ("raw_event_log", "trace.jsonl"),
+                ("payloads_dir", "payloads"),
+            )
+        ):
+            raise CaptureCheck("manifest")
+        events = _capture_json(bundle, "trace.jsonl", lines=True)
+        shards = _capture_dir(bundle, "payloads", opened)
+        read = _payload_reader(shards, Path(capture, entries[0], "payloads"))
+        contexts = _trace_contexts(
+            events, thread, match[1], read, REVIEWERS["codex"]["model"]
+        )
+    finally:
+        for handle in opened:
+            os.close(handle)
+    calls, outputs = _trace_calls(contexts, prompt)
+    traced, observed = Counter(), []
+    for key, (name, arguments) in calls.items():
+        if name != "exec_command" or not isinstance(arguments, str):
+            raise CaptureCheck("call")
+        inputs = _trace_json(arguments, "call")
+        command = inputs.get("cmd") if isinstance(inputs, dict) else None
+        stages = _codex_stages(command) if isinstance(command, str) else None
+        if not stages:
+            raise CaptureCheck("call")
+        traced[tuple(map(tuple, stages))] += 1
+        target = _codex_target(stages, by_key, names)
+        if target is None:
+            continue
+        output = outputs[key]
+        header = _EXEC_SUCCESS.match(output) if isinstance(output, str) else None
+        if header is None:
+            raise CaptureCheck("output")
+        try:
+            observed.append((by_key[target].path, output[header.end() :].encode()))
+        except UnicodeError:
+            raise CaptureCheck("output") from None
+    native = Counter()
+    for stages, item in commands:
+        native[tuple(map(tuple, stages))] += 1
+        if _codex_target(stages, by_key, names) is not None and (
+            item.get("status") != "completed"
+            or type(item.get("exit_code")) is not int
+            or item["exit_code"] != 0
+        ):
+            raise CaptureCheck("read status")
+    if native != traced:
+        raise CaptureCheck("correlation")
+    return tuple(observed)
+
+
+def _codex_launch(execution):
+    """A successful, recognized stream's one thread and each command item's
+    words with its completion. Every started command completes once as the
+    same command."""
+    from heddle.gate.runners.review_scope import unwrap_shell
+    from heddle.gate.runners.structured import read_native_stream
+
+    if getattr(execution, "cli_exit", None) != 0:
+        raise CaptureCheck("launch")
+    try:
+        stream = read_native_stream(execution.raw_out_path)
+        if not stream.raw or stream.fault is not None:
+            raise ValueError("no stream")
+        events = stream.parse().events
+    except (OSError, ValueError, UnicodeError):
+        raise CaptureCheck("stream") from None
+    threads = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
+    if len(threads) != 1 or not isinstance(threads[0], str):
+        raise CaptureCheck("session")
+    finals = [i for i, e in enumerate(events) if e.get("type") == "turn.completed"]
+    if finals != [len(events) - 1]:
+        raise CaptureCheck("terminal")
+    starts, ends = {}, {}
+    for event in events:
+        kind, item = event.get("type"), event.get("item")
+        fields = _CODEX_EVENTS.get(kind) if isinstance(kind, str) else None
+        if fields is None or not set(event) <= fields:
+            raise CaptureCheck("stream")
+        if kind not in {"item.started", "item.completed"}:
+            continue
+        name = item.get("type") if isinstance(item, dict) else None
+        if isinstance(name, str) and name in _CODEX_QUIET and _codex_quiet(item):
+            continue
+        command = item.get("command") if name == "command_execution" else None
+        if isinstance(command, list) and all(isinstance(w, str) for w in command):
+            command = shlex.join(command)
+        stages = (
+            _codex_stages(unwrap_shell(command)) if isinstance(command, str) else None
+        )
+        if (
+            not stages
+            or not set(item) <= _CODEX_COMMAND_FIELDS
+            or any(words[0] not in _CODEX_UNCHANGING for words in stages)
+        ):
+            raise CaptureCheck("stream")
+        key, side = item.get("id"), ends if kind == "item.completed" else starts
+        if not isinstance(key, str) or not key or key in side or key in ends:
+            raise CaptureCheck("pairing")
+        side[key] = (stages, item)
+    if any(
+        key not in ends or ends[key][0] != stages for key, (stages, _) in starts.items()
+    ):
+        raise CaptureCheck("pairing")
+    return threads[0], list(ends.values())
+
+
+def _codex_target(stages, by_key, names) -> Path | None:
+    """The target an exact `cat` of its absolute path reads, or None for a
+    command whose readers name no target. Any other such read fails."""
+    read = _codex_read(stages, Path("/"))
+    if read and read[1] is None and os.path.isabs(read[2]) and read[0] in by_key:
+        return read[0]
+    if any(
+        os.path.basename(word) in names
+        for words in stages
+        if words[0] in _CODEX_READERS
+        for word in words[1:]
+    ):
+        raise CaptureCheck("read path")
+    return None
+
+
+def _capture_dir(parent: int, name: str, opened: list[int]) -> int:
+    """A directory opened by name in `parent` without following a link."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        handle = os.open(name, flags, dir_fd=parent)
+    except OSError:
+        raise CaptureCheck("bundle") from None
+    opened.append(handle)
+    return handle
+
+
+def _trace_json(data, check: str):
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        raise CaptureCheck(check) from None
+
+
+def _decode_trace_shard(path: Path) -> bytes:
+    """One sealed payload shard, decompressed in memory by the local zstd
+    binary, quietly from a pipe, writing no file."""
+    return subprocess.run(
+        ["zstd", "-q", "-d", "-c"],
+        input=path.read_bytes(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=True,
+        timeout=60,
+    ).stdout
+
+
+def _shard_records(data: object) -> dict[str, bytes]:
+    """A sealed shard's records by ID. Each is a little-endian u16 ID length
+    and u64 body length, then the ID and the body. No ID repeats and no
+    partial record trails."""
+    if not isinstance(data, bytes):
+        raise CaptureCheck("shard")
+    records, at = {}, 0
+    while at < len(data):
+        if len(data) - at < _RECORD.size:
+            raise CaptureCheck("shard")
+        named, size = _RECORD.unpack_from(data, at)
+        start, end = at + _RECORD.size, at + _RECORD.size + named + size
+        if end > len(data):
+            raise CaptureCheck("shard")
+        try:
+            key = data[start : start + named].decode()
+        except UnicodeError:
+            raise CaptureCheck("shard") from None
+        if key in records:
+            raise CaptureCheck("shard")
+        records[key] = data[start + named : end]
+        at = end
+    return records
+
+
+def _payload_reader(shards: int, location: Path):
+    """A reader of complete payloads by reference. Each is its record in a
+    regular shard file of the bundle, with any parts spliced in."""
+    loaded: dict[int, dict[str, bytes]] = {}
+
+    def records(number: int) -> dict[str, bytes]:
+        if number not in loaded:
+            name = f"{number:06}.zst"
+            try:
+                info = os.stat(name, dir_fd=shards, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _CAPTURE_LIMIT:
+                    raise ValueError("no regular shard")
+                data = _decode_trace_shard(location / name)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise CaptureCheck("shard") from None
+            loaded[number] = _shard_records(data)
+        return loaded[number]
+
+    def read(ref: object, kind: str | None = None, depth: int = 0) -> bytes:
+        if not isinstance(ref, dict) or depth > _PART_DEPTH:
+            raise CaptureCheck("payload")
+        named, number, sort = (
+            ref.get("raw_payload_id"),
+            ref.get("shard"),
+            ref.get("kind"),
+        )
+        parts = ref.get("parts") or []
+        if (
+            ref.get("capture") is not None
+            or not isinstance(named, str)
+            or type(number) is not int
+            or number < 0
+            or not isinstance(parts, list)
+            or not isinstance(sort, dict)
+            or (kind is not None and sort.get("type") != kind)
+        ):
+            raise CaptureCheck("payload")
+        data = records(number).get(named)
+        if data is None:
+            raise CaptureCheck("payload")
+        if not parts:
+            return data
+        # A split value: its JSON list of literal fragments around the parts.
+        fragments = _trace_json(data, "payload")
+        if (
+            not isinstance(fragments, list)
+            or len(fragments) != len(parts) + 1
+            or not all(isinstance(fragment, str) for fragment in fragments)
+        ):
+            raise CaptureCheck("payload")
+        try:
+            spliced = [fragments[0].encode()]
+            for part, after in zip(parts, fragments[1:], strict=True):
+                spliced += [read(part, None, depth + 1), after.encode()]
+        except UnicodeError:
+            raise CaptureCheck("payload") from None
+        return b"".join(spliced)
+
+    return read
+
+
+def _trace_contexts(events, thread: str, trace: str, read, approved) -> list[list]:
+    """Each completed inference's model context on `thread`, in start order:
+    its inherited items, then its request's own input. Each item is marked
+    whether it may bind a call or deliver a result. Every completed
+    inference and its request use the `approved` model."""
+    if not isinstance(events, list) or not events:
+        raise CaptureCheck("trace")
+    for n, event in enumerate(events, 1):
+        if not (
+            isinstance(event, dict)
+            and type(event.get("seq")) is int
+            and event["seq"] == n
+            and event.get("schema_version") == 3
+            and event.get("rollout_id") == thread
+            and isinstance(event.get("payload"), dict)
+        ):
+            raise CaptureCheck("trace")
+    kinds = [event["payload"].get("type") for event in events]
+    first = events[0]["payload"]
+    if (
+        kinds.count("rollout_started"),
+        kinds.count("recording_completed"),
+        kinds[-1],
+        first.get("type"),
+        first.get("trace_id"),
+        first.get("root_thread_id"),
+    ) != (1, 1, "recording_completed", "rollout_started", trace, thread):
+        raise CaptureCheck("trace")
+    started, ended = {}, {}
+    for position, event in enumerate(events):
+        payload = event["payload"]
+        kind, key = payload.get("type"), payload.get("inference_call_id")
+        turn = (event.get("thread_id"), event.get("codex_turn_id"))
+        if kind == "inference_started":
+            if not isinstance(key, str) or key in started:
+                raise CaptureCheck("trace")
+            if turn != (thread, payload.get("codex_turn_id")) or (
+                payload.get("thread_id") != thread
+            ):
+                raise CaptureCheck("thread")
+            started[key] = (position, payload, turn)
+        elif isinstance(kind, str) and kind in _TRACE_TERMINAL:
+            if not isinstance(key, str) or key not in started or key in ended:
+                raise CaptureCheck("trace")
+            if turn != started[key][2]:
+                raise CaptureCheck("thread")
+            ended[key] = (position, payload)
+    done = [
+        key
+        for key in started
+        if key in ended and ended[key][1].get("type") == "inference_completed"
+    ]
+    requests, responses = [], {}
+    for index, key in enumerate(done):
+        payload = started[key][1]
+        request = _trace_json(
+            read(payload.get("request_payload"), "inference_request"), "request"
+        )
+        if not isinstance(request, dict):
+            raise CaptureCheck("request")
+        if not payload.get("model") == request.get("model") == approved:
+            raise CaptureCheck("model")
+        requests.append(request)
+        finished, answer = ended[key]
+        response = _trace_json(
+            read(answer.get("response_payload"), "inference_response"), "response"
+        )
+        reply = answer.get("response_id")
+        if (
+            not isinstance(reply, str)
+            or reply in responses
+            or not isinstance(response, dict)
+            or (response.get("response_id"), response.get("upstream_request_id"))
+            != (reply, answer.get("upstream_request_id"))
+            or not isinstance(response.get("output_items"), list)
+        ):
+            raise CaptureCheck("response")
+        responses[reply] = (index, finished, response["output_items"])
+    contexts: list[list] = []
+    for index, (key, request) in enumerate(zip(done, requests, strict=True)):
+        position, payload, _ = started[key]
+        items = request.get("input")
+        if request.get("type", "response.create") != "response.create" or not (
+            isinstance(items, list)
+        ):
+            raise CaptureCheck("request")
+        prior = request.get("previous_response_id")
+        warmup = payload.get("warmup_context_payload")
+        source = responses.get(prior) if isinstance(prior, str) else None
+        if prior is None and warmup is None:
+            inherited = []
+        elif source is not None and warmup is None:
+            earlier, finished, output = source
+            if earlier >= index or finished > position:
+                raise CaptureCheck("linkage")
+            # The model's own items only: never a tool result or a user's text.
+            if not all(_reply_item(item) for item in output):
+                raise CaptureCheck("response")
+            inherited = contexts[earlier] + [(item, True) for item in output]
+        elif isinstance(prior, str) and source is None and warmup is not None:
+            # Only an untraced warmup's recorded context, never a credit.
+            context = _trace_json(read(warmup, "warmup_context"), "warmup")
+            if isinstance(context, dict):
+                context = context.get("input")
+            if not isinstance(context, list):
+                raise CaptureCheck("warmup")
+            inherited = [(item, False) for item in context]
+        else:
+            raise CaptureCheck("linkage")
+        contexts.append(inherited + [(item, True) for item in items])
+    return contexts
+
+
+def _reply_item(item: object) -> bool:
+    """Whether a response output item is the model's own: a call, reasoning
+    or an assistant message."""
+    kind = item.get("type") if isinstance(item, dict) else None
+    return kind in ("function_call", "reasoning") or (
+        kind == "message" and item.get("role") == "assistant"
+    )
+
+
+def _trace_calls(contexts, prompt: str) -> tuple[dict, dict]:
+    """Each call's name and arguments in first-appearance order, and its one
+    result. In every context the prompt is a user's input text and each
+    result answers the one earlier call of its ID there. Calls and results
+    agree wherever they repeat, and every call has a result."""
+    calls: dict[str, tuple] = {}
+    outputs: dict[str, object] = {}
+    for context in contexts:
+        bound, answered, prompted = set(), set(), False
+        for item, creditable in context:
+            kind = item.get("type") if isinstance(item, dict) else None
+            if not isinstance(kind, str) or kind not in _TRACE_ITEMS:
+                raise CaptureCheck("item")
+            if kind == "message":
+                prompted = prompted or _prompted(item, prompt)
+                continue
+            if kind == "reasoning":
+                continue
+            if not creditable:
+                raise CaptureCheck("warmup")
+            key = item.get("call_id")
+            if not isinstance(key, str) or not key:
+                raise CaptureCheck("pairing")
+            if kind == "function_call":
+                identity = (item.get("name"), item.get("arguments"))
+                if key in bound or calls.setdefault(key, identity) != identity:
+                    raise CaptureCheck("call")
+                bound.add(key)
+                continue
+            output = item.get("output")
+            if key not in bound or key in answered:
+                raise CaptureCheck("pairing")
+            if outputs.setdefault(key, output) != output:
+                raise CaptureCheck("conflict")
+            answered.add(key)
+        if not prompted:
+            raise CaptureCheck("launch")
+    if set(calls) != set(outputs):
+        raise CaptureCheck("pairing")
+    return calls, outputs
+
+
+def _prompted(message: dict, prompt: str) -> bool:
+    """Whether a user message holds the exact prompt as an input text."""
+    content = message.get("content")
+    return (
+        message.get("role") == "user"
+        and isinstance(content, list)
+        and any(
+            isinstance(part, dict)
+            and part.get("type") == "input_text"
+            and part.get("text") == prompt
+            for part in content
+        )
+    )
 
 
 def _attach_downstream(pieces, downstream) -> None:

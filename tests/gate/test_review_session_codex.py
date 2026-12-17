@@ -91,3 +91,34 @@ def test_ac13_trial_admission(tmp_path, monkeypatch, case):
 def test_ac13_route_parity(tmp_path, monkeypatch, case):
     actual = cases.parity(tmp_path, monkeypatch, CLI, _events, case, "indexed")
     assert actual["credited"] is (case in {"01-whole", "12-long"})
+
+
+@pytest.mark.parametrize(
+    "conflict", ["metadata", "message", "start", "end", "reversed", "phase"]
+)
+def test_ac13_conflicting_codex_operations(tmp_path, monkeypatch, conflict):
+    """A complete output cannot repair conflicting command observations."""
+
+    def events(root, reads, answer):
+        rows = list(_events(root, reads, answer))
+        if conflict == "phase":
+            rows[2]["item"].update(aggregated_output="", exit_code=None)
+            rows[-2]["item"]["phase"] = "final_answer"
+        elif conflict == "metadata":
+            rows[-1]["item"] = rows[2]["item"]
+        elif conflict == "message":
+            rows[-2]["item"]["command"] = rows[2]["item"]["command"]
+        elif conflict == "start":
+            rows[2]["item"].update(exit_code=1, status="failed")
+        elif conflict == "end":
+            rows[3]["item"]["error"] = "interrupted"
+        else:
+            rows[2], rows[3] = rows[3], rows[2]
+        return rows
+
+    args = cases.attempt(tmp_path, monkeypatch, CLI, events, "01-whole")
+    result = cases.evaluate(args)
+    if conflict == "phase":
+        assert result["credited"]
+    else:
+        assert not result["credited"] and result["outcome"] == "insufficient"

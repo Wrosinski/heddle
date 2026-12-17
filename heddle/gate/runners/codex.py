@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import shlex
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from heddle.gate.cli import GateArgs
@@ -334,6 +335,12 @@ def _launch_codex(
     # The stream is read and audited once. Every later check and derived
     # artifact that fails leaves that verdict in place.
     stream = read_native_stream(paths.raw_out)
+    # The audit always finishes. A diagnostic it could not write is a fault
+    # after the read: with access it cannot hide the verdict, and without
+    # access it still fails the run.
+    reached, fault = _reaches_reviews(args, paths, stream.visible_events)
+    if fault is not None and stream.fault is None:
+        stream = replace(stream, fault=fault)
 
     def classify(access: bool) -> ExecutionResult:
         # With private reports the runner checks navigation after this
@@ -341,13 +348,7 @@ def _launch_codex(
         checks.verify(after=True)
         return _codex_result(args, paths, prepared, monitor, stream, access)
 
-    return audited_result(
-        paths,
-        monitor,
-        stream,
-        lambda events: _reaches_reviews(args, paths, events),
-        classify,
-    )
+    return audited_result(paths, monitor, stream, lambda _: reached, classify)
 
 
 def _codex_result(
@@ -360,22 +361,41 @@ def _codex_result(
 ) -> ExecutionResult:
     """Classify a returned provider run from its stream, final message and
     access verdict."""
+    unlogged = False
+
+    def note(write: Callable[..., object], *args: object) -> None:
+        # With access the run fails anyway: a diagnostic the gate log cannot
+        # take costs none of its causes and becomes an execution failure.
+        # Without access the write failure is raised.
+        nonlocal unlogged
+        try:
+            write(*args)
+        except OSError:
+            if not access:
+                raise
+            unlogged = True
+
+    def lost() -> tuple[FailureReason, ...]:
+        return (FailureReason.EXECUTION_FAILURE,) if unlogged else ()
+
     try:
         parsed = stream.parse()
         if paths.last_message.exists():
             read_bounded(paths.last_message)
     except (ValueError, UnicodeError) as error:
-        append_log(paths.log, f"NativeStreamError: {error}")
+        note(append_log, paths.log, f"NativeStreamError: {error}")
         failure = monitor_failure(monitor) or (
             FailureReason.TRUNCATED_OUTPUT
             if isinstance(error, TruncatedReviewError)
             else FailureReason.INVALID_OUTPUT_STRUCTURE
         )
+        context = _codex_context()
+        note(log_context, paths, context)
         others: tuple[FailureReason, ...] = ()
         if access:
             # Access outranks the stream failure, which stays a cause and
             # therefore permits no retry.
-            failure, others = FailureReason.OUT_OF_SCOPE_ACCESS, (failure,)
+            failure, others = FailureReason.OUT_OF_SCOPE_ACCESS, (failure, *lost())
         return ExecutionResult(
             monitor=monitor,
             cli_exit=monitor.exit_code,
@@ -385,7 +405,7 @@ def _codex_result(
             filtered_jsonl_path=None,
             codex_diagnostics=None,
             json_message_path=None,
-            context=_codex_context(paths),
+            context=context,
             other_failures=others,
         )
     bundle = build_bundle(
@@ -443,11 +463,14 @@ def _codex_result(
         elif failure_reason is not None:
             response_warning = failure_reason.value
             failure_reason = None
+    context = _codex_context()
+    note(log_context, paths, context)
     if access:
         # The `reviews/` rule outranks the lane's own classification, which
         # stays a cause only when the output was not otherwise recoverable.
         if failure_reason is not None:
             adapter_failures = (failure_reason,)
+        adapter_failures = (*adapter_failures, *lost())
         failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
         response_warning = None
     return ExecutionResult(
@@ -461,30 +484,39 @@ def _codex_result(
         json_message_path=paths.json_message,
         response_warning=response_warning,
         response_channel="codex.output-last-message",
-        context=_codex_context(paths),
+        context=context,
         other_failures=adapter_failures,
     )
 
 
-def _codex_context(paths: GatePaths) -> ContextInfo:
+def _codex_context() -> ContextInfo:
     """The Codex lane's context-window facts. Heddle sets no threshold, so
     Codex compacts at its own default or the user's configuration, and
     ``codex exec --json`` reports no compaction event, so none is recorded."""
-    context = ContextInfo(compaction_setting=CLI_DEFAULT, observable=False)
-    log_context(paths, context)
-    return context
+    return ContextInfo(compaction_setting=CLI_DEFAULT, observable=False)
 
 
-def _reaches_reviews(args: GateArgs, paths: GatePaths, events: list[dict]) -> bool:
+def _reaches_reviews(
+    args: GateArgs, paths: GatePaths, events: list[dict]
+) -> tuple[bool, OSError | None]:
     """Whether any completed item named or showed a path under the feature's
-    ``reviews/`` outside this run's temp directory. Warnings go to the gate
-    log.
+    ``reviews/`` outside this run's temp directory, and the first failure to
+    write a warning to the gate log. Such a failure never ends the audit
+    early, so the verdict it supports survives for the caller to classify.
 
     Each ``command_execution`` item is its own process, so it starts in the
     ``-C`` directory; its command is checked with the shell wrapper removed,
     and its ``aggregated_output`` is its shown output. A ``file_change``
     item's paths are named; it returns no result.
     """
+    faults: list[OSError] = []
+
+    def warn(message: str) -> None:
+        try:
+            append_log(paths.log, message)
+        except OSError as error:
+            faults.append(error)
+
     workdir = _codex_workdir(args, paths)
     reached = False
     for event in events:
@@ -498,7 +530,7 @@ def _reaches_reviews(args: GateArgs, paths: GatePaths, events: list[dict]) -> bo
                 command = shlex.join(str(part) for part in command)
             output = item.get("aggregated_output")
             if not isinstance(output, str):
-                append_log(paths.log, unrecognized_warning("codex", str(kind)))
+                warn(unrecognized_warning("codex", str(kind)))
                 output = None
             verdict = reviews_access(
                 reviews_dir=paths.output.parent,
@@ -523,16 +555,15 @@ def _reaches_reviews(args: GateArgs, paths: GatePaths, events: list[dict]) -> bo
         else:
             continue
         if verdict.ambiguous:
-            append_log(paths.log, ambiguous_warning("codex", str(kind)))
+            warn(ambiguous_warning("codex", str(kind)))
         if verdict.named or verdict.observed:
             how = "named" if verdict.named else "showed"
-            append_log(
-                paths.log,
+            warn(
                 f"ReviewScope: out-of-scope access on the codex lane: a {kind} "
                 f"item {how} a path under reviews/ outside the run temp directory",
             )
             reached = True
-    return reached
+    return reached, faults[0] if faults else None
 
 
 def _model_unsupported(content: str) -> bool:

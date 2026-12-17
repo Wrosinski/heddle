@@ -341,7 +341,8 @@ def record_evaluation(report, targets, verdict, downstream):
                         "gaps",
                     )
                 },
-                # A Claude Code Read's observed strict prefix, by size and digest.
+                # A Claude Code Read's or Codex command's observed strict
+                # prefix, by size and digest.
                 **{key: row[key] for key in ("tool_prefix",) if key in row},
             )
             for row in verdict["pieces"]
@@ -362,8 +363,9 @@ def classify_trial(report):
     Re-derive it piece by piece from the stored structural evidence, never
     from verdict labels alone. An unrelated failure is never an absent
     channel, a directed skip or a clipping. A short return needs an
-    independent channel, with a stored history or a verified Claude Code
-    `tool_prefix` where the tool return itself was that strict prefix. A
+    independent channel, with a stored history or a verified Claude Code or
+    Codex `tool_prefix` where the tool return itself was that strict prefix.
+    Each piece needs its lane's own reader: a Codex piece one command. A
     Claude Code structured final answer is neither a read nor a receipt
     source. A failed request check or inconsistent turns are never positive.
     Anything missing, malformed, contradictory or unresolved raises
@@ -435,7 +437,8 @@ def _classify(report):
     assert not trace["stream_failure"] and trace["access_violations"] == 0
     shown, reported = [], set()
     events = trace["events"]
-    reader = {"antigravity": "read_file", "claude": "Read"}.get(cli)
+    # Codex reads each piece with exactly its own terminal command.
+    reader = {"antigravity": "read_file", "claude": "Read", "codex": "command"}[cli]
     for position, event in enumerate(events, 1):
         named = [*event["named"], *event["matched_by_content"]]
         assert event["succeeded"] is True and event["out_of_scope"] is False
@@ -447,10 +450,9 @@ def _classify(report):
             continue
         assert len(named) == 1, "an unattributed or ambiguous tool call"
         # Each piece needs its lane's reader. A listing is no read.
-        if reader:
-            assert event["tool"] == reader and not event["matched_by_content"], (
-                f"not a {reader} of the piece"
-            )
+        assert event["tool"] == reader and not event["matched_by_content"], (
+            f"not a {reader} of the piece"
+        )
         assert set(event["report_ids"]) <= set(named), "inconsistent attribution"
         reported |= set(event["report_ids"])
         shown += named
@@ -499,9 +501,12 @@ def _classify(report):
         statuses.append(status)
         prefix = row.get("tool_prefix")
         if prefix is not None:
-            # MR-4: Claude Code's one Read showed this strict prefix of the
-            # receipt-bound piece, holding its receipt. It is never credit.
-            assert cli == "claude" and status == "incomplete", "a misplaced prefix"
+            # MR-4: the one Claude Code Read or Codex command showed this
+            # strict prefix of the receipt-bound piece, holding its receipt.
+            # It is never credit.
+            assert cli in {"claude", "codex"} and status == "incomplete", (
+                "a misplaced prefix"
+            )
             raw, code = known[j]
             seen = prefix["bytes"]
             assert set(prefix) == {"bytes", "sha256"} and type(seen) is int
@@ -722,24 +727,45 @@ def remaining(start, now):
     return available
 
 
-# D11. Inherited settings that could enable, redirect or export diagnostics.
+# D11. Inherited settings that could enable, redirect or export Claude Code
+# diagnostics.
 _DIAGNOSTIC_SETTINGS = (
     "OTEL_",
     "BETA_TRACING_",
     "CLAUDE_CODE_ENABLE_TELEMETRY",
     "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
 )
+# D11 for Codex: its local rollout trace root, or any other trace setting.
+_CODEX_TRACE_SETTINGS = ("CODEX_ROLLOUT_TRACE",)
 
 
 def _captures(cli, stage):
-    """D11: only the m4 Claude Code trial process logs its requests."""
-    return (cli, stage) == ("claude", QUALIFY["claude"])
+    """D11: only the m4 Claude Code and m5 Codex trial processes capture
+    their requests."""
+    return cli in {"claude", "codex"} and stage == QUALIFY[cli]
 
 
-def _uninherited(env):
-    """Nothing may precede the harness's own diagnostic prescription."""
-    inherited = sorted(key for key in env if key.startswith(_DIAGNOSTIC_SETTINGS))
+def _uninherited(cli, env):
+    """Nothing may precede the harness's own diagnostic prescription for
+    the `cli` lane. Only the names are shown."""
+    names = _CODEX_TRACE_SETTINGS if cli == "codex" else _DIAGNOSTIC_SETTINGS
+    inherited = sorted(key for key in env if key.startswith(names))
     assert not inherited, f"inherited diagnostic settings: {', '.join(inherited)}"
+
+
+def _capture_settings(cli, capture):
+    """The final CLI process's D11 settings: Claude Code's file-mode request
+    bodies with every exporter off, or Codex's local rollout trace."""
+    if cli == "codex":
+        return {"CODEX_ROLLOUT_TRACE_ROOT": str(capture)}
+    return dict(
+        CLAUDE_CODE_ENABLE_TELEMETRY="1",
+        CLAUDE_CODE_ENHANCED_TELEMETRY_BETA="0",
+        OTEL_LOG_RAW_API_BODIES=f"file:{capture}",
+        OTEL_METRICS_EXPORTER="none",
+        OTEL_LOGS_EXPORTER="none",
+        OTEL_TRACES_EXPORTER="none",
+    )
 
 
 # Claude Code's managed settings, beside the user's and each project's.
@@ -855,9 +881,10 @@ def one_launch(
 ):
     """Check the final command and environment, including replacement attempts.
 
-    Under D11 `capture` is required exactly for an m4 Claude Code trial, and
-    only that final CLI process logs its request bodies there, locally with
-    every exporter off."""
+    Under D11 `capture` is required exactly for an m4 Claude Code or m5 Codex
+    trial, and only that final CLI process captures its requests there,
+    locally: Claude Code's request bodies with every exporter off, or Codex's
+    rollout trace beside its unchanged `--ephemeral` session setting."""
     assert (capture is not None) is _captures(cli, report["stage"]), "D11 scope"
     original = process.run_monitored
 
@@ -868,7 +895,8 @@ def one_launch(
         env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
         effective = check_command(cli, cmd, shutil.which(BIN[cli]), env)
         if capture is not None:
-            _uninherited(effective)
+            _uninherited(cli, effective)
+        if capture is not None and cli == "claude":
             # The launch directory exists only now. The cwd check below
             # confirms it is the one these project settings belong to.
             _settings_unchanged(Path(effective["HOME"]), Path.cwd())
@@ -887,18 +915,12 @@ def one_launch(
         inspect(cmd, raw_out, raw)
         remaining(start, time.monotonic())
         if capture is not None:
-            # Last, after the version lookup and inspection: every source
-            # again, then raw capture on, then the dispatch.
-            _settings_unchanged(Path(effective["HOME"]), Path.cwd())
+            # Last, after the version lookup and inspection: every Claude
+            # Code source again, then raw capture on, then the dispatch.
+            if cli == "claude":
+                _settings_unchanged(Path(effective["HOME"]), Path.cwd())
             _private_capture(capture, EVIDENCE, Path.cwd())
-            env.update(
-                CLAUDE_CODE_ENABLE_TELEMETRY="1",
-                CLAUDE_CODE_ENHANCED_TELEMETRY_BETA="0",
-                OTEL_LOG_RAW_API_BODIES=f"file:{capture}",
-                OTEL_METRICS_EXPORTER="none",
-                OTEL_LOGS_EXPORTER="none",
-                OTEL_TRACES_EXPORTER="none",
-            )
+            env.update(_capture_settings(cli, capture))
         timeout = min(cfg.hard_timeout_s, PROVIDER_SECONDS - cfg.term_grace_s - 2)
         assert timeout > 0
         cfg = replace(
@@ -1081,8 +1103,9 @@ def attempt(cli, case, temporary):
     if captures:
         # Before the claim: a known conflict spends no slot. The final
         # dispatch checks again, with its launch directory.
-        _uninherited(os.environ)
-        _settings_unchanged(Path(os.environ["HOME"]), Path(temporary).absolute())
+        _uninherited(cli, os.environ)
+        if cli == "claude":
+            _settings_unchanged(Path(os.environ["HOME"]), Path(temporary).absolute())
     directory = EVIDENCE / stage
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     assert directory.resolve() == directory
@@ -1307,6 +1330,13 @@ def trial_fixture(host, cli, case):
     from heddle.gate.io import build_gate_paths
     from tests.gate.test_compact_review_ledger import context, prepare
 
+    if cli == "codex":
+        # Codex refuses a directory outside a Git working tree. An ordinary
+        # disposable repository, without commits or user templates, keeps
+        # its workspace check and flags unchanged.
+        subprocess.run(
+            ["git", "init", "-q", "--template=", str(host)], check=True, timeout=30
+        )
     ctx = context(host, (), [], number=1, targets=())
     prepared = prepare(ctx, cli)
     args = GateArgs(

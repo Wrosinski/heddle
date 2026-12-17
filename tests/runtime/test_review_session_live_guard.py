@@ -342,6 +342,15 @@ def test_ac11_harness_trial_fixture_reaches_real_adapter_once(
     ctx, args, paths, prepared, targets, codes, control = live.trial_fixture(
         host, cli, "1000000-1"
     )
+    if cli == "codex":
+        # A doubled process cannot enforce the real CLI's worktree check.
+        import subprocess
+        from pathlib import Path
+
+        top = subprocess.check_output(
+            ["git", "-C", str(host), "rev-parse", "--show-toplevel"], text=True
+        ).strip()
+        assert Path(top).samefile(host)
     assert len(targets) == 28 and sum(len(raw) for _, raw in targets) == 1000000
     assert all(len(raw) <= 36864 and len(raw.splitlines()) <= 600 for _, raw in targets)
     body = review_content("plan-review")
@@ -1919,7 +1928,7 @@ def test_ac11_store_actual_observations_before_classification(
             live.classify_trial(dict(record, downstream=damaged))
 
 
-def _claude_observation(profile, proof_id):
+def _observed_trial(profile, proof_id):
     sample = _measured_probe(
         "full",
         "whole",
@@ -1927,10 +1936,10 @@ def _claude_observation(profile, proof_id):
         proof_id,
         independent=True,
     )
-    sample.update(profile=profile, stage="m4")
+    sample.update(profile=profile, stage=live.QUALIFY[profile["cli"]])
     sample.pop("history")
     sample["trial_profile"].update(
-        cli="claude",
+        cli=profile["cli"],
         model=profile["model"],
         effort=profile["reasoning_effort"],
         version=profile["version"],
@@ -1943,6 +1952,11 @@ def _claude_observation(profile, proof_id):
     trace["summary_only"] = []
     for event in trace["events"]:
         event.update(tool="Read", report_ids=event["named"])
+    if profile["cli"] == "codex":
+        sample["checks"][1]["disabled_by"] = "--ephemeral"
+        for event in trace["events"]:
+            event["tool"] = "command"
+        return sample
     last = dict(
         tool="StructuredOutput",
         succeeded=True,
@@ -1963,7 +1977,7 @@ def _claude_observation(profile, proof_id):
 def test_ac11_private_claude_read_trace_accepts_final_answer_only():
     """A StructuredOutput reply is never a separate Read or receipt source."""
     profile = dict(live.REVIEWERS["claude"], version="2.1.351")
-    sample = _claude_observation(profile, "bound")
+    sample = _observed_trial(profile, "bound")
     trace = sample["trace"]
     last = trace["events"][-1]
     assert live.classify_trial(sample) == "whole"
@@ -1997,15 +2011,14 @@ def _isolated_sources(tmp_path, monkeypatch):
     return managed
 
 
+@pytest.mark.parametrize("cli", ["claude", "codex"])
 @pytest.mark.parametrize("fails", [False, True])
-def test_ac11_harness_private_claude_capture_never_exported(
-    tmp_path, monkeypatch, fails
-):
+def test_ac11_harness_private_capture_never_exported(tmp_path, monkeypatch, fails, cli):
     """D11 applies only to actual trial dispatches and survives exceptions."""
     from contextlib import nullcontext
     from pathlib import Path
 
-    cli = "claude"
+    stage = live.QUALIFY[cli]
     # Configuration outside the controlled filesystem must have no effect.
     outside = tmp_path / ".claude/settings.json"
     outside.parent.mkdir()
@@ -2017,24 +2030,25 @@ def test_ac11_harness_private_claude_capture_never_exported(
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     _synthetic_stage(tmp_path, monkeypatch)
-    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m4")
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", stage)
     selected = dict(live.REVIEWERS[cli], version="v1")
-    original = _claude_observation(selected, "bound")
+    original = _observed_trial(selected, "bound")
     proof = {
         k: original[k]
         for k in ("checks", "control_sources", "proof_reference", "profile")
     }
     proof.update(controls={str(n): True for n in range(1, 15)}, proof_sha256="b" * 64)
-    directory = live.EVIDENCE / "m4"
+    directory = live.EVIDENCE / stage
     directory.mkdir(mode=0o700, parents=True)
-    live._write_once(directory / "claude-channels.json", proof)
+    live._write_once(directory / f"{cli}-channels.json", proof)
     monkeypatch.setattr(live, "profile", lambda *a: selected)
     monkeypatch.setattr(live, "qualification_evidence", lambda *a: proof)
-    monkeypatch.setattr(live.shutil, "which", lambda _: "/bin/claude")
+    monkeypatch.setattr(live.shutil, "which", lambda _: "/bin/" + cli)
     for key in list(live.os.environ):
         if key.startswith(
             (
                 "OTEL_",
+                "CODEX_ROLLOUT_TRACE_ROOT",
                 "BETA_TRACING_",
                 "CLAUDE_CODE_ENABLE_TELEMETRY",
                 "CLAUDE_CODE_ENHANCED_TELEMETRY",
@@ -2050,16 +2064,23 @@ def test_ac11_harness_private_claude_capture_never_exported(
 
     def external(cmd, raw_out, cfg, *, env, **kwargs):
         calls.append(env.copy())
-        assert cmd.count("--no-session-persistence") == 1
-        assert env["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1"
-        assert env["OTEL_LOG_RAW_API_BODIES"] == "file:" + str(capture)
-        for signal_name in ("LOGS", "METRICS", "TRACES"):
-            assert env["OTEL_" + signal_name + "_EXPORTER"] == "none"
-        assert not any(
-            key.startswith(("OTEL_EXPORTER_OTLP", "BETA_TRACING_")) for key in env
-        )
-        assert env.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0") == "0"
-        assert not live.os.environ.get("OTEL_LOG_RAW_API_BODIES")
+        if cli == "codex":
+            assert cmd.count("--ephemeral") == 1
+            assert env["CODEX_ROLLOUT_TRACE_ROOT"] == str(capture)
+            assert "CODEX_ROLLOUT_TRACE_ROOT" not in live.os.environ
+            assert "OTEL_LOG_RAW_API_BODIES" not in env
+        else:
+            assert "CODEX_ROLLOUT_TRACE_ROOT" not in env
+            assert cmd.count("--no-session-persistence") == 1
+            assert env["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1"
+            assert env["OTEL_LOG_RAW_API_BODIES"] == "file:" + str(capture)
+            for signal_name in ("LOGS", "METRICS", "TRACES"):
+                assert env["OTEL_" + signal_name + "_EXPORTER"] == "none"
+            assert not any(
+                key.startswith(("OTEL_EXPORTER_OTLP", "BETA_TRACING_")) for key in env
+            )
+            assert env.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0") == "0"
+            assert not live.os.environ.get("OTEL_LOG_RAW_API_BODIES")
         (capture / "synthetic.request.json").write_text("private-body")
         if fails:
             raise OSError("test failure")
@@ -2098,6 +2119,16 @@ def test_ac11_harness_private_claude_capture_never_exported(
             "500",
             "--no-session-persistence",
         ]
+        if cli == "codex":
+            args = [
+                "codex",
+                "exec",
+                "-c",
+                'model_reasoning_effort="xhigh"',
+                "-m",
+                selected["model"],
+                "--ephemeral",
+            ]
         cfg = MonitorConfig(
             hard_timeout_s=2700, inactivity_timeout_s=1200, term_grace_s=10, poll_s=1
         )
@@ -2105,12 +2136,13 @@ def test_ac11_harness_private_claude_capture_never_exported(
         def launch():
             process.run_monitored(args, host / "out", cfg, stdin_source=prompt)
 
-        for key in (
+        conflicts = (
             "OTEL_LOGS_EXPORTER",
             "BETA_TRACING_ENDPOINT",
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             "OTEL_LOG_RAW_API_BODIES",
-        ):
+        )
+        for key in ("CODEX_ROLLOUT_TRACE_ROOT",) if cli == "codex" else conflicts:
             with monkeypatch.context() as settings:
                 settings.setenv(key, "invalid")
                 with pytest.raises(AssertionError):
@@ -2168,9 +2200,9 @@ def test_ac11_harness_private_claude_capture_never_exported(
                         launch()
         assert not calls
         launch()
-        report.update(_claude_observation(selected, report["proof_id"]))
+        report.update(_observed_trial(selected, report["proof_id"]))
     assert len(calls) == 1 and not capture.exists()
-    saved = live.read_case(live.EVIDENCE / "m4", cli, "full")
+    saved = live.read_case(live.EVIDENCE / stage, cli, "full")
     assert saved["diagnostic_cleanup"] is True
     assert (saved["status"] == "pending") is fails
     assert not any(s in json.dumps(saved) for s in ("private-body", str(capture)))
@@ -2440,7 +2472,7 @@ def test_ac11_observed_claude_prefix_survives_restart(tmp_path, monkeypatch):
 
     cli = "claude"
     profile = dict(live.REVIEWERS[cli], version=cases.VERSIONS[cli])
-    sample = _claude_observation(profile, "bound")
+    sample = _observed_trial(profile, "bound")
     proof = {
         k: sample[k]
         for k in ("checks", "control_sources", "proof_reference", "profile")
@@ -2497,17 +2529,21 @@ def test_ac11_observed_claude_prefix_survives_restart(tmp_path, monkeypatch):
         prefix.update(old)
 
 
+@pytest.mark.parametrize("cli", ["claude", "codex"])
 @pytest.mark.parametrize("fault", ["exception", "survivors", "interrupt"])
-def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, fault):
+def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, fault, cli):
     from tests.review_session_trial_helpers import CaptureCheck
 
-    cli = "claude"
+    stage = live.QUALIFY[cli]
     _isolated_sources(tmp_path, monkeypatch)
     _synthetic_stage(tmp_path, monkeypatch)
-    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", "m4")
+    monkeypatch.setenv("HEDDLE_REVIEW_INPUTS_STAGE", stage)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for name in list(live.os.environ):
-        if name.startswith(live._DIAGNOSTIC_SETTINGS):
+        if (
+            name.startswith(live._DIAGNOSTIC_SETTINGS)
+            or name == "CODEX_ROLLOUT_TRACE_ROOT"
+        ):
             monkeypatch.delenv(name)
     selected = dict(live.REVIEWERS[cli], version="v1")
     monkeypatch.setattr(live, "profile", lambda *a: selected)
@@ -2533,7 +2569,7 @@ def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, faul
         record["launches"] = 1
         raise CaptureCheck("coverage")
     assert not capture.exists()
-    saved = live.read_case(live.EVIDENCE / "m4", cli, "full")
+    saved = live.read_case(live.EVIDENCE / stage, cli, "full")
     assert saved["status"] == "pending" and saved["inspection_required"]
     assert saved["diagnostic_cleanup"] is False and saved["process_cleanup"] is False
     assert saved["cleanup_error"] and "private-body" not in json.dumps(saved)
@@ -2550,7 +2586,7 @@ def test_ac11_private_capture_cleanup_is_independent(tmp_path, monkeypatch, faul
 def test_ac11_restart_checks_claude_turns_and_request_status(tmp_path, change):
     cli = "claude"
     profile = dict(live.REVIEWERS[cli], version="v1")
-    full = _claude_observation(profile, "bound")
+    full = _observed_trial(profile, "bound")
     proof = {
         k: full[k] for k in ("checks", "control_sources", "proof_reference", "profile")
     }
@@ -2583,3 +2619,214 @@ def test_ac11_restart_checks_claude_turns_and_request_status(tmp_path, change):
     with pytest.raises(AssertionError):
         live.claim(tmp_path, "m4", cli, "300000-1", profile, proof_id=key)
     assert not (tmp_path / "claude-300000-1.attempt").exists()
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_ac11_private_codex_request_observer(tmp_path, monkeypatch, skip):
+    """The encoded successful request is authoritative even when the prompt is whole."""
+    import struct
+
+    from tests import review_session_trial_helpers as trial
+    from tests.gate.test_review_session_codex import _events
+    from tests.review_session_trial_cases import Read
+
+    host = tmp_path / "trial"
+    host.mkdir()
+    capture = tmp_path / "capture"
+    capture.mkdir(mode=0o700)
+    thread = "e4400fd7-86c0-4919-8a8c-1312639289dd"
+    trace_id = "f894b704-ffc1-4146-90c8-ade41c86a84f"
+    bundle = capture / f"trace-{trace_id}-{thread}"
+    shards = bundle / "payloads"
+    shards.mkdir(parents=True)
+    (bundle / "manifest.json").write_text(
+        json.dumps(
+            dict(
+                schema_version=3,
+                trace_id=trace_id,
+                rollout_id=thread,
+                root_thread_id=thread,
+                started_at_unix_ms=1,
+                raw_event_log="trace.jsonl",
+                payloads_dir="payloads",
+            )
+        )
+    )
+    model = live.REVIEWERS["codex"]["model"]
+    targets = tuple(
+        (host / name, data)
+        for name, data in (("a", b"alpha\nxx"), ("b", b"beta\n"), ("c", b"gamma\nzz"))
+    )
+    for path, data in targets:
+        path.write_bytes(data)
+    expected = targets[::2] if skip else targets
+    prompt = "Check synthetic d066a5.\n" + "\n".join(str(p) for p, _ in targets)
+    raw = host / "raw.out"
+    events = list(_events(host, [Read(p, b) for p, b in expected], {"text": "ok"}))
+    events[0]["thread_id"] = thread
+    raw.write_text("".join(json.dumps(e) + "\n" for e in events))
+    calls = [
+        dict(
+            type="function_call",
+            name="exec_command",
+            call_id=f"call_{i}",
+            arguments=json.dumps(dict(cmd=f"cat {p}")),
+        )
+        for i, (p, _) in enumerate(expected)
+    ]
+    header = (
+        "Chunk ID: deabcd\nWall time: 0.0012 seconds\n"
+        "Process exited with code 0\nOriginal token count: 4\nOutput:\n"
+    )
+    outputs = [
+        dict(
+            type="function_call_output",
+            call_id=call["call_id"],
+            output=header + body.decode(),
+        )
+        for call, (_, body) in zip(calls, expected, strict=True)
+    ]
+    user = dict(
+        type="message", role="user", content=[dict(type="input_text", text=prompt)]
+    )
+    requests = [
+        dict(type="response.create", model=model, input=[user]),
+        dict(
+            type="response.create",
+            model=model,
+            previous_response_id="resp_0",
+            input=outputs,
+        ),
+    ]
+    prepared = json.dumps(dict(input=[user, *calls, *outputs]))
+
+    def ref(name, kind):
+        return dict(raw_payload_id=name, kind=dict(type=kind), shard=1)
+
+    payloads = [dict(type="rollout_started", root_thread_id=thread, trace_id=trace_id)]
+    for i in range(2):
+        payloads.extend(
+            [
+                dict(
+                    type="inference_started",
+                    inference_call_id=f"inf{i}",
+                    thread_id=thread,
+                    codex_turn_id="turn1",
+                    model=model,
+                    provider_name="OpenAI",
+                    request_payload=ref(f"req{i}", "inference_request"),
+                    prepared_prompt_payload=ref("prepared", "prepared_prompt"),
+                ),
+                dict(
+                    type="inference_completed",
+                    inference_call_id=f"inf{i}",
+                    response_id=f"resp_{i}",
+                    upstream_request_id=f"request{i}",
+                    response_payload=ref(f"res{i}", "inference_response"),
+                ),
+            ]
+        )
+    payloads.append(dict(type="recording_completed"))
+    result_ref = payloads[3]["request_payload"]
+    result_ref["parts"] = [ref("output", "model_item")]
+    shard = shards / "000001.zst"
+    # Stand in for zstd only. Keep the actual length-prefixed shard records.
+    monkeypatch.setattr(
+        trial, "_decode_trace_shard", lambda path: path.read_bytes(), raising=False
+    )
+
+    def check(*, reply_output=False):
+        lines = []
+        for n, event in enumerate(payloads, 1):
+            turn = event["type"].startswith("inference_")
+            lines.append(
+                json.dumps(
+                    dict(
+                        schema_version=3,
+                        seq=n,
+                        wall_time_unix_ms=n,
+                        rollout_id=thread,
+                        thread_id=thread if turn else None,
+                        codex_turn_id="turn1" if turn else None,
+                        payload=event,
+                    )
+                )
+            )
+        (bundle / "trace.jsonl").write_text("\n".join(lines) + "\n")
+        part = json.dumps(outputs[0])
+        sent = (
+            requests[1] if not reply_output else dict(requests[1], input=outputs[:-1])
+        )
+        fragments = json.dumps(sent).split(part)
+        assert len(fragments) == 2
+        records = {
+            "prepared": prepared,
+            "req0": json.dumps(requests[0]),
+            "req1": json.dumps(fragments),
+            "output": part,
+        }
+        for i in range(2):
+            records[f"res{i}"] = json.dumps(
+                dict(
+                    response_id=f"resp_{i}",
+                    upstream_request_id=f"request{i}",
+                    output_items=(calls + (outputs[-1:] if reply_output else []))
+                    if i == 0
+                    else [],
+                )
+            )
+        with shard.open("wb") as stream:
+            for name, text in records.items():
+                data = text.encode()
+                stream.write(
+                    struct.pack("<HQ", len(name), len(data)) + name.encode() + data
+                )
+        execution = SimpleNamespace(raw_out_path=raw, cli_exit=0, failure_reason=None)
+        return tuple(
+            trial.observe_downstream(
+                execution=execution,
+                targets=targets,
+                checks=[
+                    dict(
+                        source="semantics",
+                        status="downstream",
+                        evidence="synthetic encoded request",
+                    )
+                ],
+                capture=capture,
+                prompt=prompt,
+                cli="codex",
+            )
+        )
+
+    assert check() == expected
+    for where, change in (
+        (payloads[4], dict(type="inference_failed")),
+        (payloads[3], dict(thread_id="another")),
+        (result_ref, dict(capture=dict(status="omitted", original_bytes=123))),
+        (outputs[0], dict(call_id="other")),
+        (calls[0], dict(arguments=json.dumps(dict(cmd=f"cat {host}/decoy")))),
+        (requests[1], dict(previous_response_id="unrelated")),
+        (outputs[0], dict(output=header.replace("code 0", "code 1") + "alpha\nxx")),
+    ):
+        original = where.copy()
+        where.update(change)
+        with pytest.raises((AssertionError, ValueError)):
+            check()
+        where.clear()
+        where.update(original)
+    # A model's own response cannot supply a missing outgoing tool result.
+    # Agreement within the trace cannot substitute for the selected model.
+    refused = []
+    for mismatch in ("reply", "model"):
+        with monkeypatch.context() as change:
+            if mismatch == "model":
+                for entry in (payloads[1], payloads[3], *requests):
+                    change.setitem(entry, "model", "different-profile")
+            try:
+                check(reply_output=mismatch == "reply")
+            except trial.CaptureCheck:
+                refused.append(mismatch)
+    assert refused == ["reply", "model"]
+    outputs[0]["output"] = header + "alpha\nx"
+    assert check() == ((expected[0][0], b"alpha\nx"), *expected[1:])
