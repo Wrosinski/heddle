@@ -1301,9 +1301,45 @@ def test_ac11_harness_history_confirms_observations_only(tmp_path, skip):
     with pytest.raises(AssertionError):
         inspect()
     short.write_bytes(jsonl(rows))
+
+    def reject_uncheckpointed(data, excluded):
+        from contextlib import closing
+
+        with closing(sqlite3.connect(metadata)) as writer:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            writer.execute("INSERT INTO gen_metadata VALUES (2,?)", (data,))
+            writer.commit()
+            log = metadata.with_name(metadata.name + "-wal")
+            assert log.stat().st_size > 0
+            with closing(
+                sqlite3.connect(metadata.as_uri() + "?mode=ro", uri=True)
+            ) as reader:
+                assert reader.execute(
+                    "SELECT max(idx) FROM gen_metadata"
+                ).fetchone() == (2,)
+            before = live.digest(log.read_bytes())
+            with pytest.raises(AssertionError):
+                live.antigravity_history(
+                    jsonl(events), cwd, prompt, expected, store=home, excluded=excluded
+                )
+            assert live.digest(log.read_bytes()) == before
+            writer.execute("DELETE FROM gen_metadata WHERE idx=2")
+            writer.commit()
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("PRAGMA journal_mode=DELETE")
+
     if skip:
         multiline = [f"Record 02/{i:03d} synthetic" for i in range(12)]
         multiline[6] = "Receipt 1587abc043047788"
+        conn.close()
+        leaked = "\n".join(f"{n}: {t}" for n, t in enumerate(multiline[:8], 1)).encode()
+        reject_uncheckpointed(
+            b"\x00".join([*rendered, leaked]),
+            [(targets[1][0], "\n".join(multiline).encode())],
+        )
+        assert inspect()["stored"] == 2
         # This is an omitted file. Only a fragment, never its entire body,
         # is present in otherwise matching generation metadata.
         for start, end in ((1, 8), (5, 9)):
@@ -1385,6 +1421,9 @@ def test_ac11_harness_history_confirms_observations_only(tmp_path, skip):
         assert partial["independent"] is False
         assert partial["pieces"][0] == live.digest(b"alpha\n")
         assert partial["observed_bytes"] == [6, 4, 7]
+        conn.close()
+        reject_uncheckpointed(b"\x00".join(rendered), ())
+        assert inspect()["observed_bytes"] == [6, 4, 7]
         summary["output"] = "2 lines, 8 bytes"
         for log in (full, short):
             log.write_bytes(jsonl(rows))
@@ -1392,6 +1431,15 @@ def test_ac11_harness_history_confirms_observations_only(tmp_path, skip):
         conn.execute("UPDATE gen_metadata SET data=?", (rendered[0],))
     with pytest.raises(AssertionError):
         inspect()
+
+
+def _probe_bytes(i, size, code):
+    records = [
+        f"Record {i:02d}/{j:03d} ".encode() + b"value " * 14 + b"\n"
+        for j in range(size // 95 + 2)
+    ]
+    records[len(records) // 2] = f"Receipt {code}\n".encode()
+    return b"".join(records)[:size]
 
 
 def _measured_probe(case, status, profile, proof_id, *, independent=False):
@@ -1427,12 +1475,7 @@ def _measured_probe(case, status, profile, proof_id, *, independent=False):
     for i, size in enumerate(sizes, 1):
         name = f"part-{i:02d}.txt"
         code = f"{i:016x}"
-        records = [
-            f"Record {i:02d}/{j:03d} ".encode() + b"value " * 14 + b"\n"
-            for j in range(size // 95 + 2)
-        ]
-        records[len(records) // 2] = f"Receipt {code}\n".encode()
-        raw = b"".join(records)[:size]
+        raw = _probe_bytes(i, size, code)
         lines = len(raw.splitlines())
         digest = live.digest(raw)
         fixture.append(dict(path=name, sha256=digest, bytes=size, lines=lines))
@@ -1627,6 +1670,15 @@ def test_ac11_live_measurement_requires_consistent_evidence():
     # The same partial return can count when the history proves the prefix.
     invalid["history"]["observed_bytes"] = [1024, 512, 1024]
     invalid["history"]["pieces"][1] = live.digest(bytes([2]) * 512)
+    with pytest.raises(AssertionError):
+        live.classify_trial(invalid)
+    raw = _probe_bytes(2, 1024, invalid["receipts"][1])
+    assert live.digest(raw) == invalid["fixture"][1]["sha256"]
+    prefix, numbered = live._rendering(raw, 8)
+    assert len(prefix) == 718 and invalid["receipts"][1].encode() in prefix
+    invalid["history"]["observed_bytes"][1] = len(prefix)
+    invalid["history"]["pieces"][1] = live.digest(prefix)
+    invalid["history"]["rendered"][1] = len(numbered.encode())
     assert live.classify_trial(invalid) == "clipped"
     # Independent evidence can still identify a real, attributable shortening.
     measured = _measured_probe("full", "whole", profile, "proof", independent=True)
@@ -1642,7 +1694,15 @@ def test_ac11_live_measurement_requires_consistent_evidence():
     measured["measurement"].update(
         observation="clipped", outcome="limitation", credited=False
     )
+    with pytest.raises(AssertionError):
+        live.classify_trial(measured)
+    middle = measured["downstream"][1]
+    measured["evaluation"]["pieces"][1]["gaps"] = [[len(prefix), 1024]]
+    middle.update(bytes=len(prefix), sha256=live.digest(prefix))
     assert live.classify_trial(measured) == "clipped"
+    middle["sha256"] = "1" * 64
+    with pytest.raises(AssertionError):
+        live.classify_trial(measured)
 
 
 @pytest.mark.parametrize(
@@ -1657,6 +1717,8 @@ def test_ac11_live_measurement_requires_consistent_evidence():
         "source",
         "proof",
         "channels",
+        "receipt",
+        "order",
     ],
 )
 def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
@@ -1667,9 +1729,16 @@ def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
         live.claim(tmp_path, "m3", "antigravity", case, profile, proof_id=key)
         saved = _measured_probe(case, status, profile, key)
         live._write_once(tmp_path / f"antigravity-{case}.json", saved)
-    p = tmp_path / "antigravity-full.json"
+    target = "skip" if missing == "receipt" else "full"
+    p = tmp_path / f"antigravity-{target}.json"
+    assert live.read_case(tmp_path, "antigravity", target)["status"] != "pending"
     changed = json.loads(p.read_bytes())
-    if missing == "tool":
+    if missing == "receipt":
+        assert changed["receipts"][1] == f"{3:016x}"
+        changed["receipts"][1] = f"{2:016x}"
+    elif missing == "order":
+        changed["receipts"][:2] = changed["receipts"][:2][::-1]
+    elif missing == "tool":
         changed["trace"]["events"][1]["tool"] = "list_dir"
     elif missing == "source":
         changed["control_sources"]["fixture"] = "8" * 64
@@ -1692,7 +1761,7 @@ def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
     )
     series = live.read_case(tmp_path, "antigravity", "series")
     assert series["outcome"] == "pending" and not series["credited"]
-    assert live.read_case(tmp_path, "antigravity", "full")["status"] == "pending"
+    assert live.read_case(tmp_path, "antigravity", target)["status"] == "pending"
 
 
 @pytest.mark.parametrize(
@@ -1706,6 +1775,8 @@ def test_ac11_restart_cannot_close_a_damaged_probe(tmp_path, missing):
         "source",
         "proof",
         "channels",
+        "receipt",
+        "order",
     ],
 )
 def test_ac11_restart_requires_demonstrated_prefix(tmp_path, bad):
@@ -1715,13 +1786,16 @@ def test_ac11_restart_requires_demonstrated_prefix(tmp_path, bad):
         live.claim(tmp_path, "m3", "antigravity", case, profile, proof_id=key)
         saved = _measured_probe(case, status, profile, key, independent=True)
         live._write_once(tmp_path / f"antigravity-{case}.json", saved)
-    p = tmp_path / (
-        "antigravity-skip.json"
-        if bad == "unconfirmed-omission"
-        else "antigravity-full.json"
-    )
+    target = "skip" if bad in {"receipt", "unconfirmed-omission"} else "full"
+    p = tmp_path / f"antigravity-{target}.json"
+    assert live.read_case(tmp_path, "antigravity", target)["status"] != "pending"
     changed = json.loads(p.read_bytes())
-    if bad == "tool":
+    if bad == "receipt":
+        assert changed["receipts"][1] == f"{3:016x}"
+        changed["receipts"][1] = f"{2:016x}"
+    elif bad == "order":
+        changed["receipts"][:2] = changed["receipts"][:2][::-1]
+    elif bad == "tool":
         changed["trace"]["events"][1]["tool"] = "list_dir"
     elif bad == "source":
         changed["control_sources"]["fixture"] = "8" * 64

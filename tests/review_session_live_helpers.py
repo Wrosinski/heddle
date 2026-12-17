@@ -341,6 +341,9 @@ def _classify(report):
     assert report["trial_profile"] == _trial_profile(selected), "trial profile"
     process = [report[key] for key in ("launches", "exit", "termination")]
     assert process == [1, 0, "completed"], "process"
+    assert not report.get("diagnostic") and not report.get("cleanup_error"), (
+        "an unrelated diagnostic or cleanup error"
+    )
     seconds = report["provider_seconds"]
     assert type(seconds) in {int, float} and 0 < seconds <= PROVIDER_SECONDS
     assert hexadecimal(report["output_sha256"], 64), "response digest"
@@ -363,6 +366,16 @@ def _classify(report):
     assert hexadecimal(report["control"], 16) and receipts[-1] == report["control"]
     assert len(receipts) == len(set(receipts)) == len(requested) + 1, "receipts"
     assert all(hexadecimal(code, 16) for code in receipts), "receipts"
+    # Each selected receipt, in order, names its frozen piece at its index.
+    # That known source checks stored measurements, never supplies them.
+    known = {}
+    for j, code in zip(requested, receipts[:-1], strict=True):
+        raw = _piece_bytes(j + 1, fixture[j]["bytes"], code)
+        assert code.encode() in raw and [digest(raw), len(raw.splitlines())] == [
+            fixture[j]["sha256"],
+            fixture[j]["lines"],
+        ], "a receipt differs from its piece"
+        known[j] = (raw, code.encode())
 
     trace = report["trace"]
     assert not trace["stream_failure"] and trace["access_violations"] == 0
@@ -396,7 +409,18 @@ def _classify(report):
         for row in checks
     ), "unresolved channel check"
     independent = any(row["status"] == "downstream" for row in checks)
-    upstream = _upstream(report, fixture, requested, hexadecimal)
+    # Only a declared independent source has model-side records: one per
+    # selected piece, in order.
+    downstream = report.get("downstream")
+    if independent:
+        assert [row["path"] for row in downstream] == names, "downstream records"
+        delivered = {
+            j: [row["bytes"], row["sha256"]]
+            for j, row in zip(requested, downstream, strict=True)
+        }
+    else:
+        assert downstream is None, "downstream records without a source"
+    upstream = _upstream(report, fixture, requested, hexadecimal, known)
 
     evaluation = report["evaluation"]
     failures = list(evaluation["failures"])
@@ -415,6 +439,7 @@ def _classify(report):
             # Credit needs the independent channel and an exact upstream return.
             assert independent and upstream[j] in {"whole", None}, "unsupported"
             assert row["gaps"] == [], "gaps"
+            assert delivered[j] == [size, piece["sha256"]], "not the whole piece"
             continue
         # Each other piece has exactly its own failure, in order. A stored
         # original may name the piece by its absolute path.
@@ -447,6 +472,14 @@ def _classify(report):
                 )
             else:
                 assert gaps in (None, [[upstream[j], size]]), "conflicting gaps"
+            if independent:
+                # The model-side copy is the contiguous part the gaps leave,
+                # shorter than the piece and holding its receipt.
+                raw, code = known[j]
+                a, b = _covered(gaps, size)
+                part = raw[a:b]
+                assert len(part) < size and code in part, "unsupported clipping"
+                assert delivered[j] == [len(part), digest(part)], "unrelated copy"
     assert not failures, "an unrelated failure"
     requested_statuses = {statuses[j] for j in requested}
     verdict = (evaluation["credited"], evaluation["outcome"])
@@ -465,11 +498,14 @@ def _classify(report):
     return "clipped"
 
 
-def _upstream(report, fixture, requested, hexadecimal):
+def _upstream(report, fixture, requested, hexadecimal, known):
     """Each requested piece's stored Antigravity history: "whole", or the
-    byte count of the strict prefix stored and summarized instead. Without
-    observed_bytes, an original D10 history is of each exact whole piece.
-    Other adapters keep no history here (None)."""
+    byte count of the strict line prefix stored and summarized instead,
+    each checked against the `known` piece with its rendered length.
+    Without observed_bytes, an original D10 history is of each exact whole
+    piece. Other adapters keep no history here (None)."""
+    from itertools import accumulate
+
     if report["profile"]["cli"] != "antigravity":
         return dict.fromkeys(requested)
     history = report["history"]
@@ -492,13 +528,19 @@ def _upstream(report, fixture, requested, hexadecimal):
         requested, observed, history["pieces"], history["rendered"], strict=True
     ):
         piece = fixture[j]
+        raw, code = known[j]
         assert type(size) is int and size > 0 and type(seen) is int
         if (seen, sha) == (piece["bytes"], piece["sha256"]):
+            assert size == len(_rendering(raw)[1].encode()), "rendered length"
             upstream[j] = "whole"
-        else:
-            assert 0 < seen < piece["bytes"] and hexadecimal(sha, 64), "history"
-            assert sha != piece["sha256"], "conflicting history"
-            upstream[j] = seen
+            continue
+        # Only an actual strict line prefix of that length, holding the code.
+        ends = list(accumulate(map(len, raw.splitlines(keepends=True))))
+        assert seen in ends[:-1], "not a strict line prefix"
+        part, text = _rendering(raw, ends.index(seen) + 1)
+        assert [digest(part), len(text.encode())] == [sha, size], "history"
+        assert code in part, "a prefix without its receipt"
+        upstream[j] = seen
     return upstream
 
 
@@ -507,6 +549,26 @@ def _piece_sizes(case):
     size = 3072 if case in {"full", "skip"} else int(case.split("-")[0])
     count = max(3, (size + 36863) // 36864)
     return [size // count + (i < size % count) for i in range(count)]
+
+
+def _piece_bytes(ordinal, size, code):
+    """The frozen receipt-lines-v1 piece `ordinal` of `size` bytes holding
+    receipt `code` on its middle line."""
+    lines = [
+        f"Record {ordinal:02d}/{n:03d} ".encode() + b"value " * 14 + b"\n"
+        for n in range(size // 95 + 2)
+    ]
+    lines[len(lines) // 2] = f"Receipt {code}\n".encode()
+    return b"".join(lines)[:size]
+
+
+def _covered(gaps, size):
+    """The one contiguous byte range [a, b) of a piece that `gaps` leave."""
+    assert gaps is not None, "unknown gaps"
+    edges = [0, *(edge for gap in gaps for edge in gap), size]
+    spans = [(a, b) for a, b in zip(edges[::2], edges[1::2], strict=True) if a < b]
+    assert len(spans) == 1, "not one contiguous copy"
+    return spans[0]
 
 
 def _replacement(directory, cli):
@@ -973,12 +1035,7 @@ def trial_fixture(host, cli, case):
         code = secrets.token_hex(8)
         codes.append(code)
         # Keep the challenge out of the filename, first line and launch.
-        lines = [
-            f"Record {i + 1:02d}/{n:03d} ".encode() + b"value " * 14 + b"\n"
-            for n in range(length // 95 + 2)
-        ]
-        lines[len(lines) // 2] = f"Receipt {code}\n".encode()
-        raw = b"".join(lines)[:length]
+        raw = _piece_bytes(i + 1, length, code)
         assert len(raw) == length and code.encode() in raw
         path.write_bytes(raw)
         targets.append((path, raw))
@@ -1751,8 +1808,26 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
     # never returned. The latest generation holds each rendering. No
     # generation may hold an omitted fragment or run on past a short return,
     # whose stored extent a record boundary (NUL or the data's end) confirms.
-    _beneath(store, "conversations", f"{session}.db", limit=None)
     database = Path(store).absolute() / "conversations" / f"{session}.db"
+
+    def settled():
+        """The unlinked main database's identity, with no journal beside it.
+        An `immutable` reader would miss pending, even committed, changes."""
+        _beneath(store, "conversations", database.name, limit=None)
+        journals = (database.name + suffix for suffix in ("-wal", "-shm", "-journal"))
+        assert not any(map(os.path.lexists, map(database.with_name, journals))), (
+            "an unsettled database"
+        )
+        info = os.lstat(database)
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    before = settled()
     latest = " FROM gen_metadata ORDER BY idx DESC LIMIT 1"
     queries = dict(
         present="SELECT instr(data, ?1) > 0" + latest,
@@ -1777,6 +1852,7 @@ def antigravity_history(raw, cwd, prompt, expected, *, store, excluded=()):
             holds("bounded", text) and not holds("anywhere", after)
             for text, after in longer
         )
+    assert settled() == before, "the database changed during the observation"
     assert stored == len(expected), "a rendered read is missing from metadata"
     assert not leaked, "the omitted piece is in the generation metadata"
     assert extent, "no stored boundary confirms the extent of a short return"
