@@ -1235,7 +1235,16 @@ def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
         faults.setattr(os, "replace", interrupt)
         interrupted = run_slot(SCAFFOLD, PRIMARY)
     assert not interrupted.ok and not _attempts(state) and len(calls) == 1
+    for failure in (first, interrupted):
+        assert failure.exit_code == 3
+        detail = json.dumps(failure.to_envelope())
+        assert "cleanup" in detail.lower() and root.parent.name in detail
+        assert "listed with the attempt" not in detail
+        assert REPORTS_PENDING in detail
+        for path in remnants:
+            assert Path(path).name in detail
     recovered = run_slot(SCAFFOLD, PRIMARY)
+    assert recovered.exit_code == (4 if retained else 0)
     assert recovered.ok and len(calls) == 1
     assert recovered.data["accepted"] is not retained
     (attempt,) = _attempts(state)
@@ -2366,3 +2375,164 @@ def test_ac3_ac6_claude_staged_window_before_live_retrieval(tmp_path, monkeypatc
         result.to_envelope()
     )
     assert checked, "FAIL AC-3: no private navigation window for the selected branch"
+
+
+@pytest.mark.parametrize("lane", ["codex", "claude"])
+@pytest.mark.parametrize("fault", ["later-io", "oversize"])
+def test_ac5_ac7_audits_complete_peer_event_before_stream_failure(
+    tmp_path, monkeypatch, lane, fault
+):
+    """The first bounded read can carry the only available record of access."""
+    from heddle.gate import results
+    from heddle.gate.runners import structured
+
+    _, state = _scaffold(tmp_path, monkeypatch)
+    calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    slot, peer_slot, adapter = (
+        (PRIMARY, SECONDARY, codex) if lane == "codex" else (SECONDARY, PRIMARY, claude)
+    )
+    peer = run_slot(SCAFFOLD, peer_slot)
+    assert peer.ok and peer.data["accepted"] and len(calls) == 1
+    original = _attempts(state)[0]
+    [target] = (state.parent / "reviews").glob("*.review.json")
+    contents = target.read_bytes()
+    opened = []
+    original_open = Path.open
+
+    def combine(prompt, raw):
+        events = read_event(lane, None, target)
+        prefix = b"".join(json.dumps(e).encode() + b"\n" for e in events)
+        data = prefix + raw.read_bytes()
+        if fault == "oversize":
+            limit = 32_768
+            assert len(data) < limit
+            for module in (results, structured, adapter):
+                monkeypatch.setattr(module, "MAX_STREAM_BYTES", limit, raising=False)
+            raw.write_bytes(data + b"x" * (limit + 1 - len(data)))
+            return
+        raw.write_bytes(data)
+
+        def refuse(path, mode="r", *args, **kwargs):
+            if path == raw and mode == "rb":
+                opened.append(path)
+                if len(opened) > 1:
+                    raise OSError("injected later diagnostic read failure")
+            return original_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", refuse)
+
+    _watch_monitor(monkeypatch, adapter, after=combine)
+    result = run_slot(SCAFFOLD, slot)
+    assert result.exit_code == 3 and not result.ok and len(calls) == 2
+    earlier, failed = _attempts(state)
+    assert earlier == original and target.read_bytes() == contents
+    assert failed["source"] is None and failed["interpretation"] is None
+    reason = failed["outcome"]["reason"]
+    assert reason.startswith("out-of-scope-access") and reason in result.error.message
+    diagnostic = json.dumps(result.to_envelope()) + _log(state, failed)
+    if fault == "oversize":
+        assert "size" in reason.lower() or "size limit" in diagnostic.lower()
+    elif len(opened) > 1:
+        assert "injected later diagnostic read failure" in diagnostic
+
+
+@pytest.mark.parametrize("change_prompt", [False, True])
+def test_ac7_indexed_plan_lists_each_changed_capture(
+    tmp_path, monkeypatch, change_prompt
+):
+    host, state = same_gate_host(tmp_path, monkeypatch, role=PLAN, window="all")
+    override = host / ".heddle/overrides/plan-review.prompt.md"
+    override.parent.mkdir(parents=True, exist_ok=True)
+    override.write_text("Review the plan. " + "x" * 1_048_577)
+    assert _preview(PLAN)["delivery"]["route"] == "indexed"
+    calls = provider_transport(monkeypatch, review_content(PLAN))
+    changed = ["input-index.json", "launch.md"]
+    if change_prompt:
+        changed.append("prompt.md")
+
+    def damage(prompt, raw):
+        assert prompt.name == "launch.md" and not (prompt.parent / "reports").exists()
+        for name in changed:
+            (prompt.parent / name).write_bytes(b"changed")
+
+    _watch_monitor(monkeypatch, codex, after=damage)
+    refused = run_slot(PLAN, PRIMARY)
+    assert len(calls) == 1 and not refused.ok and refused.exit_code == 3
+    (failed,) = _attempts(state)
+    assert failed["source"] is None and failed["interpretation"] is None
+    detail = json.dumps(refused.to_envelope()) + _log(state, failed)
+    for name in changed:
+        assert f"changed ({name})" in detail
+
+
+def test_ac7_indexed_schema_failure_does_not_invent_missing_pointers(
+    tmp_path, monkeypatch
+):
+    _, state = _scaffold(tmp_path, monkeypatch)
+    with (state.parent / "plan.md").open("a") as out:
+        out.write("\n## Technical Architecture\n\n" + "x" * 1048577 + "\n")
+    preview = _preview()
+    assert preview["delivery"]["route"] == "indexed"
+    calls = provider_transport(monkeypatch, review_content(SCAFFOLD))
+    write_text = Path.write_text
+
+    def refuse(path, text, *args, **kwargs):
+        if path.name == "review-schema.json":
+            raise OSError("injected schema write failure")
+        return write_text(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", refuse)
+    refused = run_slot(SCAFFOLD, PRIMARY)
+    assert not calls and not refused.ok and refused.exit_code == 3
+    (failed,) = _attempts(state)
+    assert failed["source"] is None
+    _assert_no_delivery(refused, preview)
+    detail = json.dumps(refused.to_envelope()) + _log(state, failed)
+    assert "injected schema write failure" in detail
+    assert "input-index.json" not in detail and "launch.md" not in detail
+
+
+def test_ac7_ac10_interrupted_batch_lists_both_unrecorded_inventories(
+    tmp_path, monkeypatch
+):
+    """The first save can fail after both members have published their results."""
+    # A witness outside the host keeps the input identity stable across recovery.
+    project = tmp_path / "project"
+    project.mkdir()
+    host, state = _scaffold(project, monkeypatch)
+
+    def report(cli, prompt):
+        with (tmp_path / f"started-{cli}").open("a") as out:
+            out.write("1")
+        return review_content(SCAFFOLD)
+
+    providers(monkeypatch, host, report)
+    replace_state, remove = os.replace, shutil.rmtree
+
+    def interrupt(source, target, *args, **kwargs):
+        if target == state:
+            raise OSError("deliberate interruption of publication")
+        return replace_state(source, target, *args, **kwargs)
+
+    def refuse(path, *args, **kwargs):
+        if Path(path).name == "reports":
+            raise PermissionError("deliberate private cleanup failure")
+        return remove(path, *args, **kwargs)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(os, "replace", interrupt)
+        faults.setattr(shutil, "rmtree", refuse)
+        for _ in range(2):
+            failed = execute_batch()
+            assert not failed.ok and failed.exit_code == 3 and not _attempts(state)
+            assert len(list(tmp_path.glob("started-*"))) == 2
+            kept = list((state.parent / "reviews").glob("*.tmp.*/reports"))
+            assert len(kept) == 2
+            detail = json.dumps(failed.to_envelope())
+            for root in kept:
+                for path in [root.parent / REPORTS_PENDING, *root.iterdir()]:
+                    assert path.relative_to(state.parent).as_posix() in detail
+
+    recovered = execute_batch()
+    assert recovered.ok and recovered.exit_code == 0 and len(_attempts(state)) == 2
+    assert [p.read_text() for p in tmp_path.glob("started-*")] == ["1", "1"]

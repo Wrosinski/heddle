@@ -18,7 +18,6 @@ from heddle.gate.results import (
     MAX_STREAM_BYTES,
     TruncatedReviewError,
     canonical_json,
-    complete_stream_events,
 )
 from heddle.gate.runners.context_window import (
     log_context,
@@ -34,7 +33,11 @@ from heddle.gate.runners.review_scope import (
     reviews_access,
     unrecognized_warning,
 )
-from heddle.gate.runners.structured import read_native_stream
+from heddle.gate.runners.structured import (
+    NativeStream,
+    audited_failure,
+    read_native_stream,
+)
 from heddle.gate.types import (
     CompactionEvent,
     ContextInfo,
@@ -83,13 +86,18 @@ def classify_claude(
     monitor: MonitorResult,
     raw_out: Path,
     events: list[dict[str, Any]],
+    *,
+    content: str | None = None,
 ) -> FailureReason | None:
+    """Classify a returned run. ``content`` is the stream text already read,
+    when there is one; otherwise ``raw_out`` is read for it."""
     # Parsed events only: review prose that mentions a refusal never matches.
     if model_substitution(events) is not None:
         return FailureReason.MODEL_SUBSTITUTED
     if model_refusal(events) is not None:
         return FailureReason.REFUSAL
-    content = _diagnostic_prefix(raw_out)
+    if content is None:
+        content = _diagnostic_prefix(raw_out)
     if (
         monitor.termination is Termination.INACTIVITY or monitor.exit_code != 0
     ) and re.search(r'overloaded_error|"error_status":529', content):
@@ -203,27 +211,54 @@ def execute_claude(
             before_spawn=verify_before_spawn,
         )
     )
+    stream = read_native_stream(paths.raw_out)
+    try:
+        return _claude_result(paths, prepared, monitor, stream)
+    except (OSError, ValueError) as error:
+        audited = audited_failure(
+            paths,
+            monitor,
+            stream,
+            error,
+            lambda events: _reaches_reviews(paths, events),
+        )
+        if audited is None:
+            raise
+        return audited
+
+
+def _claude_result(
+    paths: GatePaths,
+    prepared: PreparedGateRun,
+    monitor: MonitorResult,
+    stream: NativeStream,
+) -> ExecutionResult:
+    """Classify a returned provider run from the stream already read."""
     failure_reason: FailureReason | None
     other_failures: tuple[FailureReason, ...] = ()
     response_warning = None
     response_channel = "claude.structured_output"
     try:
-        events = read_native_stream(paths.raw_out).events
+        events = stream.parse().events
     except (ValueError, UnicodeError) as error:
         append_log(paths.log, f"NativeStreamError: {error}")
         events = []
-        failure_reason = classify_claude(monitor, paths.raw_out, events) or (
+        failure_reason = classify_claude(
+            monitor, paths.raw_out, events, content=stream.text
+        ) or (
             FailureReason.TRUNCATED_OUTPUT
             if isinstance(error, TruncatedReviewError)
             else FailureReason.INVALID_OUTPUT_STRUCTURE
         )
-        if _reaches_reviews(paths, complete_stream_events(paths.raw_out)):
+        if _reaches_reviews(paths, stream.complete_events()):
             # Access outranks the stream failure, which stays a cause and
             # therefore permits no retry.
             other_failures = (failure_reason,)
             failure_reason = FailureReason.OUT_OF_SCOPE_ACCESS
     else:
-        failure_reason = classify_claude(monitor, paths.raw_out, events)
+        failure_reason = classify_claude(
+            monitor, paths.raw_out, events, content=stream.text
+        )
         _log_model_change(paths, events)
         terminals = [event for event in events if event.get("type") == "result"]
         access = _reaches_reviews(paths, events)

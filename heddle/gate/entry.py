@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from heddle.contracts.gate_execution import VALID_OVERRIDE_AXES
@@ -379,7 +379,8 @@ def attempt_cleanup_inventory(
 
     Only the attempt that published ``adopted`` gives artifacts, to be
     recorded with that review, its marker hashed from the bytes that bound it.
-    A second claimant adopts nothing. Every other bound attempt is described
+    They are described by ``private_remnant_notes`` with that outcome. A
+    second claimant adopts nothing. Every other bound attempt is described
     with each remaining file and its digest. Those stay unrecorded, unchanged
     and uncredited.
     """
@@ -451,19 +452,12 @@ def attempt_cleanup_inventory(
             "their private files are adopted. Inspect them before removing them."
         )
     elif claimants and os.path.lexists(claimants[0][0] / REPORTS_DIR):
-        # Otherwise cleanup finished, so the marker is retired as usual.
+        # Otherwise cleanup finished, so the marker is retired as usual. The
+        # adopted files travel with the outcome, which names them itself.
         ((directory, kept),) = claimants
         warnings: list[str] = []
         artifacts = (*_remaining_report_artifacts(workspace, directory, warnings), kept)
-        notes.extend(
-            (
-                f"Private input cleanup did not finish for attempt "
-                f"{directory.name}, which published {publication}. Its remaining "
-                "private files and launch marker are listed with the attempt that "
-                "records that review.",
-                *warnings,
-            )
-        )
+        notes.extend(warnings)
     for directory, kept, name in others:
         warnings = []
         reports = _remaining_report_artifacts(workspace, directory, warnings)
@@ -481,6 +475,41 @@ def attempt_cleanup_inventory(
             )
         )
     return artifacts, tuple(notes)
+
+
+def private_remnant_notes(artifacts: Iterable[ArtifactRef]) -> tuple[str, ...]:
+    """Describe each attempt's remaining private files and launch marker from
+    an outcome's own validated inventory, so a response names every one of
+    them whether or not recording that outcome succeeds.
+
+    Only an attempt whose private files remain is described. A launch marker
+    alone is retired as usual once its outcome is recorded.
+    """
+    from heddle.gate.io import REPORTS_DIR, REPORTS_PENDING
+
+    remaining: dict[PurePosixPath, list[ArtifactRef]] = {}
+    markers: dict[PurePosixPath, ArtifactRef] = {}
+    for ref in artifacts:
+        path = PurePosixPath(ref.path)
+        if ref.role != "temporary":
+            continue
+        if path.parent.name == REPORTS_DIR:
+            remaining.setdefault(path.parent.parent, []).append(ref)
+        elif path.name == REPORTS_PENDING:
+            markers[path.parent] = ref
+    notes: list[str] = []
+    for directory, files in remaining.items():
+        marker = markers.get(directory)
+        listed = "; ".join(
+            f"{ref.path} (sha256 {ref.sha256})"
+            for ref in (*files, *(() if marker is None else (marker,)))
+        )
+        kept = "private files" if marker is None else "private files and launch marker"
+        notes.append(
+            f"Private input cleanup did not finish for attempt {directory.name}. "
+            f"Its remaining {kept}: {listed}. Inspect them before removing them."
+        )
+    return tuple(notes)
 
 
 def unrecorded_review_results(

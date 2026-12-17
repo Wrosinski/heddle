@@ -375,17 +375,19 @@ def read_bounded(path: Path, maximum: int = MAX_REVIEW_BYTES) -> bytes:
     return raw
 
 
-def complete_stream_events(path: Path) -> list[dict[str, Any]]:
-    """Every complete provider event line, skipping lines that do not parse.
+def complete_events(raw: bytes) -> list[dict[str, Any]]:
+    """Every complete provider event line in ``raw``, skipping lines that do
+    not parse.
 
     A stream cut inside an event, or merging a partial line before a later
     complete one, still shows what its complete events did, so access is
-    checked before any retry of its truncated output.
+    checked before any retry of its truncated output. Past the stream limit
+    only the complete lines before it are read, so a record the limit cuts
+    is never parsed.
     """
-    try:
-        raw = read_bounded(path, MAX_STREAM_BYTES)
-    except (OSError, ValueError):
-        return []
+    if len(raw) > MAX_STREAM_BYTES:
+        raw = raw[:MAX_STREAM_BYTES]
+        raw = raw[: raw.rfind(b"\n") + 1]
     events = []
     for line in raw.splitlines():
         if not line.strip().startswith(b"{"):

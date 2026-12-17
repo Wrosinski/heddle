@@ -289,6 +289,14 @@ def _report_cleanup(notes: Iterable[str]) -> None:
         collected.update(dict.fromkeys(notes))
 
 
+def _report_remnants(outcome: GateOutcome) -> None:
+    """Name the private files a ready completion's attempt left behind, from
+    the inventory validated with it, whether or not it is ever recorded.
+    Notes are collected once each, so a completion reported again at another
+    boundary adds nothing."""
+    _report_cleanup(entry.private_remnant_notes(outcome.artifacts))
+
+
 def _execute_gate(parsed: RunGate) -> HeddleResult:
     gate_type = GATES.get(parsed.gate)
     if gate_type is None:
@@ -1514,6 +1522,9 @@ def _stop_publication(members: list[_BatchMember], publication: _Publication) ->
         if member.publication != "pending":
             continue
         outcome = member.completion
+        if outcome is not None and not isinstance(outcome, ReuseResult):
+            # A completion whose turn never came still names its own remnants.
+            _report_remnants(outcome)
         if outcome is None:
             member.publication = "not-produced"
         elif not isinstance(outcome, ReuseResult) and (
@@ -1546,6 +1557,7 @@ def _interrupted_batch(
             except (OSError, ValueError, KernelError):
                 recovered = None
         if recovered is not None:
+            _report_remnants(recovered)
             member.completion = recovered
             member.execution = _execution_name(recovered)
             member.publication = "recoverable"
@@ -1573,6 +1585,7 @@ def _accept_batch_outcome(
     member: _BatchMember,
     outcome: GateOutcome,
 ) -> None:
+    _report_remnants(outcome)
     if member.policy.assignment is not None and outcome.gate_exit == 0:
         outcome, _current = _check_completed_source(
             resolved.snapshot,
@@ -2791,13 +2804,14 @@ def _retained_reuse(
             },
             adopted=orphan,
         )
-        _report_cleanup(notes)
+        adopted = _with_leftovers(orphan, leftovers)
+        _report_cleanup((*notes, *entry.private_remnant_notes(adopted.artifacts)))
         recovered = recording.record_retained_review(
             workspace / WORKSPACE_STATE,
             outcome=_with_basis_manifest(
                 resolved.config.root,
                 workspace,
-                _with_leftovers(orphan, leftovers),
+                adopted,
                 manifest,
                 None,
             ),

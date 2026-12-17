@@ -482,17 +482,37 @@ def verify_staged_input(path: Path, expected: bytes, label: str) -> None:
 type StagedInput = tuple[Path, bytes, str]
 
 
-def staged_input_failures(inputs: Iterable[StagedInput]) -> list[str]:
-    """Check each staged file on its own and name every one that differs."""
-    failures: list[str] = []
+def _staged_failures(inputs: Iterable[StagedInput]) -> list[tuple[str, Exception]]:
+    found: list[tuple[str, Exception]] = []
     for path, expected, label in inputs:
         try:
             verify_staged_input(path, expected, label)
         except ValueError as error:
-            failures.append(str(error))
+            found.append((str(error), error))
         except OSError as error:
-            failures.append(f"{label} ({path.name}): {error.strerror or error}")
-    return failures
+            found.append((f"{label} ({path.name}): {error.strerror or error}", error))
+    return found
+
+
+def staged_input_failures(inputs: Iterable[StagedInput]) -> list[str]:
+    """Check each staged file on its own and name every one that differs."""
+    return [message for message, _ in _staged_failures(inputs)]
+
+
+def verify_staged_inputs(inputs: Iterable[StagedInput]) -> None:
+    """Check each staged file on its own, then raise one failure naming every
+    one that differs. A single failure is raised exactly as that file's check
+    raised it. Several are joined in an OSError when any could not be read,
+    else in a ValueError."""
+    found = _staged_failures(inputs)
+    if not found:
+        return
+    if len(found) == 1:
+        raise found[0][1]
+    message = ". ".join(text for text, _ in found)
+    if any(isinstance(error, OSError) for _, error in found):
+        raise OSError(message)
+    raise ValueError(message)
 
 
 def verify_optional_reports(

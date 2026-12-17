@@ -51,7 +51,7 @@ from heddle.gate.runners.antigravity import (
     transport_sizes as antigravity_transport_sizes,
 )
 from heddle.gate.runners.claude import execute_claude
-from heddle.gate.runners.codex import execute_codex, navigation_pointers
+from heddle.gate.runners.codex import execute_codex
 from heddle.gate.runners.codex import transport_sizes as codex_transport_sizes
 from heddle.gate.summary import build_summary, write_summary
 from heddle.gate.types import (
@@ -85,9 +85,12 @@ def _launch_input(
     prepared: PreparedGateRun,
     checkout: Path,
     cleanup_failures: list[str],
+    progress: LaunchProgress,
 ) -> Iterator[PreparedGateRun]:
     """Only the physical transport sees the private path. Keep the logical capture.
 
+    After the launch, one check covers the staged prompt, each private file
+    and each launch file the adapter reported staging in ``progress``.
     A final cleanup failure after a returned result is logged and added to
     ``cleanup_failures`` for the caller to report with any failed outcome.
     """
@@ -117,13 +120,7 @@ def _launch_input(
         launch = replace(prepared, transport=transport, antigravity_route=route)
         yield launch
         # One check names every damaged staged input and private file.
-        verify_optional_reports(
-            paths,
-            launch,
-            pointers=navigation_pointers(paths, launch)
-            if launch.invocation.exec_config.cli == "codex"
-            else (),
-        )
+        verify_optional_reports(paths, launch, pointers=tuple(progress.staged))
     except BaseException as original:
         # A stuck private directory must not replace the dispatch failure.
         # The failure inventory also records any remaining report pieces.
@@ -260,7 +257,11 @@ class GateRunner:
             execution = None
             try:
                 with _launch_input(
-                    paths, prepared, resolved_ctx.repo_root, self._cleanup_failures
+                    paths,
+                    prepared,
+                    resolved_ctx.repo_root,
+                    self._cleanup_failures,
+                    self._progress,
                 ) as launch:
                     paths.prompt.write_text(launch.transport.stdin, encoding="utf-8")
                     planned = physical_delivery(launch, paths.temp_dir)

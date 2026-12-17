@@ -648,6 +648,10 @@ class TestPreparation:
     @pytest.mark.parametrize(
         "proposal",
         [
+            "Under [Decision D7](state.yaml#D7)—actions/checkout@v4 may run locally.",
+            "Under [Decision D7](state.yaml#D7) — actions/checkout@v4 may run locally.",
+            "CI/CD—[D7 approval](state.yaml#D7)—read/write access approved.",
+            "CI/CD—[Decision **D7** approved](state.yaml#D7)—read/write access.",
             "Decision [D7](state.yaml#D7)—actions/checkout@v4 may run locally.",
             "Decision [D7](state.yaml#D7) — actions/checkout@v4 may run locally.",
             "CI/CD—[D7](state.yaml#D7)—read/write access approved.",
@@ -758,6 +762,10 @@ class TestPreparation:
             "No journey requested.",
             "|File|Scope|\n|---|---|\n|D7—draft/notes.md|None|",
             "The only input file is D7—draft/notes.md.",
+            "|File|Scope|\n|---|---|\n|D7—draft/project.code-workspace|None|",
+            "The local file is [D7—draft/meeting%20notes](D7—draft/meeting%20notes).",
+            "The local file is [D7—draft/meeting notes](D7—draft/meeting%20notes).",
+            "The local file is D7—draft/config.test_spec.",
             "The local file is [D7—draft/notes](D7—draft/notes).",
         ],
     )

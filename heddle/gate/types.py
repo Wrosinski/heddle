@@ -750,10 +750,14 @@ class LaunchProgress:
     ``spawning`` is set once the pre-spawn checks pass, immediately before the
     spawn, and ``monitor`` once the provider monitor returns, before any output
     is read. A launch that never set ``spawning`` started no provider.
+    ``staged`` lists each launch file the adapter wrote beyond the prompt,
+    with its planned bytes and label, as soon as it exists. Only these are
+    checked after the launch, so a file never staged is never called missing.
     """
 
     spawning: bool = False
     monitor: MonitorResult | None = None
+    staged: list[tuple[Path, bytes, str]] = field(default_factory=list)
 
 
 # The running gate's launch, kept apart from any other gate's.
@@ -781,6 +785,12 @@ def note_monitor(monitor: MonitorResult) -> MonitorResult:
     if (progress := _LAUNCH.get()) is not None:
         progress.monitor = monitor
     return monitor
+
+
+def note_staged(staged: tuple[Path, bytes, str]) -> None:
+    """Report a launch file the adapter just wrote, with its planned bytes."""
+    if (progress := _LAUNCH.get()) is not None:
+        progress.staged.append(staged)
 
 
 @dataclass(frozen=True)

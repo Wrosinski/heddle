@@ -1217,23 +1217,24 @@ _PROPOSAL_END = re.compile(r"#{1,3} ")
 # closing punctuation. Every part of the word must belong to that grammar, so
 # no ID is read from inside a URL, an email address or a path.
 #
-# Markdown structure is read first (see _inline_grants). Only unformatted text
-# falls to this lexical convention. Words end at whitespace. Table cells are
-# the parser's, so a pipe in text, escaped or not, is part of a word. En and
-# em dashes also end words within an unspaced run, but a URL or path runs to
-# the next space. Words before a slash stay prose, as D7 does in
+# Markdown structure is read first (see _inline_grants). Only unformatted text,
+# including each link label on its own, falls to this lexical convention, as
+# docs/workflow/host-integration.md describes it. Words end at whitespace.
+# Table cells are the parser's, so a pipe in text, escaped or not, is part of
+# a word. En and em dashes also end words within an unspaced run, but a URL or
+# path runs to the next space. Words before a slash stay prose, as D7 does in
 # D7—read/write, and the slashed part and the rest of the run are data, as
-# D96 is in docs/file–D96. A run whose last slashed segment has a file suffix,
-# such as D7—draft/notes.md, is a path and data whole. So is a run holding an
-# email address or an @version. Unformatted text cannot say which of
-# D7—draft/notes and D7—read/write is a path, so both cite D7. Spacing the dash
-# (D7 — draft/notes), linking the decision ([D7](state.yaml#D7)) or writing the
-# path as code makes the intent explicit.
+# D96 is in docs/file–D96. A run whose last slashed segment is a filename with
+# a suffix, any text after a dot, as in D7—draft/notes.md or
+# D7—draft/project.code-workspace, is a path and data whole. So is a run
+# holding an email address or an @version. Unformatted text cannot say which
+# of D7—draft/notes and D7—read/write is a path, so both cite D7. Spacing the
+# dash (D7 — draft/notes), linking the decision ([D7](state.yaml#D7)) or
+# writing the path as code makes the intent explicit.
 _WORD_BREAK = re.compile(r"\s+")
 _DASH = re.compile(r"[\u2013\u2014]+")
 _EMAIL = re.compile(r"\w@")
 _CLOSING = ")]\"'”’.,;:!?"
-_SUFFIXED_PATH = re.compile(r".*/[^/]*\.[^\W_]+")
 _DECISION = re.compile(r"D[0-9]+")
 _DECISION_CITATION = re.compile(
     rf"[(\[\"'“‘]*(D[0-9]+(?:[/,]D[0-9]+)*)(?:['’]s)?[{re.escape(_CLOSING)}]*"
@@ -1293,17 +1294,17 @@ def _inline_grants(
 
     Markdown structure decides before any word is read:
 
-    - A code span or an explicit link label that is wholly a decision
-      citation, emphasis included, stands alone. Whatever text touches it
-      neither joins it nor hides it.
+    - Every link label is read on its own, apart from the text around it, so
+      neither side can join or hide the other. Its own text, emphasis
+      included, is read like any prose, as in [Decision **D7**](state.yaml#D7).
     - An autolink, and a link that displays its own destination, as a file
       link showing its path does, are data.
-    - Emphasis and the markup of any other link join the words around them.
-      Every other element separates them.
+    - A code span that is wholly a decision citation cites it.
+    - Emphasis joins the words around it. Every other element separates them.
 
-    The remaining text, other link labels included, is read by the lexical
-    convention above. Link sources are named as each link closes, then the
-    decisions in the order the run cites them.
+    Text is then read by the lexical convention above. A link's destination
+    never cites a decision. Link sources are named as each link closes, then
+    the decisions in the order the run cites them.
     """
     decisions: list[str] = []
     prose: list[str] = []
@@ -1325,6 +1326,7 @@ def _inline_grants(
     label: list[Token] = []
     for child in children:
         if child.type == "link_open":
+            separate()
             link, label = child, []
             continue
         if link is None:
@@ -1337,14 +1339,10 @@ def _inline_grants(
         href = str(link.attrGet("href") or "")
         autolink = link.markup == "autolink"
         link = None
-        if autolink or _displays_destination("".join(parts), href):
-            separate()
-        elif cited := _cited("".join(parts)):
-            separate()
-            decisions.extend(cited)
-        else:
+        if not autolink and not _displays_destination("".join(parts), href):
             for item in label:
                 read(item)
+        separate()
         if not autolink:
             local = _local_reference(href, plan)
             if local is not None and (
@@ -1365,10 +1363,14 @@ def _cited(word: str) -> list[str]:
 
 def _displays_destination(label: str, href: str) -> bool:
     """Whether a link's visible text is its own destination, with or without
-    its fragment. The parser percent-encodes a destination, so it is decoded
-    first. Such a label shows a path or address, never a citation."""
-    shown = label.strip()
-    target = unquote(href)
+    its fragment. Such a label shows a path or address, never a citation.
+
+    The parser percent-encodes a destination, and a label may show the same
+    path encoded or not, so both are compared decoded. Text that is not
+    valid percent-encoded UTF-8 is compared as written.
+    """
+    shown = _decoded(label.strip())
+    target = _decoded(href)
     return bool(shown) and any(
         posixpath.normpath(shown) == posixpath.normpath(candidate)
         for candidate in (target, target.partition("#")[0])
@@ -1376,11 +1378,25 @@ def _displays_destination(label: str, href: str) -> bool:
     )
 
 
+def _decoded(text: str) -> str:
+    try:
+        return unquote(text, errors="strict")
+    except UnicodeDecodeError:
+        return text
+
+
+def _names_file(run: str) -> bool:
+    """Whether an unspaced run ends in a slashed path whose last segment is a
+    filename with a suffix, whatever characters the suffix uses."""
+    _, slash, name = run.rstrip(_CLOSING).rpartition("/")
+    return bool(slash) and "." in name
+
+
 def _prose_words(prose: str) -> Iterator[str]:
     """Each word of unformatted ``prose`` that can be a citation, by the
     lexical convention above."""
     for run in _WORD_BREAK.split(prose):
-        if _EMAIL.search(run) or _SUFFIXED_PATH.fullmatch(run.rstrip(_CLOSING)):
+        if _EMAIL.search(run) or _names_file(run):
             continue
         for word in _DASH.split(run):
             if "/" in word and not _DECISION_CITATION.fullmatch(word):
