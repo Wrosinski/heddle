@@ -463,7 +463,7 @@ class GateRunner:
             canonical = serialize_review_result(result)
             view = render_review_markdown(result)
         except ValueError as error:
-            append_log(paths.log, f"ReviewValidationError: {error}")
+            self._append(paths, f"ReviewValidationError: {error}", execution)
             if prepared.assignment_id is not None:
                 return self._retained_success(
                     ctx,
@@ -501,7 +501,7 @@ class GateRunner:
                 prepared=prepared,
             )
         except OSError as error:
-            append_log(paths.log, f"CanonicalPublicationError: {error}")
+            self._append(paths, f"CanonicalPublicationError: {error}", execution)
             return self._failure_exit(
                 ctx=ctx,
                 paths=paths,
@@ -520,7 +520,7 @@ class GateRunner:
                 rotate_output=False,
             )
         for warning in warnings:
-            append_log(paths.log, f"ViewPublicationWarning: {warning}")
+            self._append(paths, f"ViewPublicationWarning: {warning}", execution)
         summary = build_summary(
             ctx=ctx,
             args=self.args,
@@ -552,8 +552,8 @@ class GateRunner:
         # Preserve each native execution's diagnostic projection for trajectory
         # archival; the canonical result already has an immutable digest path.
         write_summary(content_summary, summary)
-        append_log(paths.log, f"CanonicalResult: {paths.output}")
-        append_log(paths.log, "Status:    success")
+        self._append(paths, f"CanonicalResult: {paths.output}", execution)
+        self._append(paths, "Status:    success", execution)
         cleanup_previous_artifacts(paths)
         if not self.args.preserve_success_artifacts:
             cleanup_temp_dir(paths)
@@ -574,6 +574,11 @@ class GateRunner:
 
         try:
             capture = capture_review(prepared, execution, warning)
+            # A cleanup failure the gate log could not record stays with the
+            # capture, before it is published.
+            capture = replace(
+                capture, warnings=(*capture.warnings, *self._unlogged_cleanup)
+            )
             paths, publication_warnings = publish_review_result(
                 paths,
                 serialize_capture(capture),
@@ -583,7 +588,7 @@ class GateRunner:
                 prepared=prepared,
             )
         except (OSError, ValueError) as error:
-            append_log(paths.log, f"CaptureStorageError: {error}")
+            self._append(paths, f"CaptureStorageError: {error}", execution)
             return self._failure_exit(
                 ctx=ctx,
                 paths=paths,
@@ -598,7 +603,7 @@ class GateRunner:
                 rotate_output=False,
                 preserve_artifacts=True,
             )
-        warnings = [*capture.warnings, *publication_warnings, *self._unlogged_cleanup]
+        warnings = [*capture.warnings, *publication_warnings]
         summary = build_summary(
             ctx=ctx,
             args=self.args,
@@ -624,9 +629,11 @@ class GateRunner:
         )
         write_summary(paths.summary, summary)
         write_summary(content_summary, summary)
-        append_log(paths.log, f"RetainedResponse: {paths.output}")
-        append_log(
-            paths.log, "Status: retained; interpret without another provider call"
+        self._append(paths, f"RetainedResponse: {paths.output}", execution)
+        self._append(
+            paths,
+            "Status: retained; interpret without another provider call",
+            execution,
         )
         return summary, 0
 
@@ -697,12 +704,16 @@ class GateRunner:
         """Append one gate-log line. After the adapter established
         out-of-scope access, a log that cannot take it never costs that
         verdict or its causes: its error is kept for an execution failure.
-        Any other write failure is raised."""
-        log = RunLog(
-            paths,
-            access=execution is not None
-            and execution.failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS,
+        Once the log refused this gate's cleanup warning, it is known
+        unavailable and no other line is written to it, so the returned
+        outcome stands. Any other write failure is raised."""
+        access = (
+            execution is not None
+            and execution.failure_reason is FailureReason.OUT_OF_SCOPE_ACCESS
         )
+        if self._unlogged_cleanup and not access:
+            return
+        log = RunLog(paths, access=access)
         with log.kept():
             append_log(paths.log, text)
         if self._lost is None:

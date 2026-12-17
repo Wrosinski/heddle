@@ -345,7 +345,34 @@ def _enable_anti(host):
     write(config, data)
 
 
-@pytest.mark.parametrize("mandatory", ["complete", "omitted", "failed"])
+_SHELL_UPDATES = ("no-late", "new-index", "reused", "reused-then-response")
+
+
+def _interleaved_shell(stream, cwd, command, output, change, later):
+    """The relative command completes before any later change of directory."""
+    stream.shell(cwd).send("pwd\n")
+    pwd = stream.events[-1]["step_update"]
+    pwd["tool_info"]["output"] = f"{cwd}\n"
+    stream.send(command + "\n")
+    completed = stream.events[-1]["step_update"]
+    assert completed["state"] == "DONE"
+    assert completed["step_index"] == pwd["step_index"] + 1
+    completed["tool_info"]["output"] = output
+    if later == "no-late":
+        return
+    stream.send(f"cd {change}\n")
+    if later == "new-index":
+        return
+    for event in stream.events[-2:]:
+        event["step_update"]["step_index"] = pwd["step_index"]
+    if later == "reused-then-response":
+        stream.step("agent_response")
+        stream.events[-1]["step_update"]["step_index"] = pwd["step_index"]
+
+
+@pytest.mark.parametrize(
+    "mandatory", ["complete", "omitted", "failed", "untargeted", *_SHELL_UPDATES]
+)
 def test_ac6_optional_pages_cannot_replace_mandatory_chunks(
     tmp_path, monkeypatch, mandatory
 ):
@@ -370,9 +397,21 @@ def test_ac6_optional_pages_cannot_replace_mandatory_chunks(
     def controlled_read(stream, path, **kwargs):
         path = Path(path)
         if path.name.startswith("chunk-") and path.suffix == ".txt":
-            chunks.append(path)
+            chunks.append(path.stat().st_size)
             if len(chunks) == 1 and mandatory == "omitted":
                 return stream
+            if len(chunks) == 1 and mandatory in (*_SHELL_UPDATES, "untargeted"):
+                control = mandatory == "untargeted"
+                target = state.parent / "plan.md" if control else path
+                relative = target.relative_to(host)
+                _interleaved_shell(
+                    stream,
+                    host,
+                    f"wc -c {relative}",
+                    f"{target.stat().st_size} {relative}\n",
+                    state.parent.relative_to(host),
+                    "reused-then-response" if control else mandatory,
+                )
             return stream.tool(
                 "read_file",
                 {"Path": str(path)},
@@ -399,11 +438,20 @@ def test_ac6_optional_pages_cannot_replace_mandatory_chunks(
     )
     result = execute(ops.RunGate(SCAFFOLD, feature=V7_FEATURE, **NEON))
     assert len(calls) == 1 and len(chunks) >= 2
-    if mandatory == "complete":
-        assert result.ok and result.data["accepted"], result.error
+    (attempt,) = _attempts(state)
+    if mandatory in {"complete", "untargeted"}:
+        assert result.exit_code == 0 and result.ok and result.data["accepted"]
+        assert attempt["outcome"]["kind"] == "canonical-review"
     else:
-        assert not result.ok and "antigravity-incomplete-coverage" in json.dumps(
-            result.to_envelope()
+        assert result.exit_code == 3 and not result.ok
+        assert attempt["source"] is None and attempt["interpretation"] is None
+        assert attempt["outcome"]["kind"] == "engine-failure"
+        assert attempt["outcome"]["reason"].startswith(
+            "antigravity-incomplete-coverage"
+        )
+        assert "antigravity-incomplete-coverage" in result.error.message
+        assert f"capture bytes [0, {chunks[0]}) have no credited read" in _log(
+            state, attempt
         )
         assert gate_runs(state)[0]["verdict"]["status"] == "error"
     assert len(opened) >= 2, "FAIL AC-6: no optional reads beside mandatory chunks"
@@ -1286,7 +1334,14 @@ def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
 
 @pytest.mark.parametrize(
     "later",
-    ["none", "response", "replaced-listing", "audit-write-error", "status-write-error"],
+    [
+        "none",
+        "response",
+        "replaced-listing",
+        "audit-write-error",
+        "status-write-error",
+        *_SHELL_UPDATES,
+    ],
 )
 def test_ac5_ac7_antigravity_keeps_completed_peer_access(tmp_path, monkeypatch, later):
     """A completed peer read remains decisive across updates and diagnostics."""
@@ -1306,6 +1361,16 @@ def test_ac5_ac7_antigravity_keeps_completed_peer_access(tmp_path, monkeypatch, 
 
     def access(cli, text, stream):
         assert cli == "antigravity"
+        if later in _SHELL_UPDATES:
+            _interleaved_shell(
+                stream,
+                state.parent,
+                f"cat {artifact.relative_to(state.parent)}",
+                before.decode(),
+                "..",
+                later,
+            )
+            return
         if later == "replaced-listing":
             stream.run("rg -l TODO plans", str(artifact.relative_to(host)))
             initial = stream.events[-1]["step_update"]
@@ -1914,9 +1979,11 @@ def test_ac7_cleanup_leaves_one_peer_for_standalone_verification(tmp_path, monke
     ]
 
 
-@pytest.mark.parametrize("access", ["allowed", "peer"])
+@pytest.mark.parametrize("access", ["allowed", "retained", "peer"])
 @pytest.mark.parametrize(
-    "log_failure", [False, True], ids=["cleanup-only", "cleanup-and-log"]
+    "log_failure",
+    [0, 1, 2, None],
+    ids=["cleanup-only", "cleanup-and-log", "next-write", "persistent"],
 )
 def test_ac7_ac10_cleanup_log_failure_preserves_the_returned_outcome(
     tmp_path, monkeypatch, access, log_failure
@@ -1944,9 +2011,10 @@ def test_ac7_ac10_cleanup_log_failure_preserves_the_returned_outcome(
             return read_event(cli, stream, artifact, output=before.decode())
         return []
 
-    calls = providers(
-        monkeypatch, host, lambda *_: review_content(SCAFFOLD), event=observe
-    )
+    response = review_content(SCAFFOLD)
+    if access == "retained":
+        response["extra"] = "Needs interpretation"
+    calls = providers(monkeypatch, host, lambda *_: response, event=observe)
     remove = shutil.rmtree
     append = runner.append_log
 
@@ -1956,18 +2024,20 @@ def test_ac7_ac10_cleanup_log_failure_preserves_the_returned_outcome(
         return remove(path, *args, **kwargs)
 
     def fail_warning(log, message):
-        if message.startswith("CleanupWarning:"):
+        if (failed_writes or message.startswith("CleanupWarning:")) and (
+            log_failure is None or len(failed_writes) < log_failure
+        ):
             failed_writes.append(message)
             raise OSError("injected cleanup diagnostic write failure")
         return append(log, message)
 
     with monkeypatch.context() as faults:
         faults.setattr(shutil, "rmtree", refuse)
-        if log_failure:
+        if log_failure != 0:
             faults.setattr(runner, "append_log", fail_warning)
         result = run_slot(SCAFFOLD, PRIMARY)
     assert len(calls) == len(first_calls) == 1 and remaining
-    assert bool(failed_writes) == log_failure
+    assert bool(failed_writes) == (log_failure != 0)
     earlier, attempt = _attempts(state)
     assert earlier == original and artifact.read_bytes() == before
     inventory = {state.parent / a["path"]: a["sha256"] for a in attempt["artifacts"]}
@@ -1980,15 +2050,28 @@ def test_ac7_ac10_cleanup_log_failure_preserves_the_returned_outcome(
         reason = attempt["outcome"]["reason"]
         assert reason.startswith("out-of-scope-access"), reason
         assert reason in result.error.message
+    elif access == "retained":
+        assert result.exit_code == 4 and result.ok and not result.data["accepted"]
+        assert attempt["outcome"]["kind"] == "usable-capture"
+        capture = decode_capture((host / result.data["artifact"]).read_bytes())
+        assert b"Needs interpretation" in capture.raw_stream
+        assert (
+            interpret_capture(capture, review_content(SCAFFOLD)).invocation
+            == capture.invocation
+        )
     else:
         assert result.exit_code == 0 and result.ok and result.data["accepted"]
         assert attempt["outcome"]["kind"] == "canonical-review"
         assert result.data["run_id"] == attempt["attempt_id"]
+    if access != "peer":
+        # Reconciliation must keep this outcome and its original attempt.
+        run_slot(SCAFFOLD, PRIMARY)
+        assert _attempts(state) == [earlier, attempt] and len(calls) == 1
     detail = json.dumps(result.to_envelope()) + _log(state, attempt)
     assert (
         attempt["attempt_id"] in detail and "injected private cleanup failure" in detail
     )
-    if log_failure:
+    if log_failure != 0:
         assert "injected cleanup diagnostic write failure" in detail
 
 
