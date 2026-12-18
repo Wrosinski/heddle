@@ -14,24 +14,14 @@ Rerun the recorded verification scope when fresh proof is required; never restam
 old bytes or edit the reference by hand. A v8 workspace is unsupported by the
 current runtime and must remain with its compatible pinned supervisor.
 
-If preparation returns `antigravity-input-too-large`, no provider started
-in that batch. Use `heddle show-prompt` to reproduce the refusal without
-a launch. Inspect `error.details.delivery` for the refusing reviewer.
-Antigravity limits `required_bytes` to 250,000 UTF-8 bytes,
-including the launch text sent as mandatory chunks. Compare `sizes.core`,
-`sizes.fixed`, `sizes.navigation` and `sizes.required_inline` to locate
-the largest contribution. The last includes lists that must stay inline.
-The private index, optional lists and report bodies are outside that count.
-`required_volume_bytes` also includes the separate system input and any
-required files. A refused launch has no physical standard input.
-
-Check the required diff and selected sources. For an unstarted round,
-obtain approval for another lane and amend the feature policy as directed.
-If Heddle identifies a pending attempt, run the original slot to recover
-it first. A completed response can still need recording or interpretation.
-Once a round has a recorded attempt, its reviewers stay fixed. Reduce
-editable input such as a verbose template while preserving every required
-source and duty. Preview again before retrying.
+No current preparation refuses Antigravity chunked delivery on size;
+`antigravity-input-too-large` is retained for compatibility with older
+recorded states and summaries. Use `heddle show-prompt` to inspect a
+reviewer's `delivery` breakdown (`sizes.core`, `sizes.fixed`,
+`sizes.navigation`, `sizes.required_inline`, `sizes.required_files` for
+earlier reports delivered via `private_inputs`, `sizes.optional`, and
+`sizes.index`). If an older recorded attempt carries
+`antigravity-input-too-large`, rerun the gate on the current Heddle.
 
 ## Exit status of a recorded round
 

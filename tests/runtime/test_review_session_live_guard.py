@@ -333,6 +333,7 @@ def test_ac6_harness_real_assignment_has_two_distinguishable_prior_sources(
         assert "Do not run tests, Python, Git or experiments" in source
         assert instruction in source
     assert codes[2] in state.read_text()
+    assert shown.data["delivery"]["sizes"]["required_files"] > 0
     assert shown.data["delivery"]["optional_bytes"] > 0
 
 

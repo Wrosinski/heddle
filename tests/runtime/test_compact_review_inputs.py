@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -155,9 +154,10 @@ def test_ac1_ac3_ac8_public_preview_replay_and_zero_read_closure(tmp_path, monke
     assert "delivery" in shown, "FAIL AC-8: show-prompt has no delivery totals"
     sizes = shown["delivery"]
     assert sizes["route"] == "stdin"
-    assert sizes["optional_bytes"] == sum(
+    assert sizes["sizes"]["required_files"] == sum(
         (state.parent / row["artifact"]).stat().st_size for row in rows
     )
+    assert sizes["optional_bytes"] == 0
     assert "The implementation is one constant." not in json.dumps(shown)
     assert str(state.parent / "reviews") not in json.dumps(shown)
     observed = []
@@ -361,7 +361,6 @@ def test_ac7_peer_record_survives_private_publication_failure(
 def test_ac4_ac5_later_histories_are_measured_independently(
     tmp_path, monkeypatch, number, overflow
 ):
-    from heddle.kernel.project_config import KernelError
     from tests.gate.test_compact_review_ledger import artifact
 
     reports, rows = history()
@@ -404,30 +403,24 @@ def test_ac4_ac5_later_histories_are_measured_independently(
             )
         small = replace(ctx, prior_review_artifacts=tuple(short))
         base = prepare(small, "antigravity")
-        # Move the long text to optional observations for the comparison.
-        # Both sets of original reports have identical sizes, so the index
-        # widths stay fixed. Measure the marked section in the short input.
+        prepared = prepare(ctx, "antigravity")
         assert [len(r.content.encode()) for r in short] == [
             len(r.content.encode()) for r in reports
         ]
-        raw = base.transport.stdin.encode()
-        begin = raw.index(b"===== BEGIN DISPOSITION RERUN LEDGER =====")
-        end = b"===== END DISPOSITION RERUN LEDGER ====="
-        ledger = raw.index(end, begin) + len(end) - begin + added
-        total = len(raw) + added
-
-        with pytest.raises(KernelError) as caught:
-            prepare(ctx, "antigravity")
-        err = caught.value
-        assert err.code == "antigravity-input-too-large"
-        assert ROLE in err.message and "250,000" in err.message
-        message = err.message.lower().replace(",", "")
-        assert str(total) in message
-        assert re.search(rf"ledger\D{{0,15}}{ledger}\b", message)
-        assert str(total - ledger) in message
-        assert all(w in err.hint.lower() for w in ("amend", "polic", "lane"))
-        assert not calls
-        log_delivery(number, "refused", total, err.message + " " + err.hint)
+        # Reports move to private_inputs rather than inflating inline launch text.
+        assert prepared.antigravity_route.size == base.antigravity_route.size
+        assert prepared.antigravity_route.kind == "inline"
+        assert prepared.review_inputs.sizes["required_files"] == sum(
+            len(r.content.encode()) for r in reports
+        )
+        assert run(ctx, prepared).review_result is not None
+        assert len(calls) == 1
+        log_delivery(
+            number,
+            prepared.antigravity_route.kind,
+            prepared.antigravity_route.size,
+            "launched",
+        )
         return
     prepared = prepare(ctx, "antigravity")
     route = prepared.antigravity_route
@@ -1107,9 +1100,10 @@ def test_ac8_preview_and_launch_transport_agree(tmp_path, monkeypatch, cli, rout
     )
     assert sizes["system_bytes"] == len(system.encode())
     assert [sizes["route"]] == observed == [route]
-    assert sizes["optional_bytes"] == sum(
+    assert sizes["sizes"]["required_files"] == sum(
         (state.parent / r["artifact"]).stat().st_size for r in rows
     )
+    assert sizes["optional_bytes"] == 0
     assert all(c not in json.dumps(shown) for codes in expected.values() for c in codes)
 
 
@@ -1504,8 +1498,11 @@ def test_ac2_recheck_coverage_when_plan_changes_after_round_open(tmp_path, monke
     history = ledger_data(calls[-1][1])
     assert history["before_open"] == []
     assert history["required_prior_references"] == [[run, "@coverage"]]
-    (only,) = history["reports"]
-    assert only["run_id"] == run and only["coverage"]["ac_mapping"] == [mapping]
+    assert "reports" not in history
+    assert (
+        shown.data["delivery"]["sizes"]["required_files"]
+        == (path.parent / gate_runs(path)[0]["artifact"]).stat().st_size
+    )
 
 
 @pytest.mark.parametrize("fault", ["cleanup", "pointer"])
@@ -1593,7 +1590,7 @@ def test_ac8_preview_excludes_private_paths_in_accepted_references(
     shown = execute(
         ops.ShowPrompt(ROLE, feature=V7_FEATURE, **SLOT_REVIEWERS[ROLE][PRIMARY])
     )
-    assert shown.ok and shown.data["delivery"]["optional_bytes"] > 0
+    assert shown.ok and shown.data["delivery"]["sizes"]["required_files"] > 0
     assert root not in json.dumps(shown.to_envelope())
     closure = shown.data["review_closure"]
     assignment = next(row for row in closure["assignments"] if row["role"] == ROLE)
@@ -1644,7 +1641,9 @@ def test_earlier_reports_decode_once_before_dispatch(tmp_path, monkeypatch, comm
 
     provider_transport(monkeypatch, respond)
     if command == "show-prompt":
-        assert preview()["delivery"]["optional_bytes"] == sum(map(len, originals))
+        assert preview()["delivery"]["sizes"]["required_files"] == sum(
+            map(len, originals)
+        )
         assert not launches.exists()
         snapshots.append(dict(counts))
     else:
@@ -1967,13 +1966,10 @@ def test_ac5_ac8_oversized_new_launch_cannot_hide_interrupted_response(
     assert failed["input_hash"] == shown.data["run_identity"]
     assert failed["verdict"]["status"] == "error"
     assert b"Original receipt" in raw.read_bytes()
-    refusal = execute(op)
-    assert not refusal.ok and len(calls) == 1
-    assert gate_runs(state)[2:] == [failed]
-    reason = json.dumps(refusal.to_envelope()).lower()
-    assert "250,000" in reason and any(
-        word in reason for word in ("reduce", "shorten", "shrink")
-    )
+    retried = execute(op)
+    assert retried.ok and not retried.data["accepted"] and len(calls) == 2
+    assert len(calls[-1][1].encode()) > 250_000
+    assert b"Original receipt" in raw.read_bytes()
 
 
 @pytest.mark.parametrize(

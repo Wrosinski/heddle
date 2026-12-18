@@ -96,10 +96,7 @@ def reconstruct(text, cwd, originals):
         assert row["round"] == source["round_number"]
         assert row["bytes"] == len(expected)
         assert row["sha256"] == hashlib.sha256(expected).hexdigest()
-        moved = {"envelope", "summary", "observations", "successful_assessments"}
-        if json.loads(report.content)["content"]["prior_dispositions"]:
-            moved.add("reviewer_explanations")
-        assert set(row["moved"]) == moved
+        assert row["moved"] == ["full_report"]
         assert (
             not Path(row["locator"]).is_absolute()
             and ".." not in Path(row["locator"]).parts
@@ -512,13 +509,14 @@ def test_ac9_survivor_size_only_and_truncated_reads_do_not_cover_a_chunk(tmp_pat
 
 
 def test_ac2_ac5_classification_fallback_reaches_preflight(tmp_path):
-    from heddle.kernel.project_config import KernelError
-
     ctx = unclassified(tmp_path)
-    check_fallback(ctx, prepare(ctx, "antigravity").transport.stdin)
-    with pytest.raises(KernelError) as error:
-        prepare(unclassified(tmp_path, 250_001), "antigravity")
-    assert error.value.code == "antigravity-input-too-large"
+    small = prepare(ctx, "antigravity")
+    check_fallback(ctx, small.transport.stdin)
+    assert small.antigravity_route.kind == "inline"
+    large = prepare(unclassified(tmp_path, 250_001), "antigravity")
+    check_fallback(unclassified(tmp_path, 250_001), large.transport.stdin)
+    assert large.antigravity_route.kind == "inline"
+    assert large.review_inputs.sizes["required_files"] > 250_001
 
 
 def test_ac2_frozen_lead_and_owner_reach_launch_and_retention(tmp_path, monkeypatch):
@@ -593,7 +591,18 @@ def test_ac2_frozen_lead_and_owner_reach_launch_and_retention(tmp_path, monkeypa
         data = ledger_data(text)
         assert data["lead_dispositions"] == expected
         assert data["decisions"] == [status]
-        assert data["reports"][0]["findings"] == [item]
+        assert "reports" not in data
+    from tests.review_session_input_helpers import items, report_body
+
+    for prepared_run in (old, fresh):
+        (entry,) = items(
+            prepared_run.review_inputs.files,
+            prepared_run.review_inputs.index,
+            "reports",
+        )
+        assert json.loads(report_body(prepared_run.review_inputs.files, entry))[
+            "content"
+        ]["findings"] == [item]
 
 
 def pad_to(ctx, cli, total):
@@ -620,7 +629,7 @@ def pad_to(ctx, cli, total):
         ("antigravity", 160000, "inline"),
         ("antigravity", 160001, "chunked"),
         ("antigravity", 250000, "chunked"),
-        ("antigravity", 250001, "refused"),
+        ("antigravity", 250001, "chunked"),
         ("claude", 250001, "stdin"),
         ("codex", 1048576, "stdin"),
         ("codex", 1048577, "indexed"),
@@ -739,13 +748,14 @@ def test_ac6_access_and_quoted_material(tmp_path, monkeypatch, cli, attempt):
 
     def access(lane, text, stream):
         refs = index(text)
-        assert ledger_data(text)["reports"][0]["findings"] == [item]
+        assert "reports" not in ledger_data(text)
         assert not ledger_data(text)["lead_dispositions"]
         (entry,) = report_entries(refs, tmp_path / refs["root"])
         assert "foreign" not in json.dumps(refs)
         assert entry["run_id"] == RUNS[0]
         path = report_paths(tmp_path / refs["root"], entry)[0]
         assert path.is_relative_to(reviews)
+        assert json.loads(path.read_text())["content"]["findings"] == [item]
         seen.append(text)
         if attempt == "indexed":
             return read_event(lane, stream, path, output=path.read_text())

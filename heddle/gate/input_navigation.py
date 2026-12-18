@@ -23,10 +23,11 @@ CODEX_INLINE_LIMIT = 1_048_576
 OPTIONAL_ROOT = "run-local-reports".ljust(1024)
 # agy delivers at most 192,000 bytes of its wrapped message (a 15-byte header,
 # the content and a trailer of about 400 bytes). Content up to this many UTF-8
-# bytes is sent inline with margin to spare.
+# bytes is sent inline with margin to spare; larger captures (or content agy
+# would alter inline) are delivered as whole-readable chunks with no hard
+# upper ceiling.
 ANTIGRAVITY_INLINE_LIMIT = 160_000
-# Above this many UTF-8 bytes the lane refuses before any launch.
-ANTIGRAVITY_CEILING = 250_000
+ANTIGRAVITY_CEILING: int | None = None
 # One agy read_file call returns at most 800 lines or 46,080 rendered bytes,
 # each line rendered behind an "N: " prefix. A chunk of at most 36,864 raw
 # bytes and 600 lines renders to at most 36,864 + 600 * len("999999: ") =
@@ -485,29 +486,28 @@ class CaptureChunk:
 class CaptureRoute:
     """How an assembled Antigravity capture is delivered, decided once.
 
-    ``size`` is the capture's UTF-8 byte count and ``ceiling`` the lane's
-    refusal threshold. Only a ``chunked`` route has chunks; they partition the
-    capture in order, each starting and ending on a character boundary.
+    ``size`` is the capture's UTF-8 byte count and ``ceiling`` is None when
+    chunked delivery has no hard upper cap. Only a ``chunked`` route has
+    chunks; they partition the capture in order, each starting and ending on
+    a character boundary.
     """
 
     kind: Literal["inline", "chunked", "refused"]
     size: int
-    ceiling: int
+    ceiling: int | None = None
     chunks: tuple[CaptureChunk, ...] = ()
 
 
 def route_antigravity_capture(capture: str) -> CaptureRoute:
-    """Route one assembled capture: inline, whole-readable chunks or refused.
+    """Route one assembled capture: inline or whole-readable chunks.
 
-    Size is checked first, so content never rescues an oversized capture.
-    Content agy would alter inline (a stripped code point or a wrapper tag)
-    is chunked at any size, because ``read_file`` returns file bytes
-    unaltered.
+    Captures within ``ANTIGRAVITY_INLINE_LIMIT`` that agy delivers verbatim go
+    inline. Larger captures—and content agy would alter inline (a stripped
+    code point or a wrapper tag)—are delivered as bounded chunks with no hard
+    size ceiling, because ``read_file`` returns file bytes unaltered.
     """
     raw = capture.encode("utf-8")
     size = len(raw)
-    if size > ANTIGRAVITY_CEILING:
-        return CaptureRoute("refused", size, ANTIGRAVITY_CEILING)
     if size <= ANTIGRAVITY_INLINE_LIMIT and not _altered_inline(capture):
         return CaptureRoute("inline", size, ANTIGRAVITY_CEILING)
     return CaptureRoute("chunked", size, ANTIGRAVITY_CEILING, _chunk_plan(raw))

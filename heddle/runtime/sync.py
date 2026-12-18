@@ -150,11 +150,11 @@ def render_session_entry() -> str:
         "is not a feature-work session: Heddle runs and records the review "
         "itself, so never run `heddle` in one. Under the feature's `reviews/` "
         "directory, read only the inputs Heddle names for this run. These "
-        "include optional private copies of auxiliary lists and earlier "
-        "reports, reached through the private index its runtime manifest names "
-        "and the pages and pieces that index lists. They never replace required "
-        "reads. Never list or search the tree or open sibling outputs, archives "
-        "or files from other attempts.\n\n"
+        "include private copies of earlier reports and optional auxiliary "
+        "lists, reached through the private index its runtime manifest names "
+        "and the pages and pieces that index lists. Private auxiliary lists "
+        "never replace required reads. Never list or search the tree or open "
+        "sibling outputs, archives or files from other attempts.\n\n"
     )
 
 

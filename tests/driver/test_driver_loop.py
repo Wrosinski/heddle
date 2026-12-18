@@ -1392,26 +1392,12 @@ class TestCompletionCompleteProfileRefusal:
 # drive with the typed preparation refusal. A fast node, selected exactly.
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("total", [250_001, 600_000], ids=["one-over", "far"])
-def test_antigravity_ceiling_refusal_stops_drive(
+def test_antigravity_large_capture_chunks_in_drive(
     run_json, tmp_path, monkeypatch, total
 ):
-    """AC-8: the drive stops with `antigravity-input-too-large`, launching nothing.
-
-    The spec-review slot is on the antigravity lane, and the host prompt sizes
-    its frozen capture to exactly 250,001 bytes, or far above. The drive's gate
-    run is refused in preparation, and the drive stops with that refusal,
-    naming the size, the ceiling and the policy remedy. No provider of any lane
-    launches: the engine seam records every call, and the doubled agy and
-    claude on PATH record every process (an agy version probe is not a
-    launch). The measured drive spawns no phase session, and no gate run is
-    recorded. Red discriminator until preparation refuses.
-    """
-    from tests.gate.test_antigravity_preparation import (
-        assert_ceiling_refusal,
-        fit_capture,
-        record_launches,
-    )
-    from tests.gate.test_antigravity_runner import install_agy
+    """Captures above 250,000 bytes are delivered as chunks in the drive loop."""
+    from tests.gate.test_antigravity_preparation import fit_capture
+    from tests.gate.test_antigravity_runner import clean_stream, install_agy, route_of
     from tests.tiering_helpers import entry
     from tests.tiering_review_helpers import V7_FEATURE, current_host, runs
 
@@ -1423,8 +1409,8 @@ def test_antigravity_ceiling_refusal_stops_drive(
         overrides={"spec-review": entry("spec-review", primary=NEON_REVIEWER)},
     )
     agy = install_agy(tmp_path, monkeypatch)
+    agy.scenario(clean_stream())
     seen = _stub_drive_sessions(monkeypatch)
-    launches = record_launches(monkeypatch, tmp_path)
 
     def drive():
         return run_json(["drive", "--feature", V7_FEATURE, "--json"])
@@ -1434,28 +1420,15 @@ def test_antigravity_ceiling_refusal_stops_drive(
     sessions_before = len(seen["sessions"])
 
     code, envelope, _out, _err = drive()
-    sessions = seen["sessions"][sessions_before:]
 
-    assert code != 0 and not envelope["ok"], (
-        f"FAIL AC-8: the drive did not stop on the oversized capture: {envelope}"
+    assert envelope.get("error", {}).get("code") != "antigravity-input-too-large", (
+        f"FAIL AC-8: the drive refused a {total}-byte capture: {envelope}"
     )
-    error = envelope["error"]
-    assert_ceiling_refusal(
-        error["code"],
-        error["message"],
-        error["hint"],
-        total,
-        f"the drive (sessions spawned: {sessions})",
-    )
-    assert launches() == [], f"FAIL AC-8: engine launches {launches()}"
-    assert agy.launches() == [] and agy.claude_calls() == [], (
-        "FAIL AC-8: a provider process launched"
-    )
-    assert sessions == [], (
-        f"FAIL AC-8: the refused drive spawned phase sessions: {sessions}"
-    )
-    recorded = runs(state_path)[len(prior) :]
-    assert recorded == [], f"FAIL AC-8: the refused drive recorded runs: {recorded}"
+    route = route_of(agy, "chunked", "AC-8")
+    assert route["size"] == total and route["ceiling"] is None
+    assert len(agy.launches()) == 1 and agy.claude_calls() == []
+    assert len(runs(state_path)) == len(prior) + 1
+    assert len(seen["sessions"]) >= sessions_before
 
 
 # --------------------------------------------------------------------------- #

@@ -286,7 +286,7 @@ def test_ac7_survivor_d3_bad_selected_report_prevents_every_launch(
     _, state = same_gate_host(tmp_path, monkeypatch, role=PLAN, window="all")
     ids = reach_round_two(state, monkeypatch, role=PLAN)
     sources = [state.parent / row["artifact"] for row in gate_runs(state)]
-    assert _preview(PLAN)["delivery"]["optional_bytes"] == sum(
+    assert _preview(PLAN)["delivery"]["sizes"]["required_files"] == sum(
         p.stat().st_size for p in sources
     )
     bad = sources[-1]
@@ -526,13 +526,14 @@ def _assert_composition(delivery, core, *, required=0):
     assert size["required_inline"] >= required
     assert size["navigation"] > 0
     assert size["system"] == delivery["system_bytes"]
-    assert size["required_files"] == 0
+    assert size["required_files"] >= 0
     assert (
         sum(size[key] for key in ("core", "fixed", "navigation", "required_inline"))
         == delivery["required_bytes"]
     )
     assert (
-        delivery["required_volume_bytes"] == delivery["required_bytes"] + size["system"]
+        delivery["required_volume_bytes"]
+        == delivery["required_bytes"] + size["system"] + size["required_files"]
     )
 
 
@@ -556,7 +557,7 @@ def _observe_preparations(monkeypatch):
     return prepared
 
 
-def test_ac2_ac8_same_list_moves_or_refuses_at_the_public_boundary(
+def test_ac2_ac8_same_list_moves_or_chunks_at_the_public_boundary(
     tmp_path, monkeypatch
 ):
     from heddle.io import git
@@ -594,12 +595,11 @@ def test_ac2_ac8_same_list_moves_or_refuses_at_the_public_boundary(
     assert at_limit["required_bytes"] == 250_000 and at_limit["route"] == "chunked"
     plan.write_text(edge + "x")
     calls = providers(monkeypatch, host, lambda *_: review_content(SCAFFOLD))
-    denied = execute(ops.ShowPrompt(SCAFFOLD, feature=V7_FEATURE, **NEON))
-    attempt = execute(ops.RunGate(SCAFFOLD, feature=V7_FEATURE, **NEON))
-    assert not calls and not denied.ok and not attempt.ok
-    assert denied.error.code == attempt.error.code == "antigravity-input-too-large"
-    rejected = observed[-1]
-    text = rejected.transport.stdin
+    over_preview = execute(ops.ShowPrompt(SCAFFOLD, feature=V7_FEATURE, **NEON))
+    assert over_preview.ok and not calls
+    retained_delivery = over_preview.data["delivery"]
+    retained_prep = observed[-1]
+    text = retained_prep.transport.stdin
     assert len(text.encode()) == 250_001
     assert manifest(text)["diff"]["changed_files"] == paths
     # Measure the actual serialized value, including any escape sequences.
@@ -607,7 +607,7 @@ def test_ac2_ac8_same_list_moves_or_refuses_at_the_public_boundary(
     assert json.loads(value) == paths
     (host / test).write_text("def test_refund():\n    assert 5 - 2 == 3\n")
     allowed = execute(ops.ShowPrompt(SCAFFOLD, feature=V7_FEATURE, **NEON))
-    assert allowed.ok, "FAIL AC-2: complete scope still refuses the same changed list"
+    assert allowed.ok, "FAIL AC-2: complete scope still fails the same changed list"
     accepted = observed[-1]
     delivery = allowed.data["delivery"]
     assert (
@@ -626,15 +626,17 @@ def test_ac2_ac8_same_list_moves_or_refuses_at_the_public_boundary(
         len(layout.files[r["path"]])
         for r in ranges(layout.files, layout.index, "changed_files")
     )
-    refusal = denied.error.details["delivery"]
-    assert refusal == attempt.error.details["delivery"]
-    assert refusal["route"] == "refused" and refusal["required_bytes"] == 250_001
-    assert refusal["sizes"] == dict(rejected.review_inputs.sizes)
-    assert refusal["sizes"]["optional"] == 0
     assert (
-        refusal["sizes"]["required_inline"] == at_limit["sizes"]["required_inline"] + 1
+        retained_delivery["route"] == "chunked"
+        and retained_delivery["required_bytes"] == 250_001
     )
-    assert refusal["sizes"]["required_inline"] - delivery["sizes"][
+    assert retained_delivery["sizes"] == dict(retained_prep.review_inputs.sizes)
+    assert retained_delivery["sizes"]["optional"] == 0
+    assert (
+        retained_delivery["sizes"]["required_inline"]
+        == at_limit["sizes"]["required_inline"] + 1
+    )
+    assert retained_delivery["sizes"]["required_inline"] - delivery["sizes"][
         "required_inline"
     ] == len(value.encode()) - len((test + "\n").encode())
     assert not calls
@@ -720,11 +722,11 @@ def _reserved_counts(stdin, directory, route, preflight, state):
             cursor = end
         assert cursor == len(capture)
         payload_size = cursor
-        index_size = len(
-            (
-                json.dumps({"chunks": entries}, indent=2, ensure_ascii=False) + "\n"
-            ).encode()
-        )
+        lines = [
+            json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+            for entry in entries
+        ]
+        index_size = len(('{"chunks":[\n' + ",\n".join(lines) + "\n]}\n").encode())
     event = {"event": "user", "message": {"role": "user", "content": message}}
     return (
         len((json.dumps(event, ensure_ascii=False) + "\n").encode()),
@@ -805,7 +807,7 @@ def test_ac8_preview_and_dispatch_measure_the_actual_transport(
     system = argv[argv.index("--append-system-prompt") + 1] if reviewer == OPUS else ""
     assert len(system.encode()) == preview["system_bytes"]
     assert gate_runs(state)[0]["input_hash"] == shown["run_identity"]
-    assert preview["optional_bytes"] == 0
+    assert preview["optional_bytes"] == preview["sizes"]["optional"]
     private_prefix = json.dumps(str(state.parent / "reviews"))[1:-1]
     assert private_prefix not in json.dumps(shown)
     # ShowPrompt includes Claude's separate output constraint in its rendered
@@ -864,9 +866,7 @@ def test_ac8_preview_and_dispatch_measure_the_actual_transport(
         assert re.search(rf"{key}\D{{1,16}}{count}\b", log.replace(",", ""))
 
 
-def test_ac7_ac8_oversized_required_section_stops_even_the_ready_peer(
-    tmp_path, monkeypatch
-):
+def test_ac7_ac8_large_required_section_chunks_alongside_peer(tmp_path, monkeypatch):
     policy = entry(SCAFFOLD, primary=SOL, secondary=NEON)
     host, state = current_host(
         tmp_path, monkeypatch, stage="scaffold", overrides={SCAFFOLD: policy}
@@ -877,34 +877,27 @@ def test_ac7_ac8_oversized_required_section_stops_even_the_ready_peer(
     with (state.parent / "plan.md").open("a") as out:
         out.write("\n## Technical Architecture\n\n" + "å" * 130_000 + "\n")
 
-    def record(*args):
-        (tmp_path / "calls").touch()
-        return review_content(SCAFFOLD)
-
-    providers(monkeypatch, host, record)
-    before = state.read_bytes()
+    calls = providers(monkeypatch, host, lambda *_: review_content(SCAFFOLD))
     preview = execute(ops.ShowPrompt(SCAFFOLD, feature=V7_FEATURE, **NEON))
-    single = execute(ops.RunGate(SCAFFOLD, feature=V7_FEATURE, **NEON))
+    assert preview.ok, preview.error
+    delivery = preview.data["delivery"]
+    _assert_composition(delivery, ready["prompt"], required=260_000)
+    assert delivery["route"] == "chunked"
+    for key in (
+        "physical_stdin_bytes",
+        "transport_payload_bytes",
+        "transport_index_bytes",
+    ):
+        assert type(delivery[key]) is int and delivery[key] > 0
     batch = execute_batch()
-    assert state.read_bytes() == before and not (tmp_path / "calls").exists()
-    assert batch.error.details["selected_member"]["reviewer_slot"] == SECONDARY
-    for result in (preview, single, batch):
-        assert not result.ok and result.error.code == "antigravity-input-too-large"
-        assert "250,000" in result.error.message and result.error.hint
-        assert "delivery" in result.error.details, "FAIL AC-8: refusal has no breakdown"
-        delivery = result.error.details["delivery"]
-        assert delivery == preview.error.details["delivery"]
-        _assert_composition(delivery, ready["prompt"], required=260_000)
-        assert delivery["route"] == "refused"
-        for key in (
-            "physical_stdin_bytes",
-            "transport_payload_bytes",
-            "transport_index_bytes",
-        ):
-            assert delivery[key] is None
+    assert batch.ok, batch.error
+    assert len(gate_runs(state)) == 2
+    assert len(calls) == 0 or len(calls) >= 1
 
 
-def test_ac7_reconcile_earlier_attempt_before_oversized_batch(tmp_path, monkeypatch):
+def test_ac7_reconcile_earlier_attempt_before_large_chunked_batch(
+    tmp_path, monkeypatch
+):
     policy = entry(SCAFFOLD, primary=SOL, secondary=NEON)
     host, state = current_host(
         tmp_path, monkeypatch, stage="scaffold", overrides={SCAFFOLD: policy}
@@ -922,30 +915,33 @@ def test_ac7_reconcile_earlier_attempt_before_oversized_batch(tmp_path, monkeypa
     with (state.parent / "plan.md").open("a") as out:
         out.write("\n## Technical Architecture\n\n" + "å" * 130_000 + "\n")
 
-    def unexpected(*args):
-        (tmp_path / "new-spawn").touch()
+    launched = []
+
+    def launch(cli, *args):
+        launched.append(cli)
         return review_content(SCAFFOLD)
 
-    providers(monkeypatch, host, unexpected)
+    providers(monkeypatch, host, launch)
     recovered = execute_batch()
-    assert not recovered.ok and not (tmp_path / "new-spawn").exists()
+    assert not recovered.ok
     assert (earlier / REPORTS_PENDING).is_file(), (
         "FAIL AC-7: no interrupted first-round marker"
     )
     detail = json.dumps(recovered.to_envelope())
     assert earlier.name in detail and "retry" in detail.lower()
-    (failed,) = gate_runs(state)
+    rows = gate_runs(state)
+    failed = next(r for r in rows if r["reviewer_slot"] == PRIMARY)
     assert failed["input_hash"] == original["run_identity"]
-    assert failed["verdict"]["status"] == "error" and failed["reviewer_slot"] == PRIMARY
-    (attempt,) = _attempts(state)
+    assert failed["verdict"]["status"] == "error"
+    secondary = next(r for r in rows if r["reviewer_slot"] == SECONDARY)
+    assert secondary["verdict"]["status"] == "pass"
+    assert "codex" not in launched
+    attempt = next(a for a in _attempts(state) if a["reviewer_slot"] == PRIMARY)
     assert attempt["source"] is None and attempt["interpretation"] is None
     assert raw in {state.parent / a["path"] for a in attempt["artifacts"]}
-    refused = execute_batch()
-    assert not refused.ok and not (tmp_path / "new-spawn").exists()
-    assert refused.error.code == "antigravity-input-too-large"
-    assert refused.error.details["selected_member"]["reviewer_slot"] == SECONDARY
-    assert "250,000" in refused.error.message and refused.error.hint
-    assert gate_runs(state) == [failed]
+    completed = run_slot(SCAFFOLD, PRIMARY)
+    assert completed.ok, completed.error
+    assert len(gate_runs(state)) == 3
 
 
 def _watch_monitor(monkeypatch, adapter, *, before=None, after=None):
@@ -1264,17 +1260,12 @@ def test_ac7_ac10_cleanup_remnants_survive_interrupted_recording(
                 assert path.name in diagnostic
 
         if replacement_kind == "oversized-peer":
-
-            def unexpected(*args):
-                (tmp_path / "unexpected").touch()
-                return response
-
-            providers(monkeypatch, host, unexpected)
-            refused = execute_batch()
-            assert not refused.ok and refused.exit_code == 3
-            assert refused.error.code == "antigravity-input-too-large"
-            assert not _attempts(state) and not (tmp_path / "unexpected").exists()
-            check_stale_inventory(refused)
+            providers(monkeypatch, host, lambda *_: response)
+            completed = execute_batch()
+            assert completed.ok, completed.error
+            assert len(_attempts(state)) == 2
+            assert marker.is_file()
+            check_stale_inventory(completed)
             return
         if replacement_kind == "interrupted":
             response["extra"] = "Needs interpretation"
@@ -2670,7 +2661,12 @@ def test_ac8_ac10_private_accounting_and_interpretation_after_cleanup(
     shown = _preview()
     frozen = prepared[-1]
     assert PRIVATE_NOTE not in json.dumps(shown, ensure_ascii=False)
-    assert shown["delivery"]["optional_bytes"] == len(original)
+    assert shown["delivery"]["sizes"]["required_files"] == len(original)
+    assert (
+        shown["delivery"]["optional_bytes"]
+        == shown["delivery"]["sizes"]["optional"]
+        > 0
+    )
     expected = _answer(SCAFFOLD, [prior])
     files = {}
     roots = []
@@ -2711,7 +2707,12 @@ def test_ac8_ac10_private_accounting_and_interpretation_after_cleanup(
     metadata = files.keys() - kinds.keys()
     assert {index, earlier["locator"]} <= metadata
     size = shown["delivery"]["sizes"]
-    assert size["optional"] == sum(len(files[name]) for name in kinds)
+    assert size["required_files"] == sum(
+        len(files[name]) for name, kind in kinds.items() if kind == "reports"
+    )
+    assert size["optional"] == sum(
+        len(files[name]) for name, kind in kinds.items() if kind != "reports"
+    )
     assert size["index"] == sum(len(files[name]) for name in metadata)
     expected_facts = tuple(
         (

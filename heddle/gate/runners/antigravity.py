@@ -243,9 +243,11 @@ def plan_transport(temp_dir: Path, prepared: PreparedGateRun) -> Transport:
                 }
             )
         index = temp_dir / CHUNK_INDEX_NAME
-        files[index] = (
-            json.dumps({"chunks": entries}, ensure_ascii=False, indent=2) + "\n"
-        ).encode("utf-8")
+        lines = [
+            json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+            for entry in entries
+        ]
+        files[index] = ('{"chunks":[\n' + ",\n".join(lines) + "\n]}\n").encode("utf-8")
         files[message] = _launch_event(_pointer(index))
     schema = temp_dir / SCHEMA_NAME
     files[schema] = (

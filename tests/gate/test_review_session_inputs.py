@@ -403,7 +403,13 @@ def _sizes(run):
     assert all(type(count) is int and count >= 0 for count in sizes.values())
     assert sizes["core"] == len(run.prompt.transport.stdin.encode())
     assert sizes["system"] == len((run.transport.system or "").encode())
-    assert sizes["required_files"] == 0
+    layout = _layout(run)
+    expected_required_files = sum(
+        len(data)
+        for name, data in layout.files.items()
+        if layout.kinds.get(name) == "reports"
+    )
+    assert sizes["required_files"] == expected_required_files
     assert sizes["required_inline"] >= len(LOG.encode())
     assert sizes["navigation"] > 0 and sizes["fixed"] > 0
     assert sum(sizes[k] for k in assembled) == len(run.transport.stdin.encode())
@@ -651,19 +657,15 @@ class TestPreparation:
             return _prepare(ctx, cli)
 
         first, last = capture(1), capture(4)
-        assert all(p.content in last.transport.stdin for p in reports)
         if route == "full":
-            # At m1 optional report entries still appear in the manifest.
-            # Isolate the mandatory complete-report block from that growth.
-            def manifest_bytes(run):
-                return len(
-                    _block(run.transport.stdin, "GATE RUNTIME MANIFEST").encode()
-                )
-
-            assert _sizes(last)["navigation"] - _sizes(first)["navigation"] == (
-                manifest_bytes(last) - manifest_bytes(first)
-            )
+            assert all(p.content not in last.transport.stdin for p in reports)
+            assert _sizes(last)["required_files"] - _sizes(first)[
+                "required_files"
+            ] == sum(len(p.content.encode()) for p in reports[1:])
+            assert _sizes(last)["required_inline"] == _sizes(first)["required_inline"]
+            _assert_bounded(first, last)
         else:
+            assert all(p.content in last.transport.stdin for p in reports)
             _assert_required_delta(first, last)
 
     def test_ac4_grant_at_markdown_boundary(self, tmp_path):
@@ -963,10 +965,19 @@ class TestPreparation:
         if not native:
             ctx = replace(_legacy_context(ctx), required_prior_references=TARGETS)
         run = _prepare(ctx)
-        assert prior.content in run.transport.stdin and FINDING in run.transport.stdin
+        if native:
+            assert prior.content not in run.transport.stdin
+            assert FINDING in run.transport.stdin
+            layout = _layout(run)
+            (row,) = items(layout.files, layout.index, "reports")
+            assert report_body(layout.files, row) == prior.content.encode()
+        else:
+            assert (
+                prior.content in run.transport.stdin and FINDING in run.transport.stdin
+            )
         assert _duty_sources(run, "verification", "required")
         assert _duty_sources(run, "reports", "required")
-        assert bool(_duty_sources(run, "reports", "optional")) == native
+        assert not _duty_sources(run, "reports", "optional")
 
     def test_ac1_provided_diff_label_preserves_backslash(self, tmp_path):
         from heddle.gate.diff import resolve_diff
@@ -1011,10 +1022,9 @@ class TestPreparation:
             )
             assert all(row["source"] for row in duties)
             reports = sum(len(p.content.encode()) for p in run.prior_reviews)
+            assert sizes["required_files"] == reports
             if run.gate != MILESTONE:
-                assert sizes["optional"] == reports
-            else:
-                assert sizes["optional"] >= reports
+                assert sizes["optional"] == 0
             if run.prior_reviews:
                 (row,) = items(layout.files, layout.index, "reports")
                 assert (
@@ -1243,8 +1253,7 @@ def _assert_duties(run, *, extra_required=(), extra_optional=()):
             }
             optional.add("changed_files")
     if run.round_number == 2:
-        required.add("verification")
-        optional.add("reports")
+        required |= {"verification", "reports"}
         (report,) = items(layout.files, layout.index, "reports")
         assert (report["run_id"], report["role"], report["round"], report["slot"]) == (
             RUN,
@@ -1283,7 +1292,9 @@ def _private(run):
     _check_files(layout.files)
     sizes = _sizes(run)
     assert sizes["index"] > 0
-    assert sizes["optional"] + sizes["index"] == sum(map(len, layout.files.values()))
+    assert sizes["required_files"] + sizes["optional"] + sizes["index"] == sum(
+        map(len, layout.files.values())
+    )
     return layout
 
 
@@ -1511,9 +1522,7 @@ class TestDelivery:
         _assert_bounded(first, last)
         assert _sizes(first)["required_inline"] == _sizes(last)["required_inline"]
 
-    def test_ac2_ac4_one_unaccounted_test_restores_whole_list_and_refusal(
-        self, tmp_path
-    ):
+    def test_ac2_ac4_one_unaccounted_test_restores_whole_list_inline(self, tmp_path):
         ctx = _host(tmp_path, SCAFFOLD)
         test = "tests/test_refund.py"
         # Calibrate with the same retained list shape, varying only ASCII padding.
@@ -1535,10 +1544,8 @@ class TestDelivery:
         edge = _prepare(omitted, "antigravity", changed=at_limit)
         assert edge.antigravity_route.size == 250_000
         assert delivery_route(edge) == "chunked"
-        with pytest.raises(AntigravityInputTooLarge) as refusal:
-            _prepare(omitted, "antigravity", changed=changed)
-        assert refusal.value.code == "antigravity-input-too-large"
-        retained = refusal.value.prepared
+        retained = _prepare(omitted, "antigravity", changed=changed)
+        assert delivery_route(retained) == "chunked"
         assert _block(retained.transport.stdin, TESTS) == "tests/test_value.py"
         assert manifest(retained.transport.stdin)["diff"]["changed_files"] == list(
             changed
@@ -1550,12 +1557,7 @@ class TestDelivery:
         )
         real = tmp_path / test
         real.write_text("def test_refund():\n    assert 5 - 2 == 3\n")
-        try:
-            covered = _prepare(
-                _host(tmp_path, SCAFFOLD), "antigravity", changed=changed
-            )
-        except AntigravityInputTooLarge as error:
-            pytest.fail(f"FAIL equivalent path set refused: {error.message}")
+        covered = _prepare(_host(tmp_path, SCAFFOLD), "antigravity", changed=changed)
         assert _block(covered.transport.stdin, TESTS).splitlines() == [
             test,
             "tests/test_value.py",
@@ -1698,7 +1700,7 @@ class TestDelivery:
             "required_inline"
         ] == len(body.encode())
 
-    def test_ac2_reports_move_only_their_index(self, tmp_path):
+    def test_ac2_reports_move_bodies_and_index_to_private_inputs(self, tmp_path):
         reports = tuple(
             _report(PLAN, i, note=f"private journal {i}") for i in range(1, 5)
         )
@@ -1713,9 +1715,10 @@ class TestDelivery:
             assert "private journal" not in text and '"locator"' not in text
             rows = _paged(run, "reports")
             assert [r["run_id"] for r in rows] == [r.run_id for r in run.prior_reviews]
-            assert _sizes(run)["optional"] == sum(
+            assert _sizes(run)["required_files"] == sum(
                 len(r.content.encode()) for r in run.prior_reviews
             )
+            assert _sizes(run)["optional"] == 0
             assert len({r["id"] for r in rows}) == len(rows)
             for row, report in zip(rows, run.prior_reviews, strict=True):
                 header = report.result.invocation
@@ -1724,10 +1727,11 @@ class TestDelivery:
                     header.reviewer_slot,
                     header.round_number,
                 )
-                assert {"observations", "summary", "envelope"} <= set(row["moved"])
+                assert row["moved"] == ["full_report"]
                 assert report_body(_layout(run).files, row) == report.content.encode()
         _assert_bounded(few, many)
-        assert _sizes(many)["required_inline"] > _sizes(few)["required_inline"]
+        assert _sizes(many)["required_inline"] == _sizes(few)["required_inline"]
+        assert _sizes(many)["required_files"] > _sizes(few)["required_files"]
         assert _sizes(many)["index"] > _sizes(few)["index"]
 
     def test_ac2_relevant_test_growth_is_required_even_when_paged(self, tmp_path):
@@ -1824,7 +1828,9 @@ class TestDelivery:
     @pytest.mark.parametrize(
         "source", ["decision_log", "plan", "diff", "unknown_report"]
     )
-    def test_ac4_survivor_mandatory_260k_cannot_escape_ceiling(self, tmp_path, source):
+    def test_ac4_large_mandatory_sections_deliver_without_ceiling(
+        self, tmp_path, source
+    ):
         def launch(body):
             if source == "unknown_report":
                 report = _report(SCAFFOLD, note=body, unknown=True)
@@ -1844,14 +1850,24 @@ class TestDelivery:
             return _prepare(ctx, "antigravity"), body
 
         small, expected = launch("escaped-€")
-        assert expected in small.transport.stdin and delivery_route(small) == "inline"
+        assert delivery_route(small) == "inline"
         body = "é" * 130000
-        with pytest.raises(AntigravityInputTooLarge) as caught:
-            launch(body)
-        assert caught.value.code == "antigravity-input-too-large"
-        rejected = caught.value.prepared
-        assert body in rejected.transport.stdin
-        assert rejected.antigravity_route.size == len(rejected.transport.stdin.encode())
+        large, _ = launch(body)
+        if source == "unknown_report":
+            assert expected not in small.transport.stdin
+            assert body not in large.transport.stdin
+            assert delivery_route(large) == "inline"
+            assert _sizes(large)["required_files"] > 260_000
+        else:
+            assert expected in small.transport.stdin
+            assert body in large.transport.stdin
+            assert delivery_route(large) == "chunked"
+            assert (
+                large.antigravity_route.size
+                == len(large.transport.stdin.encode())
+                > 250_000
+            )
+            assert large.antigravity_route.ceiling is None
 
     def test_ac9_digest_binds_name_kind_order_and_content(self):
         digest = getattr(input_navigation, "private_input_digest", None)

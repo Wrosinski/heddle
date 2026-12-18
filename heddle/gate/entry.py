@@ -1270,13 +1270,18 @@ def run_gate_for_runtime(
         )
     route = prepared.antigravity_route
     if route is not None and route.kind == "refused":
+        limit = (
+            f"the {route.ceiling:,}-byte Antigravity limit"
+            if route.ceiling is not None
+            else "the Antigravity limit"
+        )
         return GateEngineFailure(
             gate_exit=1,
             reason=FailureReason.ANTIGRAVITY_INPUT_TOO_LARGE,
             rerun_recommended=False,
             structure_warnings=(
-                f"Input of {route.size:,} UTF-8 bytes exceeds the "
-                f"{route.ceiling:,}-byte Antigravity limit. Gemini was not launched.",
+                f"Input of {route.size:,} UTF-8 bytes exceeds {limit}. "
+                "Gemini was not launched.",
             ),
         )
     args = GateArgs(

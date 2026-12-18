@@ -504,12 +504,12 @@ def _delivered(cli, before, actual, *, dispatch=None, reports=0):
     sizes = delivery["sizes"]
     assert sizes["core"] == len(core.encode())
     assert sizes["system"] == delivery["system_bytes"] == actual["system"]
-    assert sizes["required_files"] == 0 and sizes["index"] > 0
-    assert sizes["optional"] > reports and delivery["optional_bytes"] == reports
+    assert sizes["required_files"] == reports and sizes["index"] > 0
+    assert sizes["optional"] == delivery["optional_bytes"] > 0
     assert delivery["route"] == ("inline" if cli == "antigravity" else "stdin")
     total = sum(sizes[k] for k in ("core", "fixed", "navigation", "required_inline"))
     assert total == delivery["required_bytes"] < 250000
-    assert delivery["required_volume_bytes"] == total + actual["system"]
+    assert delivery["required_volume_bytes"] == total + actual["system"] + reports
     assert delivery["transport_payload_bytes"] == delivery["transport_index_bytes"] == 0
     workspace = {
         row["name"]: row
@@ -588,7 +588,7 @@ def _setup(case, lanes, control):
 
 
 def _oversize(case, binaries, lanes, report):
-    # AC-2/8/13. A genuine required architecture section, without auxiliary noise.
+    # AC-2/8/13. A genuine required architecture section above 250 KB routes chunked.
     fork = _fork(case, "oversize")
     plan = fork.state.parent / "plan.md"
     plan.write_text(
@@ -599,37 +599,26 @@ def _oversize(case, binaries, lanes, report):
     )
     for cli in lanes:
         _respond(binaries, cli, "overflow", review_content(ROLE))
-    state = fork.state.read_bytes()
-    for cmd in (
-        ("show-prompt", ROLE, *_axes("antigravity")),
-        ("run-gate", ROLE, *_axes("antigravity")),
-        ("run-gates",),
-    ):
-        result = fork.run(*cmd, expected=(1, 2, 3, 4, 5))
-        assert (
-            not result["ok"]
-            and result["error"]["code"] == "antigravity-input-too-large"
+    shown = fork.run("show-prompt", ROLE, *_axes("antigravity"))
+    assert shown["ok"]
+    delivery = shown["data"]["delivery"]
+    report["show-prompt"] = delivery
+    assert (
+        delivery["sizes"]["required_inline"] >= 260000
+        and delivery["route"] == "chunked"
+    )
+    assert all(
+        type(delivery[k]) is int and delivery[k] > 0
+        for k in (
+            "physical_stdin_bytes",
+            "transport_payload_bytes",
+            "transport_index_bytes",
         )
-        details = result["error"]["details"]
-        delivery = details["delivery"]
-        report[cmd[0]] = delivery
-        assert (
-            delivery["sizes"]["required_inline"] >= 260000
-            and delivery["route"] == "refused"
-        )
-        assert all(
-            delivery[k] is None
-            for k in (
-                "physical_stdin_bytes",
-                "transport_payload_bytes",
-                "transport_index_bytes",
-            )
-        )
-        if cmd[0] == "run-gates":
-            assert details["selected_member"]["reviewer_slot"] == (
-                "primary" if lanes[0] == "antigravity" else "secondary"
-            )
-        assert fork.state.read_bytes() == state and _starts(binaries, "overflow") == []
+    )
+    ran = fork.run("run-gates")
+    assert ran["ok"]
+    report["run-gates"] = ran["data"]
+    assert len(_starts(binaries, "overflow")) == len(lanes)
 
 
 def _files(case, cli, late, decoy, report):

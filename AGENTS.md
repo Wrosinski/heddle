@@ -10,7 +10,7 @@ To enter a feature-work session:
 
 Record completed reviews before upgrading Heddle. An unrecorded review may require a new paid call after the upgrade.
 
-A review session, which Heddle marks with `HEDDLE_AGENT_SESSION=gate`, is not a feature-work session: Heddle runs and records the review itself, so never run `heddle` in one. Under the feature's `reviews/` directory, read only the inputs Heddle names for this run. These include optional private copies of auxiliary lists and earlier reports, reached through the private index its runtime manifest names and the pages and pieces that index lists. They never replace required reads. Never list or search the tree or open sibling outputs, archives or files from other attempts.
+A review session, which Heddle marks with `HEDDLE_AGENT_SESSION=gate`, is not a feature-work session: Heddle runs and records the review itself, so never run `heddle` in one. Under the feature's `reviews/` directory, read only the inputs Heddle names for this run. These include private copies of earlier reports and optional auxiliary lists, reached through the private index its runtime manifest names and the pages and pieces that index lists. Private auxiliary lists never replace required reads. Never list or search the tree or open sibling outputs, archives or files from other attempts.
 
 <!-- heddle:end session-entry -->
 

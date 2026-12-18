@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from copy import deepcopy
 from dataclasses import asdict, replace
 
 import pytest
@@ -400,63 +399,38 @@ def compact(ctx):
     return prompt.build_rerun_ledger(ctx).text
 
 
-def check_history(text, ids, expected, latest, targets):
+def check_history(text, ids, expected, latest, targets, *, entries=None):
     data = ledger_data(text)
-    reports = data["reports"]
-    assert [r["run_id"] for r in reports] == list(ids)
-    assert [(r["round"], r["slot"]) for r in reports] == [
-        (1, "primary"),
-        (1, "secondary"),
-        (2, "primary"),
-        (2, "secondary"),
-    ]
-    assert [(r["run_id"], f["id"]) for r in reports for f in r["findings"]] == [
-        pair for pair in origins(ids) if pair[1] != "@coverage"
-    ]
-    assert [r["run_id"] for r in reports if r["coverage"]] == list(ids)
+    assert "reports" not in data
     assert sorted(map(tuple, data["required_prior_references"])) == sorted(targets)
-    for row, original in zip(reports, expected, strict=True):
-        # The four authored plan reports all have one successful mapping.
-        # Its supporting trace may move. Narrative evidence, the covered AC,
-        # milestones, dependencies and verification all remain required.
-        issued = deepcopy(original["details"])
-        actual = deepcopy(row["coverage"])
-        (mapping,) = issued["ac_mapping"]
-        assert mapping["ac_id"] == "AC-1" and mapping["assessment"] == "covered"
-        mapping.pop("evidence")
-        actual["ac_mapping"][0].pop("evidence", None)
-        assert actual == issued
-        assert row["findings"] == original["findings"]
-        assert row["verdict"] == original["verdict"]
-        assert row["limitations"] == original["limitations"]
-        assert row["regressions"] == original["regressions"]
+    for original in expected:
         for obs in original["observations"]:
             assert obs["text"] not in text
-        for key in (
-            "source",
-            "disposition",
-            "output_finding_id",
-            "decision_id",
-            "decision_origin",
-        ):
-            assert [r[key] for r in row["prior_dispositions"]] == [
-                r[key] for r in original["prior_dispositions"]
-            ]
     assert data["lead_dispositions"] == latest
     assert "Initial inspection of" not in text
+    if entries is not None:
+        assert [row["run_id"] for row in entries] == list(ids)
+        assert [(row["round"], row["slot"]) for row in entries] == [
+            (1, "primary"),
+            (1, "secondary"),
+            (2, "primary"),
+            (2, "secondary"),
+        ]
+        assert all(row["moved"] == ["full_report"] for row in entries)
 
 
 def test_ac2_every_origin_once_after_revision(tmp_path):
     reports, rows = history()
     ctx = context(tmp_path, reports, rows)
-    text = compact(ctx)
+    ledger = prompt.build_rerun_ledger(ctx)
     targets = origins(RUNS)[-3:]
     check_history(
-        text,
+        ledger.text,
         RUNS,
         [json.loads(r.content)["content"] for r in reports],
         history()[1][24:],
         targets,
+        entries=ledger.entries,
     )
 
 
@@ -486,20 +460,33 @@ def test_ac2_quoted_data_decision_origin_gaps_and_retained_links(tmp_path):
         title="Reconcile the reservation",
     )
     ctx.prior_decisions = [owner]
-    text = compact(ctx)
+    ledger = prompt.build_rerun_ledger(ctx)
+    text = ledger.text
     data = ledger_data(text)
     assert data["decisions"] == [owner]
-    assert data["reports"][0]["findings"] == [first]
-    assert data["reports"][1]["findings"] == b["findings"]
-    last = data["reports"][2]
-    assert last["prior_dispositions"][0]["output_finding_id"] == "P-7"
-    assert last["prior_dispositions"][0]["source"] == finding_ref(RUNS[1], "P-1")
-    assert "The transfer queue lost receipt A." in text
+    assert "reports" not in data
+    assert ATTACK_QUOTE not in text
+    assert "The transfer queue lost receipt A." not in text
+    assert [row["run_id"] for row in ledger.entries] == list(RUNS[:3])
+    assert all(row["moved"] == ["full_report"] for row in ledger.entries)
     assert len(data["lead_dispositions"]) == 1
     assert data["lead_dispositions"][0]["requires_inspection"]
-    assert last["coverage"]["ac_mapping"] == c["details"]["ac_mapping"]
 
     prepared = prepare(ctx, "codex")
+    from tests.review_session_input_helpers import items, report_body
+
+    rows = items(prepared.review_inputs.files, prepared.review_inputs.index, "reports")
+    reconstructed = [
+        json.loads(report_body(prepared.review_inputs.files, row))["content"]
+        for row in rows
+    ]
+    assert reconstructed[0]["findings"] == [first]
+    assert reconstructed[1]["findings"] == b["findings"]
+    assert reconstructed[2]["prior_dispositions"][0]["output_finding_id"] == "P-7"
+    assert reconstructed[2]["prior_dispositions"][0]["source"] == finding_ref(
+        RUNS[1], "P-1"
+    )
+    assert reconstructed[2]["details"]["ac_mapping"] == c["details"]["ac_mapping"]
     candidate = review_content(ROLE)
     candidate["prior_dispositions"] = [
         disposition(finding_ref(RUNS[1], "P-1"), action="addressed"),
@@ -550,16 +537,23 @@ def unclassified(root, extra=0):
 
 def check_fallback(ctx, text):
     first, second = ctx.prior_review_artifacts
-    assert text.count(first.content) == 1
+    assert first.content not in text and "Recount detail" not in text
     assert second.content not in text and "Ordinary receipt history" not in text
-    assert list(map(tuple, ledger_data(text)["required_prior_references"])) == list(
+    data = ledger_data(text)
+    assert "reports" not in data
+    assert list(map(tuple, data["required_prior_references"])) == list(
         ctx.required_prior_references
     )
 
 
-def test_ac2_unknown_duty_falls_back_to_complete_report(tmp_path):
+def test_ac2_unknown_duty_moves_report_to_private_inputs(tmp_path):
     ctx = unclassified(tmp_path)
-    check_fallback(ctx, compact(ctx))
+    ledger = prompt.build_rerun_ledger(ctx)
+    check_fallback(ctx, ledger.text)
+    assert [row["run_id"] for row in ledger.entries] == [
+        r.run_id for r in ctx.prior_review_artifacts
+    ]
+    assert all(row["moved"] == ["full_report"] for row in ledger.entries)
 
 
 @pytest.mark.parametrize("role", tuple(GATES))
@@ -638,20 +632,25 @@ def test_ac2_all_roles_keep_original_finding_and_coverage(tmp_path, role):
     ctx = context(
         tmp_path, (report,), [], targets=[(RUNS[0], "@coverage")], role=role, number=2
     )
-    text = compact(ctx)
-    (row,) = ledger_data(text)["reports"]
-    assert row["run_id"] == RUNS[0]
-    assert row["findings"] == body["findings"]
-    if key == "categories":
-        kept = row["coverage"][key]
-        assert [(d["id"], d["assessment"]) for d in kept] == [
-            (d["id"], d["assessment"]) for d in details[key]
-        ]
-        assert kept[0] == adverse
-    else:
-        assert row["coverage"][key] == [adverse]
+    ledger = prompt.build_rerun_ledger(ctx)
+    text = ledger.text
+    assert "reports" not in ledger_data(text)
     assert success["evidence"]["explanation"] not in text
-    assert success["id"] in text
+    (entry,) = ledger.entries
+    assert entry["run_id"] == RUNS[0]
+    assert entry["moved"] == ["full_report"]
+    prepared = prepare(ctx, "codex")
+    from tests.review_session_input_helpers import items, report_body
+
+    (row,) = items(
+        prepared.review_inputs.files, prepared.review_inputs.index, "reports"
+    )
+    reconstructed = json.loads(report_body(prepared.review_inputs.files, row))[
+        "content"
+    ]
+    assert reconstructed["findings"] == body["findings"]
+    assert reconstructed["details"][key][0] == adverse
+    assert reconstructed["details"][key] == details[key]
 
 
 def test_ac3_survivor_frozen_validation_and_inspection_are_distinct():
@@ -696,26 +695,19 @@ def test_ac3_survivor_frozen_validation_and_inspection_are_distinct():
 def test_ac2_shared_comparison_rejects_lost_obligations(tmp_path):
     """Remove a required fact at a time from the actual calibrated history."""
     reports, rows = history()
-    text = compact(context(tmp_path, reports, rows))
+    ledger = prompt.build_rerun_ledger(context(tmp_path, reports, rows))
+    text = ledger.text
     expected = [json.loads(r.content)["content"] for r in reports]
 
-    def check(value):
+    def check(value, entries=ledger.entries):
         rendered = "===== BEGIN COMPACT REVIEW HISTORY =====\n" + json.dumps(value)
-        check_history(rendered, RUNS, expected, rows[24:], origins(RUNS)[-3:])
+        check_history(
+            rendered, RUNS, expected, rows[24:], origins(RUNS)[-3:], entries=entries
+        )
 
     control = ledger_data(text)
-    control["reports"][-1]["coverage"]["ac_mapping"][0].pop("evidence", None)
     check(control)
     for remove in (
-        lambda d: d["reports"][-1]["coverage"].pop("ac_mapping"),
-        lambda d: d["reports"][0]["coverage"]["dimensions"][0].pop("evidence"),
-        lambda d: d["reports"][-1]["coverage"]["ac_mapping"][0].pop("milestones"),
-        lambda d: d["reports"][-1]["coverage"]["ac_mapping"][0].pop("assessment"),
-        lambda d: d["reports"][0]["findings"].pop(),
-        lambda d: d["reports"][1].pop("verdict"),
-        lambda d: d["reports"][2]["regressions"].pop(),
-        lambda d: d["reports"][3]["limitations"].pop(),
-        lambda d: d["reports"][2]["prior_dispositions"].pop(),
         lambda d: d["lead_dispositions"].pop(),
         lambda d: d["required_prior_references"].pop(),
     ):
@@ -723,6 +715,8 @@ def test_ac2_shared_comparison_rejects_lost_obligations(tmp_path):
         remove(changed)
         with pytest.raises((AssertionError, KeyError)):
             check(changed)
+    with pytest.raises(AssertionError):
+        check(control, entries=ledger.entries[:-1])
 
 
 def test_ac2_ac3_native_reinspection_and_closure(tmp_path, monkeypatch):
@@ -797,12 +791,22 @@ def test_ac2_ac3_native_reinspection_and_closure(tmp_path, monkeypatch):
         gate_type=GATES[ROLE],
         exec_config=GateExecutionConfig(**ASTRA, sandbox="danger-full-access"),
     )
-    data = ledger_data(compact(ctx))
+    ledger = prompt.build_rerun_ledger(ctx)
+    data = ledger_data(ledger.text)
+    assert "reports" not in data
     assert {tuple(row) for row in data["required_prior_references"]} == expected
     assert set(prepared.required_prior_references) == expected
-    assert [row["run_id"] for row in data["reports"]] == [first, second]
-    assert [row["findings"][0]["id"] for row in data["reports"]] == ["P-1", "P-1"]
-    assert "evidence" not in data["reports"][0]["coverage"]["ac_mapping"][0]
+    assert [row["run_id"] for row in ledger.entries] == [first, second]
+    from tests.review_session_input_helpers import items, report_body
+
+    private_rows = items(
+        prepared.review_inputs.files, prepared.review_inputs.index, "reports"
+    )
+    bodies = [
+        json.loads(report_body(prepared.review_inputs.files, row))["content"]
+        for row in private_rows
+    ]
+    assert [row["findings"][0]["id"] for row in bodies] == ["P-1", "P-1"]
 
     body.clear()
     body.update(review_content(ROLE))
@@ -845,7 +849,7 @@ def test_ac2_ac3_native_reinspection_and_closure(tmp_path, monkeypatch):
         ],
     ).ok
     assert not outstanding() and review_status(path, role=ROLE)["closed"]
-    assert data["reports"][1]["coverage"]["ac_mapping"] == [mapping]
+    assert bodies[1]["details"]["ac_mapping"] == [mapping]
 
 
 @pytest.mark.parametrize("reason", ["retained", "undisposed", "stale"])
@@ -893,6 +897,18 @@ def test_ac2_open_coverage_keeps_evidence(tmp_path, monkeypatch, reason):
         frame.snapshot, frame.config, GATES[ROLE], cli="codex"
     )
     assert (run, "@coverage") in ctx.assignment_round.before_open
-    (report,) = ledger_data(compact(ctx))["reports"]
-    assert report["run_id"] == run
-    assert report["coverage"]["ac_mapping"] == [mapping]
+    ledger = prompt.build_rerun_ledger(ctx)
+    data = ledger_data(ledger.text)
+    assert "reports" not in data
+    assert [run, "@coverage"] in data["required_prior_references"]
+    assert [row["run_id"] for row in ledger.entries] == [run]
+    prepared = prepare(ctx, "codex")
+    from tests.review_session_input_helpers import items, report_body
+
+    (row,) = items(
+        prepared.review_inputs.files, prepared.review_inputs.index, "reports"
+    )
+    reconstructed = json.loads(report_body(prepared.review_inputs.files, row))[
+        "content"
+    ]
+    assert reconstructed["details"]["ac_mapping"] == [mapping]

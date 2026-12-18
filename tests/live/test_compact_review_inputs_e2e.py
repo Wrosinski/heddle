@@ -839,7 +839,10 @@ def test_ac2_ac3_ac4_ac6_real_retrieval(tmp_path, monkeypatch, cli, stage_window
         assert record["launches"] == 1 and record["bytes"] == delivery["required_bytes"]
         assert record["system_bytes"] == delivery["system_bytes"]
         assert record["route"] == delivery["route"]
-        assert sum(r["bytes"] for r in record["index"]) == delivery["optional_bytes"]
+        assert (
+            sum(r["bytes"] for r in record["index"])
+            == delivery["sizes"]["required_files"]
+        )
         assert report["event_run_id"] == report["run_id"] and report["event_round"] == 2
         assert report["observed_sha256"] == report["result_sha256"]
         assert report["observed_input_hash"] == report["input_hash"]

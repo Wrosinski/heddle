@@ -854,7 +854,7 @@ def route_of(agy: Agy, kind: str, ac: str, gate: str = SPEC) -> dict:
     assert route is not None, f"FAIL {ac}: preparation froze no antigravity route"
     capture = row["capture"].encode("utf-8")
     assert route["kind"] == kind, f"FAIL {ac}: route {route['kind']}, expected {kind}"
-    assert route["size"] == len(capture) and route["ceiling"] == CEILING, (
+    assert route["size"] == len(capture) and route["ceiling"] is None, (
         f"FAIL {ac}: the route's size or ceiling differs from the frozen capture"
     )
     if kind != "chunked":
@@ -1426,23 +1426,17 @@ def test_neon_quota_moves_only_the_milestone_primary_to_opus(
             prior(finding_ref(accepted["run_id"], "@coverage"), action="addressed")
         ]
         (agy.root / "reviews.json").write_text(json.dumps(agy.reviews))
+        agy.scenario(clean_stream())
         fit_capture(host, role, 431_544, lambda: run_gate(role))
         verification = run_gate(role)
         assert verification.ok, verification.to_envelope()
-        refused, verified = gate_rows(path)[2:]
-        assert refused["failure_reason"] == "antigravity-input-too-large"
-        assert refused["round_number"] == verified["round_number"] == 2
+        (verified,) = gate_rows(path)[2:]
+        assert verified["round_number"] == 2
         assert verified["reviewer_slot"] == "primary"
-        assert {k: verified["execution_config"][k] for k in OPUS} == OPUS
-        assert verification.data["fallback_from"]["run_id"] == refused["run_id"]
-        assert len(agy.launches()) == 1 and len(agy.claude_calls()) == 2
-        assert agy.claude_calls()[-1]["input_bytes"] > CEILING
-        notice = next(
-            d for d in verification.diagnostics if refused["run_id"] in d.message
-        )
-        assert "input" in notice.message and "Opus" in notice.message
-        assert "quota" not in notice.message
-        assert notice in execute(ops.Status(feature=V7_FEATURE)).diagnostics
+        assert {k: verified["execution_config"][k] for k in NEON} == NEON
+        assert "fallback_from" not in verification.data
+        assert route_of(agy, "chunked", "AC-8", gate=role)["size"] == 431_544
+        assert len(agy.launches()) == 2 and len(agy.claude_calls()) == 1
 
 
 def test_neon_quota_in_full_batch_keeps_astra_and_retries_only_opus(

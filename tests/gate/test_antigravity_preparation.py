@@ -222,15 +222,14 @@ def test_ac6_ac7_route_and_identity_are_frozen_with_the_capture(checkout):
 
 
 # --------------------------------------------------------------------------- #
-# AC-8: the ceiling refusal, in preparation and through standalone run-gate
+# AC-8: captures above 250,000 bytes route chunked without a hard ceiling
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("total", [CEILING + 1, 600_000], ids=["one-over", "far"])
-def test_ac8_capture_above_the_ceiling_is_refused_in_preparation(
-    checkout, tmp_path, total
-):
-    """AC-8: a typed refusal names the size, the ceiling and the policy remedy.
+def test_ac8_capture_above_250000_prepares_as_chunked(checkout, tmp_path, total):
+    """Captures above 250,000 bytes freeze a chunked route with no ceiling.
 
-    Preparation writes nothing: the refusal leaves every file as it was.
+    The historical refusal code remains in ERROR_CODES for older state files,
+    and preparation still writes nothing to disk.
     """
     from heddle.contracts.result import ERROR_CODES
 
@@ -240,11 +239,13 @@ def test_ac8_capture_above_the_ceiling_is_refused_in_preparation(
     )
     diff_path = write_diff(checkout, body_for_capture(checkout, total, MULTIBYTE))
     before = tree(tmp_path)
-    with pytest.raises(KernelError) as refused:
-        prepare(checkout, diff_path)
-    error = refused.value
-    assert_ceiling_refusal(error.code, error.message, error.hint, total, "preparation")
-    assert tree(tmp_path) == before, "FAIL AC-8: a refused preparation wrote files"
+    prepared = prepare(checkout, diff_path)
+    route = frozen_route(prepared)
+    raw = capture_bytes(prepared)
+    assert route.kind == "chunked"
+    assert route.size == total and prepared.antigravity_route.ceiling is None
+    assert b"".join(raw[c.start : c.end] for c in route.chunks) == raw
+    assert tree(tmp_path) == before, "FAIL AC-8: preparation wrote files"
 
 
 def assert_ceiling_refusal(
@@ -373,41 +374,26 @@ def record_launches(monkeypatch, tmp_path: Path):
 
 
 @pytest.mark.parametrize("total", [CEILING + 1, 600_000], ids=["one-over", "far"])
-def test_ac8_standalone_run_gate_refuses_before_any_launch(
-    tmp_path, monkeypatch, total
-):
-    """AC-8: standalone run-gate refuses a frozen capture above the ceiling.
-
-    The host prompt sizes the slot's capture to exactly 250,001 bytes, or far
-    above. The refusal names that size, the ceiling and the policy remedy. No
-    provider of any lane launches: the engine seam records every call, and the
-    doubled agy and claude on PATH record every process. State is unchanged.
-    """
+def test_ac8_standalone_run_gate_chunks_above_250000(tmp_path, monkeypatch, total):
+    """Standalone run-gate delivers captures above 250,000 bytes as chunks."""
     from heddle.contracts import operations as ops
     from heddle.runtime.application import execute
-    from tests.gate.test_antigravity_runner import install_agy
+    from tests.gate.test_antigravity_runner import clean_stream, install_agy, route_of
     from tests.tiering_review_helpers import V7_FEATURE
 
-    host, state_path = antigravity_host(tmp_path, monkeypatch)
+    host, _state_path = antigravity_host(tmp_path, monkeypatch)
     agy = install_agy(tmp_path, monkeypatch)
-    launches = record_launches(monkeypatch, tmp_path)
+    agy.scenario(clean_stream())
 
     def run():
         return execute(ops.RunGate("spec-review", feature=V7_FEATURE, **ANTIGRAVITY))
 
     fit_capture(host, "spec-review", total, run)
-    before = state_path.read_bytes()
     result = run()
-    assert not result.ok, "FAIL AC-8: an oversized antigravity capture ran"
-    error = result.error
-    assert_ceiling_refusal(
-        error.code, error.message, error.hint, total, "standalone run-gate"
-    )
-    assert launches() == [], f"FAIL AC-8: engine launches {launches()}"
-    assert agy.launches() == [] and agy.claude_calls() == [], (
-        "FAIL AC-8: a provider process launched"
-    )
-    assert state_path.read_bytes() == before, "FAIL AC-8: the refusal wrote state"
+    assert result.ok, f"FAIL AC-8: a {total}-byte antigravity capture failed: {result}"
+    route = route_of(agy, "chunked", "AC-8")
+    assert route["size"] == total and route["ceiling"] is None
+    assert len(agy.launches()) == 1 and agy.claude_calls() == []
 
 
 # --------------------------------------------------------------------------- #

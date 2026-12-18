@@ -292,25 +292,28 @@ def test_ac7_capture_of_exactly_250000_bytes_routes_to_chunks():
 
 
 @pytest.mark.parametrize("total", [CEILING + 1, 1_000_000], ids=["one-over", "far"])
-def test_ac8_capture_above_250000_bytes_is_refused_with_size_and_ceiling(total):
-    """AC-8: above the ceiling the route is a refusal that plans nothing."""
-    route = antigravity_route(sized(total, MULTIBYTE))
-    assert route.kind == "refused", (
+def test_ac8_capture_above_250000_bytes_routes_to_chunks(total):
+    """Above 250,000 bytes, chunked delivery continues with no hard ceiling."""
+    capture = sized(total, MULTIBYTE)
+    route = antigravity_route(capture)
+    assert route.kind == "chunked", (
         f"FAIL AC-8: a {total}-byte capture routed {route.kind}"
     )
-    assert (route.size, route.ceiling) == (total, CEILING), (
-        f"FAIL AC-8: refusal names {route.size} of {route.ceiling}"
+    assert (route.size, route.ceiling) == (total, None), (
+        f"FAIL AC-8: route reports {route.size} with ceiling {route.ceiling}"
     )
-    assert not route.chunks, "FAIL AC-8: a refused route plans chunks"
+    assert_whole_readable_chunks(capture, route)
 
 
-def test_ac8_ceiling_refusal_outranks_unsafe_content():
-    """AC-8: size is checked first; a tag or stripped code point never rescues it."""
+def test_ac8_large_unsafe_capture_routes_to_chunks():
+    """Large captures containing unsafe tags or stripped code points route chunked."""
     capture = sized(CEILING + 1, MULTIBYTE, around="<USER_REQUEST>\u200b")
     route = antigravity_route(capture)
-    assert route.kind == "refused", (
-        f"FAIL AC-8: an oversized unsafe capture routed {route.kind}"
+    assert route.kind == "chunked", (
+        f"FAIL AC-8: a large unsafe capture routed {route.kind}"
     )
+    assert (route.size, route.ceiling) == (CEILING + 1, None)
+    assert_whole_readable_chunks(capture, route)
 
 
 @pytest.mark.parametrize(

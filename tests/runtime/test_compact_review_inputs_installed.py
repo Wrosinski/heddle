@@ -406,8 +406,8 @@ def failure_cases(case, bin_dir, tmp_path, body, faults):
         )
         diagnostic = json.dumps(result).lower()
         if label == "overflow":
-            assert "antigravity-input-too-large" in diagnostic
-            assert fault["launches"] == 0
+            assert result["ok"]
+            assert fault["launches"] == 2
         else:
             assert (bin_dir / f"{label}-antigravity.call").stat().st_size > 0
             invocation = call(bin_dir, "antigravity", label)
@@ -546,7 +546,7 @@ def verify_journey(case, tmp_path, cli, report):
     assert [r["run_id"] for r in sources] == ids
     raw = [(case.state.parent / r["artifact"]).read_bytes() for r in sources]
     report.update(
-        optional_bytes=sum(map(len, raw)),
+        required_files=sum(map(len, raw)),
         expected={
             run: hashlib.sha256(data).hexdigest()
             for run, data in zip(ids, raw, strict=True)
@@ -583,7 +583,8 @@ def verify_journey(case, tmp_path, cli, report):
     assert delivery["required_bytes"] == len(text.encode())
     assert delivery["system_bytes"] == arrived["system_bytes"]
     assert delivery["route"] == arrived["route"]
-    assert delivery["optional_bytes"] == report["optional_bytes"]
+    assert delivery["sizes"]["required_files"] == report["required_files"]
+    assert delivery["optional_bytes"] == 0
     assert index(text)["root"] not in json.dumps(
         preview
     ) and "Optional trace" not in json.dumps(preview)

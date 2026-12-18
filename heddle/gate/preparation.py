@@ -237,11 +237,11 @@ def delivery_projection(
     """One prepared launch's delivery, every count in UTF-8 bytes.
 
     ``required_bytes`` is the assembled launch text before adapter routing,
-    ``required_volume_bytes`` adds the system text and required files, and
-    ``optional_bytes`` counts the eligible report bodies delivered privately.
-    ``physical`` gives the adapter's counts, None for a launch that is not
-    sent, and ``estimated`` marks counts measured at a reserved attempt path.
-    Workspace duties stay unverified. Nothing private is named.
+    ``required_volume_bytes`` adds the system text and required private report
+    files, and ``optional_bytes`` counts optional auxiliary lists delivered
+    privately. ``physical`` gives the adapter's counts, None for a launch that
+    is not sent, and ``estimated`` marks counts measured at a reserved attempt
+    path. Workspace duties stay unverified. Nothing private is named.
     """
     inputs = prepared.review_inputs
     transport = prepared.transport
@@ -252,13 +252,7 @@ def delivery_projection(
         "route": delivery_route(prepared),
         "required_bytes": required,
         "system_bytes": system,
-        "optional_bytes": sum(
-            len(data)
-            for name, data in inputs.files.items()
-            if inputs.kinds[name] == "reports"
-        )
-        if inputs is not None
-        else 0,
+        "optional_bytes": sizes.get("optional", 0),
         "sizes": sizes,
         "required_volume_bytes": required + system + sizes.get("required_files", 0),
         "duties": [
@@ -750,13 +744,18 @@ class AntigravityInputTooLarge(KernelError):
         self, prepared: PreparedGateRun, route: CaptureRoute, ledger_bytes: int
     ) -> None:
         self.prepared = prepared
+        limit = (
+            f"the lane's {route.ceiling:,}-byte ceiling"
+            if route.ceiling is not None
+            else "the lane's ceiling"
+        )
         super().__init__(
             code="antigravity-input-too-large",
             message=(
                 f"the {prepared.gate} capture for the antigravity lane is "
                 f"{route.size:,} UTF-8 bytes (ledger {ledger_bytes:,}, remaining "
-                f"{route.size - ledger_bytes:,}), above the lane's "
-                f"{route.ceiling:,}-byte ceiling. No provider was launched"
+                f"{route.size - ledger_bytes:,}), above {limit}. "
+                "No provider was launched"
             ),
             hint=(
                 "For a started round the reviewer is frozen. Reduce the size of "
@@ -999,20 +998,29 @@ def _review_inputs(
 ) -> ReviewInputs:
     """Describe one prepared variant's launch and private inputs.
 
-    The assembled categories partition the launch text. ``optional`` counts
-    the private list and report data once and ``index`` every page, locator
-    and report metadata piece.
+    The assembled categories partition the launch text. ``required_files``
+    counts the earlier report pieces delivered privately rather than inline,
+    ``optional`` counts optional paged auxiliary lists, and ``index`` counts
+    every page, locator and report metadata piece.
     """
     core = len(captured.prompt.transport.stdin.encode())
     index = sum(len(data) for _, data, kind, _ in private.files if kind == INDEX_KIND)
+    required_files = sum(
+        len(data) for _, data, kind, _ in private.files if kind == "reports"
+    )
+    optional = sum(
+        len(data)
+        for _, data, kind, _ in private.files
+        if kind not in {INDEX_KIND, "reports"}
+    )
     sizes = {
         "core": core,
         "fixed": fixed,
         "navigation": len(transport.stdin.encode()) - core - fixed - required,
         "required_inline": required,
-        "required_files": 0,
+        "required_files": required_files,
         "system": len((transport.system or "").encode()),
-        "optional": sum(len(data) for _, data, _, _ in private.files) - index,
+        "optional": optional,
         "index": index,
     }
     return ReviewInputs(
@@ -1137,9 +1145,9 @@ def _review_duties(
     if gate_type.requires_milestone and context.owned_paths:
         required.append("ownership")
     required.extend(name for name, moves in movable.items() if not moves)
-    optional = [name for name, moves in movable.items() if moves]
     if ledger.entries:
-        optional.append("reports")
+        required.append("reports")
+    optional = [name for name, moves in movable.items() if moves]
     groups: tuple[
         tuple[Literal["workspace", "required", "optional"], Sequence[str]], ...
     ] = (
