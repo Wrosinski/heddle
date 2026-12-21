@@ -64,7 +64,13 @@ review, and again by default after review changes. Give live time/turn/retry and
 per-attempt/aggregate cost caps expected to accommodate both healthy runs with
 headroom. The attempts these caps count are the witness runs at implement exit
 and after review changes; a milestone's own live runs are separate and need
-their own bounded grant. When the feature adds a provider call with a new output
+their own bounded grant (limited to cheap checks of a couple of dollars or
+less; costly live suites exceeding a couple of dollars run only once after the
+whole implementation and once again, if needed, after all review stages just
+before completion, never per milestone or between review rounds). Multi-step
+and multi-scenario harnesses must expose selection flags (`--scenarios`,
+`--steps`) so retries isolate failed or unrun scenarios instead of repeating
+passing ones. When the feature adds a provider call with a new output
 mode or tools, propose one real call in that mode at the first milestone that
 can exercise it, named in that milestone's Work, under its own grant asked with
 the live-lane ruling; then make sure the test double refuses what the provider

@@ -6,7 +6,13 @@ This map is deliberately not exhaustive.
 Use the [testing strategy](../workflow/testing-strategy.md) before execution.
 Select the row matching the changed contract, then read test definitions,
 fixtures, and direct consumers. A row is a discovery route, not a command to
-run every listed file. Historical activation records are not executable selections or standing test
+run every listed file. During edit loops and between review rounds, run only
+the failed, directly affected, or unrun fast nodes (a couple of seconds or
+less); defer full suites and slower tests to a single pass once the milestone
+or stage's review rounds converge, and run costly live suites (`> a couple of
+dollars`) only once after finishing the whole implementation and once again, if
+needed, after finishing all review stages just before completion. Historical
+activation records are not executable selections or standing test
 authorization. Inspect the current files and helpers before choosing nodes.
 
 The one-minute wall-clock target covers the complete fast and toolchain bands together. Time required local end-to-end journeys separately. For recovery, unchanged inputs must reuse the installed publication without another provider call. The AC-22 cases in [lane capabilities](../../tests/gate/test_lane_capabilities.py) distinguish identity-only drift from incompatible bindings.

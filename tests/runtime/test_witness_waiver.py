@@ -472,7 +472,6 @@ def test_default_rerun_waits_behind_open_review_work(
 
     host, _origin = _open_behavior_review(tmp_path, monkeypatch, run_cli)
     _review_fix(host.root, 8)
-    verify(host.state, "smoke")
     readiness = current_readiness(host.root, boundary=Boundary("peer-review", None))
     assert {"verification-missing", "gate-not-converged"} <= set(readiness.blockers)
 
@@ -480,7 +479,7 @@ def test_default_rerun_waits_behind_open_review_work(
         return (
             isinstance(action, ops.CommandAction)
             and isinstance(action.operation, ops.Verify)
-            and action.operation.scope == "acceptance"
+            and action.operation.scope in {"acceptance", "smoke"}
         )
 
     actions = [item.action for item in readiness.next_actions]
@@ -488,6 +487,78 @@ def test_default_rerun_waits_behind_open_review_work(
     config = load_project_config(host.root)
     routed = _next_command(config, resolve_snapshot(config, FEATURE), None)
     assert isinstance(routed, tuple) and not rerun(routed[0].action), routed
+
+
+def test_milestone_verification_runs_before_round_one_and_waits_behind_open_rounds(
+    tmp_path, monkeypatch, run_cli
+) -> None:
+    from heddle.driver.loop import _next_command
+    from heddle.kernel.model import resolve_snapshot
+    from heddle.kernel.project_config import load_project_config
+    from tests.change_impact_verify_helpers import run_stale, skip_reasons
+    from tests.structured_review_helpers import finding
+    from tests.tiering_completion_helpers import final_host
+    from tests.tiering_helpers import entry
+    from tests.tiering_review_helpers import (
+        gate_command,
+        provider_transport,
+        review_content,
+    )
+
+    host = final_host(
+        tmp_path,
+        monkeypatch,
+        stage="implement",
+        verify_now=False,
+        overrides={"milestone-review": entry("milestone-review")},
+    )
+    value = read(host.state)
+    value["milestones"][0]["status"] = "current"
+    value["milestones"][1]["status"] = "todo"
+    write(host.state, value)
+    verify(host.state, "m1")
+
+    def is_m1_verify(action) -> bool:
+        return (
+            isinstance(action, ops.CommandAction)
+            and isinstance(action.operation, ops.Verify)
+            and action.operation.scope == "m1"
+        )
+
+    # Before Round 1 has run, a content-stale m1 still runs first.
+    _review_fix(host.root, 8)
+    before_r1 = current_readiness(host.root, boundary=Boundary("implement", "m1"))
+    assert is_m1_verify(before_r1.next_actions[0].action), before_r1.next_actions
+
+    # Refresh m1 and run milestone-review Round 1 with an open finding.
+    verify(host.state, "m1")
+    provider_transport(
+        monkeypatch,
+        review_content(
+            "milestone-review",
+            findings=[finding("MR-I1", classification="implement")],
+        ),
+    )
+    code, result = gate_command(run_cli, "run-gate", "milestone-review")
+    assert code in (0, 4), result
+
+    # Remediation edits make m1 content-stale; while review is open, m1 waits
+    # behind the review actions but still blocks milestone advance.
+    _review_fix(host.root, 9)
+    during_review = current_readiness(host.root, boundary=Boundary("implement", "m1"))
+    assert {"verification-missing", "gate-not-converged"} <= set(during_review.blockers)
+    actions = [item.action for item in during_review.next_actions]
+    assert any(is_m1_verify(a) for a in actions) and not is_m1_verify(actions[0]), (
+        actions
+    )
+    config = load_project_config(host.root)
+    routed = _next_command(config, resolve_snapshot(config, FEATURE), None)
+    assert isinstance(routed, tuple) and not is_m1_verify(routed[0].action), routed
+
+    # verify --stale also skips m1 while open milestone-review work leads.
+    stale_code, stale_env = run_stale(run_cli)
+    assert stale_code == 0 and stale_env["ok"], stale_env
+    assert "m1" in skip_reasons(stale_env["data"]), stale_env["data"]
 
 
 def test_waived_lane_never_qualifies_as_disposition_evidence(

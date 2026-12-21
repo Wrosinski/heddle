@@ -262,6 +262,7 @@ Evaluate the live end-to-end test design against the acceptance test:
 - Are its assigned ACs covered, with a concrete fallback for every lane exclusion?
   Exclusion from live cannot waive a required AC or an otherwise declared lane.
 - Is the test isolated behind a marker (e.g., `@pytest.mark.live`) and excluded from CI/default test runs?
+- If the live harness runs multiple steps or scenarios, does it expose explicit selection flags (such as `--steps` or `--scenarios`) so failed or unrun scenarios can be isolated without repeating already-passing cases?
 - Are effects idempotent or safely reversible under the approved cleanup and
   recovery plan, including bounded reruns?
 - Live applies when the feature changes what is sent to a real provider or
@@ -302,9 +303,13 @@ Evaluate the prerequisites checklist:
   with no hidden broad subprocess launch or unrelated slow selection?
 - Does every required over-budget or flaky witness have measured cost, a scoped
   reason, owner, review point and any substitute evidence without being dropped?
-- Are e2e/live runs scheduled at implement exit before review, with a default
-  post-review rerun, any earlier execution explicitly requested and prerequisites
-  separate?
+- Are e2e/live runs scheduled once after finishing the whole implementation
+  (`implement` exit, before review) and once again, if needed, after finishing
+  all review stages just before completion — never per milestone or between
+  review rounds for costly live suites (`> a couple of dollars`) — with
+  multi-step/multi-scenario harnesses exposing selection flags (`--steps`,
+  `--scenarios`), any earlier execution limited to cheap explicitly requested
+  checks, and prerequisites separate?
 - When cancellation is affected, do controlled doubles preserve the real
   worker/monitor/provider-session and parent-publication topology rather than
   bypassing the failure boundary under test?

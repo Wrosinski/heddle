@@ -140,10 +140,13 @@ formal gate artifacts retain their required structure and non-narration rules.
    that stays inside. Tests, fixtures and docs follow the area they serve.
    Continue unaffected work; the boundary owner widens `owns` only after the
    owner accepts. A concept without a Footprint sets no approved footprint.
-3. Run the authorized `heddle verify --scope <milestone>` and the smallest
-   relevant consumer selection after a coherent implementation change. Reuse
-   applicable results; rerun failed or affected checks after relevant changes,
-   not after every edit or workflow boundary. Diagnose the first causal failure;
+3. After a coherent implementation change, run only the failed, directly
+   affected, or unrun fast checks (a couple of seconds or less) using exact
+   selectors. Reuse applicable results; never re-run a full suite or unchanged
+   passing scenarios while iterating. Run the authorized
+   `heddle verify --scope <milestone>` when the milestone's tasks are ready for
+   its boundary — not after every incremental edit or between milestone-review
+   rounds. Diagnose the first causal failure;
    fix defects in the requested implementation and report unrelated broken tests
    for on-demand maintenance. The scaffolded tests are the feature's contract
    checks, written before the code by a session that did not implement it.
@@ -180,7 +183,9 @@ formal gate artifacts retain their required structure and non-narration rules.
    no correction or rerun of its own, and its record stays as written; before
    recording a run's `@coverage`, state in it how each MUST AC or decision such
    an item names is satisfied, or what supported gap remains. Apply supported
-   Critical/Important IMPLEMENT fixes, rerun affected milestone/consumer proof,
+   Critical/Important IMPLEMENT fixes, verify them with fast targeted checks
+   covering the edit (a couple of seconds or less — following **Review
+   rounds**, skip full, slow, and live suites between rounds),
    and commit the remediation. A correctness fix starts from the finding's
    counterexample: add it as a test at the public boundary, see it fail, then
    fix; the test stays afterwards as a contract check. After any material
@@ -197,8 +202,9 @@ formal gate artifacts retain their required structure and non-narration rules.
    consumer census before choosing that proof and record inspected consumers,
    exact witnesses, and required pending witnesses. A neighboring failure's
    location alone does not establish that it is unrelated. Record exact original findings and coverage
-   through `heddle review disposition`; preserve independent inspection duties
-   and REPORT owners. Then open the round you judged necessary; readiness that
+   through `heddle review disposition` (using `evidence_kind: "inspection"`
+   between rounds while milestone verification waits for convergence); preserve
+   independent inspection duties and REPORT owners. Then open the round you judged necessary; readiness that
    routes re-recording past a stop closes rows, not that round. Beyond it, native
    closure and next actions determine whether another targeted round or
    explicit stop/budget decision is needed. If round-open refuses that round at
@@ -207,7 +213,9 @@ formal gate artifacts retain their required structure and non-narration rules.
    synthesis, fixed pass count, or reset allowance after a policy/model change.
    If the confirmed cap is reached, `heddle review allowance` records only an
    owner-approved absolute quality round increase. It invokes no provider and
-   leaves the assignment stop for its separate native resolution.
+   leaves the assignment stop for its separate native resolution. Once all
+   review rounds for the milestone have converged, run
+   `heddle verify --scope <milestone>` once before advancing.
 6. Record progress and continuity with `heddle session log` — completed,
    started, key context, next steps, blockers. Use native task facts and
    `heddle status` for operational position. The boundary owner can refresh
@@ -473,8 +481,9 @@ position. Authored plan corrections still change the applicable review basis.
 
 ## Final feature verification
 
-After the last milestone and its fixes, settle source ownership, retain current
-milestone proof and run the integrated witness before any review:
+After the last milestone and all of its review rounds converge (whole
+implementation complete), settle source ownership, refresh any stale milestone
+scopes once, and run the integrated witness once before any review:
 
 ```bash
 heddle verify --scope acceptance
@@ -528,7 +537,9 @@ output; judgment is never a verification fact or a way to turn red proof green.
 Required facts must match the current declared relevant content, commands and
 source inputs. A commit that leaves that content unchanged does not itself
 require another run. If proof fails, diagnose, fix, rerun affected milestone/
-consumer tests and the witness lanes, and commit the fix. When a witness or
+consumer tests (iterating with fast targeted checks and isolating failed or
+unrun live/e2e scenarios via selection flags rather than repeating unaffected
+passing scenarios), and commit the fix. When a witness or
 live run exposes a defect that a cheaper test could have shown, add that fast
 case together with the fix. After the
 last relevant milestone-review fix, refresh affected-consumer selection before the

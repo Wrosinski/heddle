@@ -15,8 +15,11 @@ driver pauses until the named user decision is resolved. A repeated unchanged
 action remains subject to the existing bounded non-progress stop.
 
 Use existing applicable test evidence within its source/command/environment
-limits. After fixes, rerun affected checks through the host's configured runner
-and required native scopes. A review or phase exit does not authorize a broad
+limits. Between review rounds (across `peer-review-sequential`,
+`behavior-review`, and `complexity-review`), run only fast targeted checks
+directly covering each fix (a couple of seconds or less) and defer full, slow,
+`smoke`, `acceptance`, and `live` suites until all review rounds for this stage
+converge, per **Review rounds**. A review or phase exit does not authorize a broad
 suite or local e2e/live execution; these need an explicit request for that scope,
 with prerequisites separate. Existing applicable grants persist. Required unrun
 proof remains pending; optional unrequested regression is reported separately.
@@ -52,8 +55,12 @@ spent rounds.
 
 ## Acting on findings
 
-Apply supported IMPLEMENT fixes, rerun affected tests under their execution
-authority, and commit the remediation with the finding references. `heddle
+Apply supported IMPLEMENT fixes, check each fix with fast targeted tests (a
+couple of seconds or less — follow **Review rounds** to keep slow, full, and
+live suites off inter-round turns), and commit the remediation with the finding
+references. Use
+`evidence_kind: "inspection"` on intermediate-round dispositions while stage
+verification waits for convergence. `heddle
 run-gate` records eligible REPORT decisions; do not duplicate those owners with
 a manual decision write. Pending decisions from implementation remain visible,
 and new peer-review decisions follow the current boundary's blocking semantics.
@@ -141,10 +148,12 @@ and reporting). A fresh provenance fact proves the first claim and recorded
 process outcome only. Changed relevant source makes affected
 proof stale; follow the native `heddle verify` remedy before the next boundary.
 Proof stays bound to raw bytes, so a formatter rewrite also stales it, with an
-explanation that names the change formatting-only. After a fix batch that
-stales several scopes, `heddle verify --stale` reruns the ones readiness would
-route next, one recorded fact each, and lists the scopes it skipped with their
-reasons; it never runs live, which keeps its separate authority.
+explanation that names the change formatting-only. Defer `heddle verify`
+(including `smoke`, `acceptance`, and `live`) until all review rounds for this
+stage have converged; then, if several stale non-live scopes remain,
+`heddle verify --stale` reruns the ones readiness routes next, one recorded
+fact each, and lists the scopes it skipped with their reasons; it never runs
+live, which keeps its separate authority.
 
 Source inspection and inspected assertions are not observed execution. A planned
 command, known prerequisite, or review grant does not authorize broad suites,
@@ -168,10 +177,12 @@ budget, invokes no provider, and leaves the stop for its own resolution before
 ordinary round opening.
 
 When Overlay R is off, this is the owning final verification boundary. The
-integrated witness already passed at implement exit, before these reviews. After
-all relevant fixes, retain current `heddle verify --scope acceptance` and
-`heddle verify --scope smoke`, plus any declared live obligation under its
-separate authority. When Overlay R is on, robustness owns final post-hardening
+integrated witness already passed at implement exit, before these reviews. Once
+all peer-review rounds converge and the last relevant fix is committed, run
+`heddle verify --scope smoke` and `heddle verify --scope acceptance` once, and
+rerun any declared costly live obligation (`> a couple of dollars`) once only
+if needed under its separate authority (waiving via `witness-waiver` otherwise,
+and selecting only failing or remaining live scenarios on retries). When Overlay R is on, robustness owns final post-hardening
 proof. Disabling all peer roles never waives those final proofs or older open
 obligations. A deferral remains pending unless an authorized contract decision
 actually changes what is required.

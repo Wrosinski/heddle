@@ -161,7 +161,11 @@ repository requires:
 - **Write a new one.** A new strategy still answers the same questions: how
   fast a test of each class and the complete suite must be; when a feature
   needs full verification through end-to-end or live tests, and how the amount
-  follows the feature; what counts as proof, and who writes the checks that
+  follows the feature; what runs between review rounds (fast targeted checks)
+  versus once at stage completion (full and slower suites) and for costly live
+  suites (`> a couple of dollars`, once after whole implementation and once
+  again, if needed, after all review stages); how multi-step harnesses expose
+  selective reruns; what counts as proof, and who writes the checks that
   count; which runs need the owner's explicit grant; and how tests are
   classified, selected and run.
 

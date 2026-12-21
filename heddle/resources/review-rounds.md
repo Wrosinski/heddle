@@ -34,6 +34,27 @@ round runs. A retained inspection duty closes on a later report from a reviewer
 that may inspect it; when your own inspection is enough, re-record the row
 without the duty and say why in its reason.
 
+Between review rounds across every review stage (milestone review, peer review,
+behavior review, complexity review, robustness analysis, and scaffolding
+review), do not run full test suites, live/e2e suites, or any test taking more
+than a couple of seconds. Limit inter-round verification to fast, targeted
+checks directly covering the fix (typically a couple of seconds or less), and
+record intermediate-round dispositions with `evidence_kind: "inspection"`
+(citing the changed files and noting the fast targeted run plus deferred suites
+in the reason) rather than refreshing a slow stored `heddle verify` scope
+between rounds. Run full suites and slow tests (`> a couple of seconds`) once
+when completing the milestone or stage, after all review rounds for it have
+converged. Run costly live suites (exceeding a couple of dollars) at most
+twice per feature: once after finishing the whole implementation (`implement`
+exit) and once again, if needed, after finishing all review stages just before
+feature completion (waiving the post-review rerun via `witness-waiver` when
+not needed) — never per milestone or between review rounds. If a workflow
+boundary strictly blocks opening the next round without refreshing a stored
+verification command, check whether a fast targeted command suffices or
+confirm with the user before running any slow or live suite between rounds.
+Report clearly what ran and passed, what was carried forward from an earlier
+unchanged run, and what remains deferred until stage completion.
+
 A round freezes its reviewers when it opens. A policy amendment moves an open
 round that no reviewer has started onto the amended reviewers; confirming the
 current policy again does the same for a round opened before an amendment. A

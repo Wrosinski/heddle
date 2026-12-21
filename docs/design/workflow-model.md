@@ -242,8 +242,12 @@ and declared live at peer review when it owns final proof (robustness review
 off), and again at robustness, which is traversed even with R Off, and complete.
 
 A stale lane at those later boundaries reruns by default. While review work at
-that boundary is open, readiness orders that rerun after the review actions;
-the lane still blocks exit. A user-resolved
+a boundary is open, readiness orders previously passing (`content-stale` or
+`source-set-stale`) verification reruns behind the review actions — covering
+`smoke`, `acceptance`, and `live` at post-review boundaries and the current
+milestone scope once its milestone review has started (`calls_completed > 0`),
+while before a milestone's first review round fresh milestone proof still runs
+first. Every stale scope still blocks milestone advance and phase exit. A user-resolved
 class-5 `witness-waiver` decision with resolution `accept-prior-witness` can
 instead waive one lane's rerun. It binds the identity of the latest scoped fact,
 which must be stable, passing and on the current command, plus the ownership
@@ -297,8 +301,8 @@ component) beside its path list.
 scopes readiness leads with, in its order. Each is admitted, reassessed and
 recorded as its own fact, with the expected revision rebound after each write.
 It never runs `live`, missing, failed or command-stale scopes, a lane whose
-rerun is waived or accepted degraded smoke, or acceptance that readiness places
-behind open review work; each skipped scope is listed with its reason, and
+rerun is waived or accepted degraded smoke, or stale scopes that readiness
+places behind open review work; each skipped scope is listed with its reason, and
 with nothing to run the batch returns `ok: true`, exit 0. It continues past a
 recorded failing or unstable run and then returns `ok: false` with exit 3 and
 every row. Anything else stops it, such as a conflict (exit 5), lost authority

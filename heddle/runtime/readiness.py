@@ -313,13 +313,27 @@ def _assignment_readiness(
             obligations,
             identity,
         )
+    milestone_review_started = boundary.milestone_id is not None and any(
+        row["role"] == "milestone-review"
+        and row["scope"] == boundary.milestone_id
+        and row["calls_completed"] > 0
+        for row in observed["review_closure"]["assignments"]
+    )
     if len(actions) > proof_actions:
-        # Open review work here may change owned content again, so a default
-        # post-review witness rerun waits behind it; the lane still blocks exit.
+        # Open review work here may change owned content again, so previously
+        # passing verification reruns (content-stale or source-set-stale) wait
+        # behind open review work and run once after review rounds converge.
+        # Before a milestone's first review round, fresh milestone proof still
+        # runs first; all stale scopes continue to block advance and phase exit.
         reruns = [
             row.action
             for row in actionable_verifications
-            if waivable_witness_rerun(row)
+            if row.action is not None
+            and row.status in {"content-stale", "source-set-stale"}
+            and (
+                row.scope in FINAL_SCOPES
+                or (row.scope == boundary.milestone_id and milestone_review_started)
+            )
         ]
         actions = [
             *(item for item in actions if item.action not in reruns),

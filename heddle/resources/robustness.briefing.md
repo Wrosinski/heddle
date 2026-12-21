@@ -53,8 +53,11 @@ acceptance budgets. A required slow or flaky witness remains pending with its
 reason, owner, review point and any substitute evidence; record a measured,
 scoped budget exception instead of dropping proof.
 
-Apply accepted hardening in code and tests, run the affected verification after
-each change batch, and commit the final robustness fixes. The gate is a
+Apply accepted hardening in code and tests, verify each fix between robustness
+rounds with fast targeted checks (a couple of seconds or less — per **Review
+rounds**, defer full, slow, and live suites until convergence), record
+intermediate-round dispositions with `evidence_kind: "inspection"`, and commit
+the hardening fixes. The gate is a
 non-modifying evaluator; this phase session owns remediation. Hardening that
 would widen `owns` past the Footprint the spec retains, or past an accepted
 widening of it, asks the owner first through a class-2 question.
@@ -134,8 +137,10 @@ Inspect exact targets and nested launches before the commands below. Broad
 suites and both local full-workflow e2e and real external execution require
 explicit scope authority; completion-stage work and confirmed prerequisites do
 not independently grant it. Existing applicable grants persist. Reuse valid
-evidence and rerun affected checks after fixes, while retaining all required
-native proof. Report required pending checks separately from optional unrun
+evidence and defer full, slow, and live runs until all robustness review rounds
+converge, while retaining all required native proof. Report carried-forward
+evidence, deferred stage-completion runs, and required pending checks separately
+from optional unrun
 regression; a narrower pass or skipped witness cannot satisfy the obligation.
 
 Before recording the dispositions that close these assignments, give each path
@@ -144,8 +149,11 @@ attribution; reassigning a path later stales the post-hardening facts and the
 dispositions resting on them.
 
 When Overlay R is selected, after its assignments are closed and every accepted
-fix is committed, prove the current relevant content under the applicable
-execution grants:
+fix is committed, prove the current relevant content once under the applicable
+execution grants (running costly live suites exceeding a couple of dollars once
+only if needed — otherwise waiving via `witness-waiver` — and isolating failed
+or unrun live scenarios via selection flags rather than repeating unaffected
+passing ones):
 
 ```bash
 heddle verify --scope acceptance

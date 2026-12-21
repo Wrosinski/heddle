@@ -483,12 +483,13 @@ def test_ac12_acceptance_behind_open_review_work_is_not_run(
     code, envelope = run_stale(run_cli)
 
     recorded = [fact["scope"] for fact in _new_facts(host.state, count)]
-    assert recorded == ["smoke"], (
-        "FAIL AC-12: only the leading smoke rerun runs; the acceptance rerun "
-        f"waits behind open review work, recorded {recorded}"
+    assert recorded == [], (
+        "FAIL AC-12: stale smoke and acceptance reruns both wait behind open "
+        f"review work, recorded {recorded}"
     )
     assert code == 0 and envelope["ok"], envelope
-    assert "acceptance" in skip_reasons(batch_rows(envelope))
+    skipped = skip_reasons(batch_rows(envelope))
+    assert "smoke" in skipped and "acceptance" in skipped, skipped
 
 
 def test_ac12_stale_and_scope_are_mutually_exclusive(

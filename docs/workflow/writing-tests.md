@@ -1,6 +1,7 @@
 ---
 status: ratified
 ratified: 2026-12-10
+amended: 2026-12-21
 ---
 
 # Writing tests
@@ -59,7 +60,7 @@ When the implementer finds a criterion case that scaffold missed, the implemente
 
 ## Keeping tests cheap
 
-**To run.** Build an expensive immutable input once and share it, and keep it out of tests that do not use it. Mutable state belongs to a single test. Wait on events, not on sleeps. Use real time, locks or processes only when they are the property under test. A test leaves nothing behind and needs no other test to run first.
+**To run.** Build an expensive immutable input once and share it, and keep it out of tests that do not use it. Mutable state belongs to a single test. Wait on events, not on sleeps. Use real time, locks or processes only when they are the property under test. A test leaves nothing behind and needs no other test to run first. Any multi-step or multi-scenario harness (especially live, integration, or slow end-to-end scripts) must expose explicit selection flags (such as `--scenarios` or `--steps`) so a single failing or pending scenario can run in isolation without repeating unchanged passing cases.
 
 **To read.** Test one behavior per test, and name the test for its condition and outcome. Keep inputs and expected values visible in the test. A helper may build setup, but it does not compute the expected value or hide the assertion. Keep branches and calculations out of the test body: they are unchecked code that decides the result.
 

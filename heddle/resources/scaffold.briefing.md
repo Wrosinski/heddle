@@ -58,7 +58,11 @@ complex or risky interactions, and consequential failures. Preserve a fast
 implementation route and a fast public-boundary acceptance route. Group by
 contract ownership and needed infrastructure; inspect shared fixtures and their
 first-order consumers, then keep cheap behavior, related slow cases, toolchain
-and local e2e/live workflows independently selectable. Map every AC without
+and local e2e/live workflows independently selectable. Every multi-step or
+multi-scenario harness you create or edit (especially live, integration, or
+slow e2e scripts) must expose explicit selection flags (such as `--scenarios`
+or `--steps`) so individual failing or pending scenarios can run in isolation
+without repeating unchanged passing cases. Map every AC without
 repeating each parameter combination at every layer. Inspect fixture setup and
 nested launches before estimating lifecycle and total command cost. Required
 proof beyond budget needs a measured, scoped exception with a cause, owner and
@@ -133,7 +137,12 @@ Create and record all applicable lanes:
 3. **Live E2E lane.** Bind the confirmed live lane as `live_e2e_test`. Isolate
    real-provider/service execution behind the host's live marker and e2e marker
    for a full workflow, outside default runs. It repeats the applicable e2e flow
-   with representative data under the recorded grant. Effects are idempotent or
+   with representative data under the recorded grant, and exposes explicit
+   step/scenario selection flags (`--steps`, `--scenarios`) whenever it runs
+   multiple steps or scenarios so retries isolate only failed or unrun cases.
+   Schedule costly live suites (`> a couple of dollars`) strictly at implement
+   exit and optionally once more at the final review boundary before close —
+   never per milestone or between review rounds. Effects are idempotent or
    reversible with the approved cleanup/recovery plan. Retain the confirmed
    prerequisites and caps: timeouts, turn/retry and per-attempt/aggregate cost
    bounds have expected healthy-run headroom within host limits, never unbounded
@@ -249,8 +258,9 @@ Keep the command roles distinct:
   feature, with execution governed by the required smoke scope.
 - `test_command` is a focused regression selection covering changed behavior,
   relevant survivor pins and directly affected consumers. Reuse applicable
-  results; rerun failed or affected checks after relevant changes, rather than
-  after every edit or workflow boundary. It creates no standing obligation to
+  results; during edit loops and between review rounds, rerun only fast failed,
+  directly affected, or unrun checks (a couple of seconds or less), deferring
+  full, slow, and live suites until milestone or stage completion. It creates no standing obligation to
   keep unrelated repository tests green. Future-red
   discriminators belong to their milestone verification, acceptance, or live
   scopes until their activation seam is reached.

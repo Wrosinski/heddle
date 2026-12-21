@@ -19,11 +19,18 @@ authority. Load the sources needed for the current decision. Missing access is
 unavailable evidence, not evidence of absence.
 
 Test execution follows the [testing strategy](testing-strategy.md). Use focused
-affected selections and direct consumers. Broad suites and both local
+affected selections and direct consumers: during edit loops and between review
+rounds, rerun only fast failed, directly affected, or unrun checks (a couple of
+seconds or less), defer full suites and slow tests to a single pass once the
+milestone or stage's review rounds converge, and run costly live tests
+(`> a couple of dollars`) only once after finishing the whole implementation
+and once again, if needed, after finishing all review stages just before
+completion. Broad suites and both local
 full-workflow e2e and live tests need explicit execution authority for that scope;
 phase exits, review, pre-merge and populated commands do not independently grant
 it. Existing applicable grants persist. Keep required unrun proof pending and
-report optional unrequested regression separately. Inspect nested launches, and
+report carried-forward evidence, deferred stage-completion suites, and optional
+unrequested regression separately. Inspect nested launches, and
 do not substitute a focused pass for a required native verification scope.
 
 ## Core Principles
@@ -411,12 +418,19 @@ operations. Implement the owned slice, run affected authorized checks, repair
 change-caused failures, and record evidence and task completion truthfully.
 
 Use the milestone's selected review assignment and original-finding disposition
-flow. Final review or all-Off policy does not replace milestone proof. Advance
+flow. Between milestone-review rounds, verify fixes with fast targeted checks
+(a couple of seconds or less) and defer full or slow milestone verification
+until all review rounds for that milestone converge; run it once before
+advancing. Never run costly live suites (`> a couple of dollars`) per
+milestone. Final review or all-Off policy does not replace milestone proof. Advance
 only when the native boundary is satisfied. Commit scoped behavior changes
 separately from mechanical cleanup using the repository's commit procedure.
 
-After the last milestone, run every declared witness lane with `heddle verify
---scope acceptance` and, when live is declared, `--scope live`. Phase exit to
+After the last milestone and all of its review rounds converge (whole
+implementation finished), run every declared witness lane once with `heddle verify
+--scope acceptance` and, when live is declared, `--scope live` (isolating
+failing or unrun live scenarios via selection flags rather than repeating
+unaffected passing ones). Phase exit to
 peer review refuses until each lane passes on current content, so reviews start
 from a feature the witness has shown to work. When a lane passed and then went
 stale only through formatting-only changes, readiness also offers the owner a
@@ -602,8 +616,12 @@ actual consumer behavior within each role's allowed inputs. Preserve original
 findings from every required context; one passing reviewer does not erase
 another's findings or unavailable coverage.
 
-Apply fixes, record exact dispositions and decisions, and refresh affected
-checks and review evidence. Peer review owns final proof when Overlay R is Off;
+Apply fixes, verify them between review rounds with fast targeted checks (a
+couple of seconds or less), and record exact dispositions and decisions. Defer
+full suites, slow tests, `smoke`, `acceptance`, and declared `live` runs until
+all peer-review rounds converge, then run them once at stage completion (and
+run costly live suites exceeding a couple of dollars only if needed, waiving
+otherwise). Peer review owns final proof when Overlay R is Off;
 when R is selected, robustness owns final post-hardening proof. Follow native
 applicability and do not infer an extra broad test grant from this stage.
 
@@ -651,7 +669,11 @@ Probe contract-relevant failure classes, integration boundaries and
 recoverability; do not add speculative defenses beyond the contract by default.
 Retain limitations and route out-of-scope discoveries rather than hiding them.
 
-After the last relevant fix, complete the required current final scopes,
+Between robustness rounds, verify fixes with fast targeted checks (a couple of
+seconds or less). Once all robustness review rounds converge and the last
+relevant fix is committed, complete the required current final scopes once
+(running costly live suites exceeding a couple of dollars only if needed and
+isolating failed or unrun live scenarios via selection flags),
 including applicable separately authorized installed/e2e/live witnesses, or
 hold a bound owner waiver for a witness lane's rerun. Every
 formal feature owes final proof even when all review roles are Off. A required

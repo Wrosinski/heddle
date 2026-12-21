@@ -33,9 +33,16 @@ choosing commands. Repository pytest policy is active: plain pytest selects the
 fast band, while formal proof uses
 `.venv/bin/python -m tests.proof_runner <exact-targets>`.
 
-Run narrow relevant hermetic tests, configured lint and applicable pre-commit
-checks as part of the requested work. Fix failures caused by the change and
-rerun affected checks without asking at each step. Broad suites and both local
+Run narrow relevant hermetic tests (only failed, directly affected, or unrun
+nodes via exact selectors), configured lint and applicable pre-commit checks as
+part of the requested work. Fix failures caused by the change and rerun only
+the failed or directly affected checks without asking at each step. Between
+review rounds across all Heddle gates, run only fast targeted checks (a couple
+of seconds or less); defer full suites and slow tests (`> a couple of seconds`)
+to a single pass once all review rounds for the milestone or stage converge,
+and run costly live tests (`> a couple of dollars`) only once after finishing
+the whole implementation and once again, if needed, after all review stages
+converge just before completion. Broad suites and both local
 full-workflow e2e and real-provider tests require explicit execution authority
 for that scope; existing applicable grants persist. Prerequisites and inherited
 plan commands are not permission. Preserve required unrun proof as pending and

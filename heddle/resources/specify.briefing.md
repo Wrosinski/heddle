@@ -234,10 +234,18 @@ Populate `plans/<feature>/plan.md` with:
   live prerequisites (targets, credential references, data/freshness, network,
   quota/cost, effects and evidence destination), classified auto-resolvable or
   user-required; effects must be idempotent or reversible with cleanup/recovery.
-  Propose stages and bounded reruns for both lanes: each declared lane runs at
-  implement exit before review and again by default after review changes. Base
+  Propose stages and bounded reruns for both lanes: each declared lane runs
+  once after finishing the whole implementation (`implement` exit, before any
+  review) and once again, if needed, after finishing all review stages just
+  before completion (waivable when review changes do not require repeating it).
+  Costly live suites exceeding a couple of dollars never run per milestone or
+  between review rounds; cheap bounded provider probes (`<= a couple of
+  dollars`) are scheduled separately under explicit grant. Base
   live time/turn/retry and per-attempt/aggregate cost caps on expected healthy
-  cost for both runs, with headroom within host limits. Finishing needs current milestone, acceptance and smoke
+  cost for both runs, with headroom within host limits. Multi-step and
+  multi-scenario witness or live harnesses must expose explicit selection flags
+  (`--steps`, `--scenarios`) so retries isolate failed or unrun scenarios
+  rather than repeating unaffected passing ones. Finishing needs current milestone, acceptance and smoke
   proof under existing disposition rules, plus declared live and alignment
   evidence. Live does not replace acceptance, and assessment targets never gate
   finishing. Planned or unapproved execution remains explicitly pending.
